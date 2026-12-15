@@ -8,8 +8,13 @@ package main
 //   - Whole numbers have a fixed size (2 bytes for int16, 4 bytes for int32)
 //     and are written big-endian: the most significant byte comes first.
 //
+//   - A boolean is one byte: 0 for false, 1 for true.
+//
 //   - An old-style string is a 2-byte length followed by that many bytes.
 //     A length of -1 means "no string".
+//
+//   - An old-style array is a 4-byte count followed by that many items.
+//     A count of -1 means "no array", which is not the same as an empty one.
 //
 //   - Newer message versions are called "flexible". They save space by writing
 //     lengths as varints. A varint uses 7 bits of each byte for the number and
@@ -68,6 +73,14 @@ func (r *reader) int32() int32 {
 	return int32(binary.BigEndian.Uint32(b))
 }
 
+func (r *reader) bool() bool {
+	b := r.take(1)
+	if b == nil {
+		return false
+	}
+	return b[0] != 0
+}
+
 // uvarint reads an unsigned varint (see the notes at the top of this file).
 func (r *reader) uvarint() uint64 {
 	if r.err != nil {
@@ -82,14 +95,32 @@ func (r *reader) uvarint() uint64 {
 	return value
 }
 
-// nullableString reads an old-style string: a 2-byte length, then the text.
+// string reads an old-style string: a 2-byte length, then the text.
 // "No string" (length -1) is returned as the empty string.
-func (r *reader) nullableString() string {
+func (r *reader) string() string {
 	length := r.int16()
 	if length < 0 {
 		return ""
 	}
 	return string(r.take(int(length)))
+}
+
+// arrayLength reads the count at the start of an old-style array. It returns
+// -1 for "no array".
+//
+// A request can claim any count it likes. Every item takes at least one byte,
+// so a count larger than the number of bytes left cannot be true, and we
+// refuse it. Otherwise a broken client could make us loop a billion times.
+func (r *reader) arrayLength() int {
+	count := int(r.int32())
+	if count < 0 {
+		return -1
+	}
+	if count > len(r.buf) {
+		r.err = errRequestTooShort
+		return 0
+	}
+	return count
 }
 
 // compactString reads a flexible-version string: a varint holding the length
@@ -125,6 +156,36 @@ func (w *writer) int16(value int16) {
 
 func (w *writer) int32(value int32) {
 	w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(value))
+}
+
+func (w *writer) bool(value bool) {
+	if value {
+		w.buf = append(w.buf, 1)
+	} else {
+		w.buf = append(w.buf, 0)
+	}
+}
+
+// string writes an old-style string: a 2-byte length, then the text.
+func (w *writer) string(value string) {
+	w.int16(int16(len(value)))
+	w.buf = append(w.buf, value...)
+}
+
+// nullableString is for fields that are allowed to be missing. It writes the
+// empty string as "no string" (length -1).
+func (w *writer) nullableString(value string) {
+	if value == "" {
+		w.int16(-1)
+		return
+	}
+	w.string(value)
+}
+
+// arrayLength writes the count at the start of an old-style array. The items
+// are written after it, one by one.
+func (w *writer) arrayLength(count int) {
+	w.int32(int32(count))
 }
 
 func (w *writer) uvarint(value uint64) {

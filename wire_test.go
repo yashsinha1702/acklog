@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
 func TestReadStrings(t *testing.T) {
 	r := &reader{buf: []byte{
@@ -10,7 +13,7 @@ func TestReadStrings(t *testing.T) {
 		0, // compact string: 0 means "no string"
 	}}
 
-	got := []string{r.nullableString(), r.nullableString(), r.compactString(), r.compactString()}
+	got := []string{r.string(), r.string(), r.compactString(), r.compactString()}
 	want := []string{"hi", "", "hi", ""}
 
 	if r.err != nil {
@@ -51,5 +54,69 @@ func TestReaderRemembersRunningOutOfBytes(t *testing.T) {
 
 	if r.err != errRequestTooShort {
 		t.Errorf("got error %v, want errRequestTooShort", r.err)
+	}
+}
+
+func TestReadArrayLength(t *testing.T) {
+	r := &reader{buf: []byte{
+		0, 0, 0, 2, // an array of 2 items
+		0xff, 0xff, 0xff, 0xff, // -1: no array
+		'x', 'y', // two more bytes, so that the count of 2 above is believable
+	}}
+
+	if got := r.arrayLength(); got != 2 {
+		t.Errorf("first array: got length %d, want 2", got)
+	}
+	if got := r.arrayLength(); got != -1 {
+		t.Errorf("second array: got length %d, want -1", got)
+	}
+	if r.err != nil {
+		t.Errorf("unexpected error: %v", r.err)
+	}
+}
+
+// A request that claims a billion items but has 3 bytes left is lying.
+func TestReadArrayLengthRefusesImpossibleCounts(t *testing.T) {
+	r := &reader{buf: []byte{
+		0x40, 0, 0, 0, // "about a billion items follow"
+		1, 2, 3,
+	}}
+
+	r.arrayLength()
+
+	if r.err != errRequestTooShort {
+		t.Errorf("got error %v, want errRequestTooShort", r.err)
+	}
+}
+
+func TestWriteStringsBoolsAndArrays(t *testing.T) {
+	var w writer
+	w.string("hi")
+	w.nullableString("hi")
+	w.nullableString("")
+	w.bool(true)
+	w.bool(false)
+	w.arrayLength(3)
+
+	want := []byte{
+		0, 2, 'h', 'i', // string: 2 bytes long, "hi"
+		0, 2, 'h', 'i', // nullable string with text: written the same way
+		0xff, 0xff, // nullable string without text: length -1
+		1,          // true
+		0,          // false
+		0, 0, 0, 3, // an array of 3 items (the items would follow)
+	}
+	if !bytes.Equal(w.buf, want) {
+		t.Errorf("got  %v\nwant %v", w.buf, want)
+	}
+}
+
+func TestReadBools(t *testing.T) {
+	r := &reader{buf: []byte{0, 1}}
+
+	first, second := r.bool(), r.bool()
+
+	if first != false || second != true || r.err != nil {
+		t.Errorf("got %v, %v (error %v), want false, true", first, second, r.err)
 	}
 }

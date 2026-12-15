@@ -135,7 +135,7 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 	header.apiKey = r.int16()
 	header.apiVersion = r.int16()
 	header.correlationID = r.int32()
-	header.clientID = r.nullableString()
+	header.clientID = r.string()
 	if r.err != nil {
 		return nil, fmt.Errorf("reading request header: %w", r.err)
 	}
