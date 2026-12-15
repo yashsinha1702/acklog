@@ -5,8 +5,9 @@ package main
 //
 // The rules we need so far:
 //
-//   - Whole numbers have a fixed size (2 bytes for int16, 4 bytes for int32)
-//     and are written big-endian: the most significant byte comes first.
+//   - Whole numbers have a fixed size (2 bytes for int16, 4 for int32, 8 for
+//     int64) and are written big-endian: the most significant byte comes
+//     first.
 //
 //   - A boolean is one byte: 0 for false, 1 for true.
 //
@@ -15,6 +16,9 @@ package main
 //
 //   - An old-style array is a 4-byte count followed by that many items.
 //     A count of -1 means "no array", which is not the same as an empty one.
+//
+//   - A block of raw bytes is a 4-byte length followed by the bytes. A length
+//     of -1 means "no bytes".
 //
 //   - Newer message versions are called "flexible". They save space by writing
 //     lengths as varints. A varint uses 7 bits of each byte for the number and
@@ -73,6 +77,14 @@ func (r *reader) int32() int32 {
 	return int32(binary.BigEndian.Uint32(b))
 }
 
+func (r *reader) int64() int64 {
+	b := r.take(8)
+	if b == nil {
+		return 0
+	}
+	return int64(binary.BigEndian.Uint64(b))
+}
+
 func (r *reader) bool() bool {
 	b := r.take(1)
 	if b == nil {
@@ -103,6 +115,19 @@ func (r *reader) string() string {
 		return ""
 	}
 	return string(r.take(int(length)))
+}
+
+// bytes reads a block of raw bytes: a 4-byte length, then the bytes. It returns
+// nil for "no bytes".
+//
+// The result is not a copy. It is a view into the request, so changing it
+// changes the request's own bytes.
+func (r *reader) bytes() []byte {
+	length := r.int32()
+	if length < 0 {
+		return nil
+	}
+	return r.take(int(length))
 }
 
 // arrayLength reads the count at the start of an old-style array. It returns
@@ -156,6 +181,10 @@ func (w *writer) int16(value int16) {
 
 func (w *writer) int32(value int32) {
 	w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(value))
+}
+
+func (w *writer) int64(value int64) {
+	w.buf = binary.BigEndian.AppendUint64(w.buf, uint64(value))
 }
 
 func (w *writer) bool(value bool) {

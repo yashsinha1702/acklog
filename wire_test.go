@@ -120,3 +120,45 @@ func TestReadBools(t *testing.T) {
 		t.Errorf("got %v, %v (error %v), want false, true", first, second, r.err)
 	}
 }
+
+func TestReadAndWriteInt64(t *testing.T) {
+	var w writer
+	w.int64(5)
+	w.int64(-1)
+
+	want := []byte{
+		0, 0, 0, 0, 0, 0, 0, 5, // 5
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // -1
+	}
+	if !bytes.Equal(w.buf, want) {
+		t.Fatalf("wrote %v\nwant  %v", w.buf, want)
+	}
+
+	r := &reader{buf: w.buf}
+	if first, second := r.int64(), r.int64(); first != 5 || second != -1 || r.err != nil {
+		t.Errorf("read back %d, %d (error %v), want 5, -1", first, second, r.err)
+	}
+}
+
+func TestReadBytes(t *testing.T) {
+	r := &reader{buf: []byte{
+		0, 0, 0, 3, 'a', 'b', 'c', // 3 bytes
+		0xff, 0xff, 0xff, 0xff, // -1: no bytes
+		0, 0, 0, 9, 'x', // claims 9 bytes, but only 1 is left
+	}}
+
+	if got := r.bytes(); string(got) != "abc" {
+		t.Errorf("first block: got %q, want abc", got)
+	}
+	if got := r.bytes(); got != nil {
+		t.Errorf("second block: got %q, want nil", got)
+	}
+	if r.err != nil {
+		t.Fatalf("unexpected error: %v", r.err)
+	}
+
+	r.bytes()
+	if r.err != errRequestTooShort {
+		t.Errorf("third block: got error %v, want errRequestTooShort", r.err)
+	}
+}
