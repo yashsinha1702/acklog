@@ -161,6 +161,10 @@ func FuzzHandleRequest(f *testing.F) {
 	f.Add([]byte{0, 3, 0, 6, 0, 0, 0, 1, 0, 4, 't', 'e', 's', 't', 0xff, 0xff, 0xff, 0xff, 1})
 	f.Add([]byte{0, 3, 0, 4, 0, 0, 0, 2, 0, 4, 't', 'e', 's', 't', 0, 0, 0, 1, 0, 2, 'h', 'i', 0})
 
+	// A CreateTopics request for a topic "hi" with 1 partition.
+	f.Add([]byte{0, 19, 0, 4, 0, 0, 0, 3, 0, 4, 't', 'e', 's', 't', 0, 0, 0, 1, 0, 2, 'h', 'i',
+		0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13, 0x88, 0})
+
 	server := newTestServer()
 	f.Fuzz(func(t *testing.T, request []byte) {
 		server.handleRequest(request)

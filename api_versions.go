@@ -27,6 +27,8 @@ var supportedAPIs = []supportedAPI{
 	// differ in a single field.
 	{apiKey: apiKeyMetadata, minVersion: 4, maxVersion: 6},
 	apiVersionsRange,
+	// CreateTopics versions 2 to 4 all have the same format.
+	{apiKey: apiKeyCreateTopics, minVersion: 2, maxVersion: 4},
 }
 
 // isSupported reports whether we handle this version of this operation.

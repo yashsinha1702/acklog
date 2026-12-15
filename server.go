@@ -175,6 +175,8 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 	switch header.apiKey {
 	case apiKeyMetadata:
 		return s.handleMetadata(header, r)
+	case apiKeyCreateTopics:
+		return s.handleCreateTopics(header, r)
 	default:
 		return nil, fmt.Errorf("api key %d is in the supported list but has no handler", header.apiKey)
 	}
