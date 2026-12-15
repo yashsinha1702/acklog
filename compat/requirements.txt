@@ -1,0 +1,4 @@
+# The client libraries used by the Python checks, at the versions they were
+# last run with.
+confluent-kafka==2.16.2
+kafka-python==3.0.13
