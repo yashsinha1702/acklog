@@ -11,16 +11,23 @@ import (
 // ---- helpers ----
 
 // startServer runs a server on a free port for the length of one test and
-// returns its address.
+// returns its address. Its data goes into a folder that is deleted afterwards.
 func startServer(t *testing.T) string {
 	t.Helper()
-	server, err := Listen("127.0.0.1:0", t.TempDir(), false)
+	return startServerIn(t, t.TempDir()).Addr()
+}
+
+// startServerIn runs a server that keeps its data in the given folder. Tests
+// use it to stop a server and start a new one on the same data.
+func startServerIn(t *testing.T, dataDir string) *Server {
+	t.Helper()
+	server, err := Listen("127.0.0.1:0", dataDir, false)
 	if err != nil {
 		t.Fatalf("starting server: %v", err)
 	}
 	go server.Serve()
 	t.Cleanup(func() { server.Close() })
-	return server.Addr()
+	return server
 }
 
 // newTestServer makes a server that is not listening on the network, for tests
@@ -171,6 +178,19 @@ func FuzzHandleRequest(f *testing.F) {
 	// A CreateTopics request for a topic "hi" with 1 partition.
 	f.Add([]byte{0, 19, 0, 4, 0, 0, 0, 3, 0, 4, 't', 'e', 's', 't', 0, 0, 0, 1, 0, 2, 'h', 'i',
 		0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13, 0x88, 0})
+
+	// A Produce request with one small batch for partition 0 of topic "hi".
+	produce := newRequest(apiKeyProduce, 7, 4)
+	produce.nullableString("") // transactional ID
+	produce.int16(1)           // acks
+	produce.int32(5000)        // timeout
+	produce.arrayLength(1)     // one topic
+	produce.string("hi")
+	produce.arrayLength(1) // one partition
+	produce.int32(0)
+	produce.int32(int32(len(realBatch)))
+	produce.buf = append(produce.buf, realBatch...)
+	f.Add(produce.buf)
 
 	server := newTestServer(f)
 	f.Fuzz(func(t *testing.T, request []byte) {

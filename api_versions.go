@@ -23,6 +23,9 @@ var apiVersionsRange = supportedAPI{apiKey: apiKeyApiVersions, minVersion: 0, ma
 // supportedAPIs is what we tell clients we can do. It grows as the broker
 // learns new operations.
 var supportedAPIs = []supportedAPI{
+	// Produce version 3 is the first that carries messages in today's batch
+	// format. Version 8 changes the response, so we stop at 7.
+	{apiKey: apiKeyProduce, minVersion: 3, maxVersion: 7},
 	// Metadata versions 4 to 6 share one request format, and their responses
 	// differ in a single field.
 	{apiKey: apiKeyMetadata, minVersion: 4, maxVersion: 6},

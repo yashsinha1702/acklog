@@ -47,6 +47,11 @@ const (
 // Kafka uses the CRC-32C checksum, which is not the default CRC-32.
 var crc32c = crc32.MakeTable(crc32.Castagnoli)
 
+// errOldBatchFormat is what checkBatch returns for messages in one of the two
+// formats that Kafka used before record batches. Some clients still send them
+// to brokers they take to be old.
+var errOldBatchFormat = errors.New("the messages are in a format from before record batches, which is not supported")
+
 // batchInfo is what the broker needs to know about a batch.
 type batchInfo struct {
 	baseOffset int64
@@ -77,11 +82,16 @@ func checkBatch(b []byte) (batchInfo, error) {
 	r.int32() // first sequence
 	count := r.int32()
 
-	if int(length) != len(b)-batchLengthCountsFrom {
-		return info, fmt.Errorf("the batch header says %d bytes follow it, but %d do", length, len(b)-batchLengthCountsFrom)
+	// The magic byte is in the same place in every format, so it is checked
+	// first: in the older formats the other fields mean something else.
+	if magic < 2 {
+		return info, errOldBatchFormat
 	}
 	if magic != 2 {
 		return info, fmt.Errorf("the batch uses format %d, and only format 2 is supported", magic)
+	}
+	if int(length) != len(b)-batchLengthCountsFrom {
+		return info, fmt.Errorf("the batch header says %d bytes follow it, but %d do", length, len(b)-batchLengthCountsFrom)
 	}
 	if crc32.Checksum(checksummed, crc32c) != checksum {
 		return info, errors.New("the checksum does not match: the batch was damaged on the way")

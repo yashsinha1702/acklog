@@ -163,6 +163,10 @@ func (s *Server) handleConnection(conn net.Conn) {
 			return
 		}
 
+		if response == nil {
+			continue // the client asked for no answer
+		}
+
 		if err := writeFrame(conn, response); err != nil {
 			log.Printf("%s: writing response: %v", conn.RemoteAddr(), err)
 			return
@@ -207,7 +211,7 @@ type requestHeader struct {
 }
 
 // handleRequest takes the bytes of one request and returns the bytes of its
-// response.
+// response. The response is nil when the client asked for no answer.
 func (s *Server) handleRequest(request []byte) ([]byte, error) {
 	r := &reader{buf: request}
 
@@ -231,6 +235,8 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 	}
 
 	switch header.apiKey {
+	case apiKeyProduce:
+		return s.handleProduce(header, r)
 	case apiKeyMetadata:
 		return s.handleMetadata(header, r)
 	case apiKeyCreateTopics:
