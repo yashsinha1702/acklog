@@ -1,3 +1,6 @@
 # the built broker, if you run "go build"
 /acklog
 /acklog.exe
+
+# packages installed for the client check in compat/
+node_modules/

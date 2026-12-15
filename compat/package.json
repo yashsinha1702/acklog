@@ -1,0 +1,9 @@
+{
+  "name": "acklog-compat",
+  "private": true,
+  "type": "module",
+  "description": "Connects real Kafka clients to the broker",
+  "dependencies": {
+    "kafkajs": "^2.2.4"
+  }
+}
