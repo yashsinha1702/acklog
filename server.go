@@ -1,0 +1,145 @@
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+)
+
+// maxRequestSize is the largest request we accept, in bytes. Every request
+// starts by announcing its own size, so without a limit a broken client could
+// make us reserve gigabytes of memory by sending four bytes.
+const maxRequestSize = 16 * 1024 * 1024
+
+// Server is the broker's front door. It accepts TCP connections and answers
+// the requests that arrive on them.
+type Server struct {
+	listener net.Listener
+}
+
+// Listen opens a TCP port. The address "127.0.0.1:0" asks the operating
+// system for any free port, which is what the tests use.
+func Listen(address string) (*Server, error) {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	return &Server{listener: listener}, nil
+}
+
+// Addr returns the address the server is listening on, like "127.0.0.1:9092".
+func (s *Server) Addr() string {
+	return s.listener.Addr().String()
+}
+
+// Close stops the server from accepting new connections. Connections that
+// are already open stay open until the client closes them.
+func (s *Server) Close() error {
+	return s.listener.Close()
+}
+
+// Serve accepts connections until Close is called. Each connection runs in
+// its own goroutine, so one slow client cannot hold up the others.
+func (s *Server) Serve() error {
+	for {
+		conn, err := s.listener.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return nil // Close was called; this is a normal shutdown
+		}
+		if err != nil {
+			return err
+		}
+		go s.handleConnection(conn)
+	}
+}
+
+// handleConnection talks to one client until it disconnects.
+//
+// The conversation is a loop: read one request, write one response. A Kafka
+// client may send several requests without waiting for answers, but it expects
+// the answers in the same order. Handling one request at a time gives us that
+// order for free.
+func (s *Server) handleConnection(conn net.Conn) {
+	defer conn.Close()
+
+	for {
+		request, err := readFrame(conn)
+		if err == io.EOF {
+			return // the client closed the connection
+		}
+		if err != nil {
+			log.Printf("%s: reading request: %v", conn.RemoteAddr(), err)
+			return
+		}
+
+		response, err := s.handleRequest(request)
+		if err != nil {
+			// We could not make sense of the request. Like Kafka itself, we
+			// close the connection instead of guessing.
+			log.Printf("%s: %v", conn.RemoteAddr(), err)
+			return
+		}
+
+		if err := writeFrame(conn, response); err != nil {
+			log.Printf("%s: writing response: %v", conn.RemoteAddr(), err)
+			return
+		}
+	}
+}
+
+// readFrame reads one message from the connection. On the wire, every Kafka
+// message is a 4-byte size followed by that many bytes.
+func readFrame(conn io.Reader) ([]byte, error) {
+	var sizeBytes [4]byte
+	if _, err := io.ReadFull(conn, sizeBytes[:]); err != nil {
+		return nil, err
+	}
+	size := int32(binary.BigEndian.Uint32(sizeBytes[:]))
+	if size < 0 || size > maxRequestSize {
+		return nil, fmt.Errorf("request claims a size of %d bytes", size)
+	}
+
+	payload := make([]byte, size)
+	if _, err := io.ReadFull(conn, payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// writeFrame sends one message: its size, then its bytes.
+func writeFrame(conn io.Writer, payload []byte) error {
+	frame := make([]byte, 0, 4+len(payload))
+	frame = binary.BigEndian.AppendUint32(frame, uint32(len(payload)))
+	frame = append(frame, payload...)
+	_, err := conn.Write(frame)
+	return err
+}
+
+// requestHeader is how every request begins, whatever it is asking for.
+type requestHeader struct {
+	apiKey        int16  // which operation the client wants (18 = ApiVersions)
+	apiVersion    int16  // which version of that operation's format it used
+	correlationID int32  // a number the client chose; we repeat it in the response
+	clientID      string // the name the client program gave itself
+}
+
+// handleRequest takes the bytes of one request and returns the bytes of its
+// response.
+func (s *Server) handleRequest(request []byte) ([]byte, error) {
+	r := &reader{buf: request}
+
+	var header requestHeader
+	header.apiKey = r.int16()
+	header.apiVersion = r.int16()
+	header.correlationID = r.int32()
+	header.clientID = r.nullableString()
+	if r.err != nil {
+		return nil, fmt.Errorf("reading request header: %w", r.err)
+	}
+
+	// No operations are supported yet.
+	return nil, fmt.Errorf("api key %d is not supported yet", header.apiKey)
+}
