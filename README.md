@@ -11,18 +11,35 @@ on its own, and delivered again if that consumer fails.
 
 ## Where it is now
 
-**Stage 1, step 1.** The broker accepts TCP connections and answers one
-request: `ApiVersions`. This is the first request every Kafka client sends.
-It asks "which operations do you support, and in which versions?". The broker
-does not store anything yet.
+**Stage 1, step 2.** A client can connect, create topics, and ask which
+brokers and topics exist. The broker does not store messages yet, and topics
+are kept in memory, so they are gone when it stops.
 
-Real clients that connect and complete this handshake (checked 15 Dec 2026):
+It answers three requests:
 
-| Client | Version | `ApiVersions` version it sends |
+| Request | Versions | What the client uses it for |
 |---|---|---|
-| kafkajs (Node.js) | 2.2.4 | 2 |
-| librdkafka (C), through `confluent-kafka` for Python | 2.16.0 | 3 |
-| kafka-python | 3.0.13 | 4 |
+| `ApiVersions` | 0 to 4 | to ask which requests the broker supports |
+| `Metadata` | 4 to 6 | to ask which brokers and topics exist |
+| `CreateTopics` | 2 to 4 | to create topics |
+
+Real clients that do all of this without changes (checked 15 Dec 2026):
+
+| Client | Version |
+|---|---|
+| kafkajs (Node.js) | 2.2.4 |
+| librdkafka (C), through `confluent-kafka` for Python | 2.16.0 |
+| kafka-python | 3.0.13 |
+
+Not supported yet. These are refused with an error, not quietly ignored:
+
+- more than one copy of a partition (a replication factor above 1)
+- choosing which broker holds which partition
+- topic configs, such as how long messages are kept
+- more than 1000 partitions in one topic
+
+Also, a topic is never created just because a client asked about it. Kafka
+can be set up to do that; here the client is told the topic is unknown.
 
 ## Run it
 
@@ -33,13 +50,25 @@ go run .           # start the broker on 127.0.0.1:9092
 go test ./...      # run the tests
 ```
 
-To connect a real client, keep the broker running and, in a second terminal
-(needs Node.js):
+To try it with real clients, keep the broker running and use a second
+terminal.
+
+With Node.js:
 
 ```
 cd compat
 npm install
-node connect.mjs           # add --debug to see the request and the response
+node connect.mjs      # the handshake; add --debug to see the request and the response
+node topics.mjs       # create a topic and read it back
+```
+
+With Python:
+
+```
+cd compat
+pip install -r requirements.txt
+python topics_librdkafka.py
+python topics_kafka_python.py
 ```
 
 ## The code
@@ -50,8 +79,12 @@ node connect.mjs           # add --debug to see the request and the response
 | `server.go` | accepts connections, reads one request at a time, sends the response |
 | `wire.go` | turns bytes into numbers and strings, and back, the way Kafka defines them |
 | `api_versions.go` | the `ApiVersions` request and its response |
+| `metadata.go` | the `Metadata` request: which brokers and topics exist |
+| `create_topics.go` | the `CreateTopics` request |
+| `topics.go` | the list of topics the broker keeps, and the rules for topic names |
+| `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
-| `compat/` | a script that connects a real client (kafkajs) |
+| `compat/` | scripts that run real clients against the broker |
 
 The broker uses only Go's standard library.
 
@@ -64,9 +97,9 @@ The broker uses only Go's standard library.
 3. `handleRequest` reads the header that every request starts with: which
    operation (the "api key"), which version of it, a correlation ID, and the
    client's name.
-4. The api key picks the handler. `handleApiVersions` builds the response,
-   starting with the same correlation ID, so the client can match the answer
-   to its question.
+4. The api key picks the handler, for example `handleMetadata`. The handler
+   reads the rest of the request and builds the response, starting with the
+   same correlation ID, so the client can match the answer to its question.
 5. `writeFrame` sends the response back with its length in front, and the
    loop waits for the next request.
 
@@ -75,7 +108,7 @@ The broker uses only Go's standard library.
 Stage 1, a single broker:
 
 - [x] answer `ApiVersions`
-- [ ] `Metadata` and `CreateTopics`, so clients can see topics
+- [x] `Metadata` and `CreateTopics`, so clients can see topics
 - [ ] `Produce`: write messages to a log file on disk
 - [ ] `Fetch`: read them back
 - [ ] a benchmark
