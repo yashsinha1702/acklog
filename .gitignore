@@ -4,3 +4,6 @@
 
 # packages installed for the client check in compat/
 node_modules/
+
+# where the broker keeps topics and messages when started with "go run ."
+/data/

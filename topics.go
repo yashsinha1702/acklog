@@ -2,7 +2,13 @@ package main
 
 import (
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -10,29 +16,118 @@ const (
 	maxTopicNameLength = 249  // Kafka's own limit
 	defaultPartitions  = 1    // used when a client leaves the choice to us
 	maxPartitions      = 1000 // our limit, so that one request cannot create millions
+
+	// A topic's folder has this ending while the topic is being created. A
+	// topic name cannot contain "~", so the folder cannot be taken for a topic.
+	unfinishedSuffix = "~creating"
 )
 
 // topic is a named stream of messages. It is split into partitions, numbered
 // from 0, so that several consumers can work through it side by side.
 type topic struct {
 	name       string
-	partitions int32
+	partitions []*partitionLog
 }
 
-// topicStore remembers which topics exist.
+func (t *topic) close() {
+	for _, partition := range t.partitions {
+		partition.close()
+	}
+}
+
+// topicStore keeps the topics, in memory and on disk. On disk a topic is a
+// folder with one log file per partition:
+//
+//	data/
+//	  orders/
+//	    0.log
+//	    1.log
+//	  payments/
+//	    0.log
 //
 // Every connection runs in its own goroutine, so two clients can try to create
 // the same topic at the same moment. The mutex makes them take turns: only the
 // goroutine holding it may read or change the map.
-//
-// Topics are kept in memory for now, so they are gone when the broker stops.
 type topicStore struct {
+	dir        string
+	syncWrites bool // wait for the disk to confirm each change
+
 	mu     sync.Mutex
-	topics map[string]topic
+	topics map[string]*topic
 }
 
-func newTopicStore() *topicStore {
-	return &topicStore{topics: make(map[string]topic)}
+// openTopicStore loads the topics stored in dir. The folder is created if it
+// does not exist yet.
+func openTopicStore(dir string, syncWrites bool) (*topicStore, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &topicStore{dir: dir, syncWrites: syncWrites, topics: make(map[string]*topic)}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(name, unfinishedSuffix) {
+			// The broker stopped while it was creating this topic. No client
+			// was told that the topic exists, so it is removed.
+			if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+				s.close()
+				return nil, err
+			}
+			continue
+		}
+		if !entry.IsDir() || checkTopicName(name) != "" {
+			continue // not something the broker put there
+		}
+
+		t, err := s.load(name)
+		if err != nil {
+			s.close()
+			return nil, err
+		}
+		s.topics[name] = t
+	}
+	return s, nil
+}
+
+// load opens a topic that is already on disk. The number of log files in its
+// folder is its number of partitions.
+func (s *topicStore) load(name string) (*topic, error) {
+	files, err := os.ReadDir(filepath.Join(s.dir, name))
+	if err != nil {
+		return nil, err
+	}
+	partitions := 0
+	for _, file := range files {
+		if strings.HasSuffix(file.Name(), ".log") {
+			partitions++
+		}
+	}
+	if partitions == 0 {
+		return nil, fmt.Errorf("the folder of topic %q holds no partition files", name)
+	}
+	return s.openPartitions(name, partitions)
+}
+
+// openPartitions opens the log files 0.log, 1.log and so on of a topic.
+func (s *topicStore) openPartitions(name string, partitions int) (*topic, error) {
+	t := &topic{name: name}
+	for i := 0; i < partitions; i++ {
+		partition, err := openPartitionLog(filepath.Join(s.dir, name, partitionFile(i)), s.syncWrites)
+		if err != nil {
+			t.close()
+			return nil, err
+		}
+		t.partitions = append(t.partitions, partition)
+	}
+	return t, nil
+}
+
+func partitionFile(partition int) string {
+	return strconv.Itoa(partition) + ".log"
 }
 
 // create adds a topic, unless one with that name already exists. With
@@ -40,21 +135,95 @@ func newTopicStore() *topicStore {
 //
 // It returns a Kafka error code and a message for the client. The code is
 // errorNone when all went well.
-func (s *topicStore) create(t topic, checkOnly bool) (int16, string) {
+func (s *topicStore) create(name string, partitions int, checkOnly bool) (int16, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, exists := s.topics[t.name]; exists {
-		return errorTopicAlreadyExists, fmt.Sprintf("topic %q already exists", t.name)
+	if _, exists := s.topics[name]; exists {
+		return errorTopicAlreadyExists, fmt.Sprintf("topic %q already exists", name)
 	}
-	if !checkOnly {
-		s.topics[t.name] = t
+	if checkOnly {
+		return errorNone, ""
 	}
+
+	t, err := s.createOnDisk(name, partitions)
+	if err != nil {
+		log.Printf("creating topic %q: %v", name, err)
+		return errorKafkaStorage, "the broker could not store the topic on its disk"
+	}
+	s.topics[name] = t
 	return errorNone, ""
 }
 
+// createOnDisk makes the folder of a new topic, with an empty log file for
+// each partition.
+//
+// The folder is built under a temporary name and renamed at the end. A rename
+// happens in one step, so the topic is either there and complete or not there
+// at all. A crash on the way leaves only a folder with the temporary name,
+// which openTopicStore removes.
+func (s *topicStore) createOnDisk(name string, partitions int) (*topic, error) {
+	folder := filepath.Join(s.dir, name)
+	unfinished := folder + unfinishedSuffix
+
+	err := s.buildFolder(unfinished, partitions)
+	if err == nil {
+		err = os.Rename(unfinished, folder)
+	}
+	if err == nil && s.syncWrites {
+		err = syncDir(s.dir)
+	}
+	if err != nil {
+		os.RemoveAll(unfinished)
+		return nil, err
+	}
+
+	t, err := s.openPartitions(name, partitions)
+	if err != nil {
+		os.RemoveAll(folder)
+		return nil, err
+	}
+	return t, nil
+}
+
+// buildFolder creates a folder holding one empty log file per partition.
+func (s *topicStore) buildFolder(folder string, partitions int) error {
+	if err := os.RemoveAll(folder); err != nil { // left over from an earlier failure
+		return err
+	}
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		return err
+	}
+	for i := 0; i < partitions; i++ {
+		if err := os.WriteFile(filepath.Join(folder, partitionFile(i)), nil, 0o644); err != nil {
+			return err
+		}
+	}
+	if s.syncWrites {
+		return syncDir(folder)
+	}
+	return nil
+}
+
+// syncDir waits until the disk has recorded which files a folder holds.
+//
+// Saving a file's contents is not enough to survive a power cut. A new or
+// renamed file also has to be in the folder's own list of files, and that list
+// is written to the disk separately.
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil // Windows does not offer this for folders
+	}
+	folder, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer folder.Close()
+	return folder.Sync()
+}
+
 // get looks a topic up by name.
-func (s *topicStore) get(name string) (topic, bool) {
+func (s *topicStore) get(name string) (*topic, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -63,16 +232,26 @@ func (s *topicStore) get(name string) (topic, bool) {
 }
 
 // all returns every topic, sorted by name.
-func (s *topicStore) all() []topic {
+func (s *topicStore) all() []*topic {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var list []topic
+	var list []*topic
 	for _, t := range s.topics {
 		list = append(list, t)
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].name < list[j].name })
 	return list
+}
+
+// close closes the files of every topic.
+func (s *topicStore) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, t := range s.topics {
+		t.close()
+	}
 }
 
 // checkTopicName returns what is wrong with a topic name, or "" if it is fine.

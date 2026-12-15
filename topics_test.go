@@ -1,22 +1,42 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestCreateAndFindTopics(t *testing.T) {
-	store := newTopicStore()
-
-	for _, name := range []string{"payments", "orders"} {
-		if code, message := store.create(topic{name: name, partitions: 3}, false); code != errorNone {
-			t.Fatalf("creating %q: error %d (%s)", name, code, message)
-		}
+// openStore opens a topic store in the given folder and closes it again when
+// the test ends.
+func openStore(t *testing.T, dir string) *topicStore {
+	t.Helper()
+	store, err := openTopicStore(dir, false)
+	if err != nil {
+		t.Fatalf("opening the topic store: %v", err)
 	}
+	t.Cleanup(store.close)
+	return store
+}
+
+// mustCreate creates a topic and fails the test if that does not work.
+func mustCreate(t *testing.T, store *topicStore, name string, partitions int) {
+	t.Helper()
+	if code, message := store.create(name, partitions, false); code != errorNone {
+		t.Fatalf("creating %q: error %d (%s)", name, code, message)
+	}
+}
+
+// ---- creating and finding ----
+
+func TestCreateAndFindTopics(t *testing.T) {
+	store := openStore(t, t.TempDir())
+	mustCreate(t, store, "payments", 1)
+	mustCreate(t, store, "orders", 3)
 
 	found, ok := store.get("orders")
-	if !ok || found.partitions != 3 {
-		t.Errorf("get(orders) = %+v, %v; want a topic with 3 partitions", found, ok)
+	if !ok || len(found.partitions) != 3 {
+		t.Errorf("get(orders) did not return a topic with 3 partitions")
 	}
 	if _, ok := store.get("missing"); ok {
 		t.Errorf("get(missing) found a topic that was never created")
@@ -24,15 +44,15 @@ func TestCreateAndFindTopics(t *testing.T) {
 
 	all := store.all()
 	if len(all) != 2 || all[0].name != "orders" || all[1].name != "payments" {
-		t.Errorf("all() = %+v; want orders then payments", all)
+		t.Errorf("all() returned %d topics; want orders, then payments", len(all))
 	}
 }
 
 func TestCreateTopicTwice(t *testing.T) {
-	store := newTopicStore()
-	store.create(topic{name: "orders", partitions: 1}, false)
+	store := openStore(t, t.TempDir())
+	mustCreate(t, store, "orders", 1)
 
-	code, _ := store.create(topic{name: "orders", partitions: 1}, false)
+	code, _ := store.create("orders", 1, false)
 
 	if code != errorTopicAlreadyExists {
 		t.Errorf("got error %d, want %d (topic already exists)", code, errorTopicAlreadyExists)
@@ -40,9 +60,10 @@ func TestCreateTopicTwice(t *testing.T) {
 }
 
 func TestCheckOnlyDoesNotCreate(t *testing.T) {
-	store := newTopicStore()
+	dir := t.TempDir()
+	store := openStore(t, dir)
 
-	code, _ := store.create(topic{name: "orders", partitions: 1}, true)
+	code, _ := store.create("orders", 1, true)
 
 	if code != errorNone {
 		t.Errorf("got error %d, want none", code)
@@ -50,19 +71,22 @@ func TestCheckOnlyDoesNotCreate(t *testing.T) {
 	if _, found := store.get("orders"); found {
 		t.Errorf("the topic was created even though we only asked for a check")
 	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("a check left %d entries in the data folder", len(entries))
+	}
 }
 
 // Fifty clients ask for the same topic at the same moment. Exactly one of them
 // may be told it created the topic. Run with "go test -race" to also catch
 // unsafe access to the map.
 func TestManyClientsCreateTheSameTopic(t *testing.T) {
-	store := newTopicStore()
+	store := openStore(t, t.TempDir())
 	results := make(chan int16)
 
 	const clients = 50
 	for i := 0; i < clients; i++ {
 		go func() {
-			code, _ := store.create(topic{name: "orders", partitions: 1}, false)
+			code, _ := store.create("orders", 1, false)
 			results <- code
 		}()
 	}
@@ -78,6 +102,84 @@ func TestManyClientsCreateTheSameTopic(t *testing.T) {
 	}
 }
 
+// ---- on disk ----
+
+func TestATopicIsAFolderWithOneFilePerPartition(t *testing.T) {
+	dir := t.TempDir()
+	store := openStore(t, dir)
+	mustCreate(t, store, "orders", 2)
+
+	for _, file := range []string{"0.log", "1.log"} {
+		if _, err := os.Stat(filepath.Join(dir, "orders", file)); err != nil {
+			t.Errorf("expected the file orders/%s: %v", file, err)
+		}
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("the data folder holds %d entries, want only the topic's folder", len(entries))
+	}
+}
+
+func TestTopicsAndMessagesSurviveARestart(t *testing.T) {
+	dir := t.TempDir()
+	store := openStore(t, dir)
+	mustCreate(t, store, "orders", 3)
+	mustCreate(t, store, "payments", 1)
+	orders, _ := store.get("orders")
+	appendMessages(t, orders.partitions[2], "a", "b")
+	store.close()
+
+	reopened := openStore(t, dir)
+
+	all := reopened.all()
+	if len(all) != 2 || all[0].name != "orders" || len(all[0].partitions) != 3 ||
+		all[1].name != "payments" || len(all[1].partitions) != 1 {
+		t.Fatalf("after the restart there are %d topics; want orders with 3 partitions and payments with 1", len(all))
+	}
+	if next := all[0].partitions[2].nextOffset; next != 2 {
+		t.Errorf("partition 2 of orders would give the next message offset %d, want 2", next)
+	}
+	if next := all[0].partitions[0].nextOffset; next != 0 {
+		t.Errorf("partition 0 of orders would give the next message offset %d, want 0", next)
+	}
+}
+
+// The broker was stopped in the middle of creating a topic. Nobody was told
+// that the topic exists, so after a restart it must not exist.
+func TestAHalfCreatedTopicIsRemovedAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	unfinished := filepath.Join(dir, "orders"+unfinishedSuffix)
+	os.Mkdir(unfinished, 0o755)
+	os.WriteFile(filepath.Join(unfinished, "0.log"), nil, 0o644)
+
+	store := openStore(t, dir)
+
+	if len(store.all()) != 0 {
+		t.Errorf("the half-created topic was loaded as a topic")
+	}
+	if _, err := os.Stat(unfinished); !os.IsNotExist(err) {
+		t.Errorf("the half-created topic's folder is still there")
+	}
+	mustCreate(t, store, "orders", 1) // and the name is free to use
+}
+
+// Files and folders that the broker did not create are left alone.
+func TestOtherThingsInTheDataFolderAreIgnored(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("hello"), 0o644)
+	os.Mkdir(filepath.Join(dir, "not a topic!"), 0o755)
+
+	store := openStore(t, dir)
+
+	if len(store.all()) != 0 {
+		t.Errorf("got %d topics, want none", len(store.all()))
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Errorf("the data folder holds %d entries, want the same 2 as before", len(entries))
+	}
+}
+
+// ---- names ----
+
 func TestCheckTopicName(t *testing.T) {
 	good := []string{"orders", "Orders.v2", "a_b-c", "0", strings.Repeat("a", 249)}
 	for _, name := range good {
@@ -86,7 +188,7 @@ func TestCheckTopicName(t *testing.T) {
 		}
 	}
 
-	bad := []string{"", ".", "..", "has space", "naïve", "a/b", strings.Repeat("a", 250)}
+	bad := []string{"", ".", "..", "has space", "naïve", "a/b", "orders~creating", strings.Repeat("a", 250)}
 	for _, name := range bad {
 		if problem := checkTopicName(name); problem == "" {
 			t.Errorf("%q should be refused", name)

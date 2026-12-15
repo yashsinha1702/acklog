@@ -14,7 +14,7 @@ import (
 // returns its address.
 func startServer(t *testing.T) string {
 	t.Helper()
-	server, err := Listen("127.0.0.1:0")
+	server, err := Listen("127.0.0.1:0", t.TempDir(), false)
 	if err != nil {
 		t.Fatalf("starting server: %v", err)
 	}
@@ -24,9 +24,16 @@ func startServer(t *testing.T) string {
 }
 
 // newTestServer makes a server that is not listening on the network, for tests
-// that hand requests straight to the request handler.
-func newTestServer() *Server {
-	return &Server{host: "127.0.0.1", port: 9092, topics: newTopicStore()}
+// that hand requests straight to the request handler. Its topics are stored in
+// a folder that is deleted when the test ends.
+func newTestServer(t testing.TB) *Server {
+	t.Helper()
+	topics, err := openTopicStore(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("opening the topic store: %v", err)
+	}
+	t.Cleanup(topics.close)
+	return &Server{host: "127.0.0.1", port: 9092, topics: topics}
 }
 
 // newRequest starts the bytes of a request with the header that every request
@@ -165,7 +172,7 @@ func FuzzHandleRequest(f *testing.F) {
 	f.Add([]byte{0, 19, 0, 4, 0, 0, 0, 3, 0, 4, 't', 'e', 's', 't', 0, 0, 0, 1, 0, 2, 'h', 'i',
 		0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13, 0x88, 0})
 
-	server := newTestServer()
+	server := newTestServer(f)
 	f.Fuzz(func(t *testing.T, request []byte) {
 		server.handleRequest(request)
 	})

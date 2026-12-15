@@ -13,4 +13,5 @@ const (
 	errorInvalidReplicationFactor int16 = 38 // more copies asked for than there are brokers
 	errorInvalidReplicaAssignment int16 = 39
 	errorInvalidConfig            int16 = 40
+	errorKafkaStorage             int16 = 56 // the broker could not read or write its disk
 )

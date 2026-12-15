@@ -96,8 +96,8 @@ func decodeMetadata(t *testing.T, version int16, response []byte) decodedMetadat
 // ---- the response format, byte by byte ----
 
 func TestMetadataResponseBytes(t *testing.T) {
-	server := newTestServer()
-	server.topics.create(topic{name: "orders", partitions: 2}, false)
+	server := newTestServer(t)
+	server.topics.create("orders", 2, false)
 
 	got, err := server.handleRequest([]byte{
 		0, 3, // api key: Metadata
@@ -152,9 +152,9 @@ func TestMetadataResponseBytes(t *testing.T) {
 // ---- which topics come back ----
 
 func TestMetadataForAllTopics(t *testing.T) {
-	server := newTestServer()
-	server.topics.create(topic{name: "payments", partitions: 1}, false)
-	server.topics.create(topic{name: "orders", partitions: 3}, false)
+	server := newTestServer(t)
+	server.topics.create("payments", 1, false)
+	server.topics.create("orders", 3, false)
 
 	// Every version we support must give the same answer.
 	for version := int16(4); version <= 6; version++ {
@@ -175,9 +175,9 @@ func TestMetadataForAllTopics(t *testing.T) {
 }
 
 func TestMetadataForNamedTopics(t *testing.T) {
-	server := newTestServer()
-	server.topics.create(topic{name: "orders", partitions: 3}, false)
-	server.topics.create(topic{name: "payments", partitions: 1}, false)
+	server := newTestServer(t)
+	server.topics.create("orders", 3, false)
+	server.topics.create("payments", 1, false)
 
 	response, err := server.handleRequest(metadataRequest(6, []string{"orders", "missing"}))
 	if err != nil {
@@ -196,8 +196,8 @@ func TestMetadataForNamedTopics(t *testing.T) {
 
 // An empty list is not the same as no list: the client wants the brokers only.
 func TestMetadataForNoTopics(t *testing.T) {
-	server := newTestServer()
-	server.topics.create(topic{name: "orders", partitions: 3}, false)
+	server := newTestServer(t)
+	server.topics.create("orders", 3, false)
 
 	response, err := server.handleRequest(metadataRequest(6, []string{}))
 	if err != nil {

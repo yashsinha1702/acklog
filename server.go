@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync"
 )
 
 // maxRequestSize is the largest request we accept, in bytes. Every request
@@ -26,13 +27,29 @@ type Server struct {
 	port int32
 
 	topics *topicStore
+
+	// To stop cleanly, Close has to shut the open connections and wait for
+	// the goroutines that are serving them. So the server keeps track of both.
+	mu          sync.Mutex
+	connections map[net.Conn]bool
+	closed      bool
+	serving     sync.WaitGroup // counts the goroutines serving a connection
 }
 
-// Listen opens a TCP port. The address "127.0.0.1:0" asks the operating
-// system for any free port, which is what the tests use.
-func Listen(address string) (*Server, error) {
+// Listen opens the data folder and a TCP port. The address "127.0.0.1:0" asks
+// the operating system for any free port, which is what the tests use.
+//
+// With syncWrites the broker waits for the disk to confirm every write before
+// it tells a client that the write is done.
+func Listen(address, dataDir string, syncWrites bool) (*Server, error) {
+	topics, err := openTopicStore(dataDir, syncWrites)
+	if err != nil {
+		return nil, fmt.Errorf("opening the data folder: %w", err)
+	}
+
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
+		topics.close()
 		return nil, err
 	}
 
@@ -45,10 +62,11 @@ func Listen(address string) (*Server, error) {
 	}
 
 	return &Server{
-		listener: listener,
-		host:     host,
-		port:     int32(listeningOn.Port),
-		topics:   newTopicStore(),
+		listener:    listener,
+		host:        host,
+		port:        int32(listeningOn.Port),
+		topics:      topics,
+		connections: make(map[net.Conn]bool),
 	}, nil
 }
 
@@ -57,10 +75,20 @@ func (s *Server) Addr() string {
 	return s.listener.Addr().String()
 }
 
-// Close stops the server from accepting new connections. Connections that
-// are already open stay open until the client closes them.
+// Close stops the server. It takes no new connections, shuts the open ones,
+// waits until no request is being handled any more, and then closes the files.
 func (s *Server) Close() error {
-	return s.listener.Close()
+	s.mu.Lock()
+	s.closed = true
+	err := s.listener.Close()
+	for conn := range s.connections {
+		conn.Close() // the goroutine serving it notices and stops
+	}
+	s.mu.Unlock()
+
+	s.serving.Wait()
+	s.topics.close()
+	return err
 }
 
 // Serve accepts connections until Close is called. Each connection runs in
@@ -74,8 +102,38 @@ func (s *Server) Serve() error {
 		if err != nil {
 			return err
 		}
-		go s.handleConnection(conn)
+
+		if !s.track(conn) {
+			conn.Close() // the server is closing
+			continue
+		}
+		go func() {
+			defer s.serving.Done()
+			defer s.forget(conn)
+			s.handleConnection(conn)
+		}()
 	}
+}
+
+// track remembers an open connection and counts the goroutine that is about
+// to serve it. It returns false if the server is closing.
+func (s *Server) track(conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		return false
+	}
+	s.connections[conn] = true
+	s.serving.Add(1)
+	return true
+}
+
+func (s *Server) forget(conn net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.connections, conn)
 }
 
 // handleConnection talks to one client until it disconnects.
@@ -89,8 +147,8 @@ func (s *Server) handleConnection(conn net.Conn) {
 
 	for {
 		request, err := readFrame(conn)
-		if err == io.EOF {
-			return // the client closed the connection
+		if err == io.EOF || errors.Is(err, net.ErrClosed) {
+			return // the client closed the connection, or the server is closing
 		}
 		if err != nil {
 			log.Printf("%s: reading request: %v", conn.RemoteAddr(), err)

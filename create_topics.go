@@ -94,5 +94,5 @@ func (s *Server) createTopic(t newTopic, checkOnly bool) (int16, string) {
 		return errorInvalidReplicationFactor, "the replication factor must be 1, because there is only one broker"
 	}
 
-	return s.topics.create(topic{name: t.name, partitions: partitions}, checkOnly)
+	return s.topics.create(t.name, int(partitions), checkOnly)
 }

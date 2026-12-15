@@ -70,15 +70,15 @@ func (s *Server) handleMetadata(header requestHeader, r *reader) ([]byte, error)
 }
 
 // writeTopicMetadata describes one topic and each of its partitions.
-func writeTopicMetadata(w *writer, version int16, t topic) {
+func writeTopicMetadata(w *writer, version int16, t *topic) {
 	w.int16(errorNone)
 	w.string(t.name)
 	w.bool(false) // not an internal topic (one that Kafka creates for its own use)
 
-	w.arrayLength(int(t.partitions))
-	for partition := int32(0); partition < t.partitions; partition++ {
+	w.arrayLength(len(t.partitions))
+	for partition := range t.partitions {
 		w.int16(errorNone)
-		w.int32(partition)
+		w.int32(int32(partition))
 
 		// The leader is the broker that clients must send this partition's
 		// messages to and read them from.

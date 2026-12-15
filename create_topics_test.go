@@ -65,7 +65,7 @@ func createOne(t *testing.T, server *Server, request []byte) topicResult {
 // ---- the formats, byte by byte ----
 
 func TestCreateTopicsBytes(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 
 	got, err := server.handleRequest([]byte{
 		0, 19, // api key: CreateTopics
@@ -98,8 +98,8 @@ func TestCreateTopicsBytes(t *testing.T) {
 	}
 
 	created, found := server.topics.get("orders")
-	if !found || created.partitions != 3 {
-		t.Errorf("after the request the topic is %+v (found: %v), want 3 partitions", created, found)
+	if !found || len(created.partitions) != 3 {
+		t.Errorf("after the request the topic has %d partitions (found: %v), want 3", len(created.partitions), found)
 	}
 }
 
@@ -123,8 +123,8 @@ func TestCreateTopicsChecksTheRequest(t *testing.T) {
 		{"no copies", "nocopies", 1, 0, errorInvalidReplicationFactor},
 	}
 
-	server := newTestServer()
-	server.topics.create(topic{name: "orders", partitions: 1}, false)
+	server := newTestServer(t)
+	server.topics.create("orders", 1, false)
 
 	for _, c := range cases {
 		result := createOne(t, server, createTopicsRequest(4, c.name, c.partitions, c.replicationFactor, false))
@@ -142,13 +142,13 @@ func TestCreateTopicsChecksTheRequest(t *testing.T) {
 		}
 	}
 
-	if chosen, _ := server.topics.get("defaults"); chosen.partitions != defaultPartitions {
-		t.Errorf("when the client lets us choose, got %d partitions, want %d", chosen.partitions, defaultPartitions)
+	if chosen, _ := server.topics.get("defaults"); len(chosen.partitions) != defaultPartitions {
+		t.Errorf("when the client lets us choose, got %d partitions, want %d", len(chosen.partitions), defaultPartitions)
 	}
 }
 
 func TestCreateTopicsCheckOnly(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 
 	result := createOne(t, server, createTopicsRequest(4, "orders", 1, 1, true))
 
@@ -163,7 +163,7 @@ func TestCreateTopicsCheckOnly(t *testing.T) {
 // We do not let clients choose brokers or send topic configs yet. Saying so is
 // better than accepting the request and quietly ignoring part of it.
 func TestCreateTopicsRefusesWhatItCannotDo(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 
 	withAssignment := newRequest(apiKeyCreateTopics, 4, 7)
 	withAssignment.arrayLength(1) // one topic
@@ -199,14 +199,14 @@ func TestCreateTopicsRefusesWhatItCannotDo(t *testing.T) {
 	}
 
 	if len(server.topics.all()) != 0 {
-		t.Errorf("a refused topic was created anyway: %+v", server.topics.all())
+		t.Errorf("a refused topic was created anyway")
 	}
 }
 
 // One request can ask for several topics. Each gets its own answer, in order,
 // and a problem with one does not stop the others.
 func TestCreateSeveralTopicsInOneRequest(t *testing.T) {
-	server := newTestServer()
+	server := newTestServer(t)
 
 	request := newRequest(apiKeyCreateTopics, 4, 7)
 	request.arrayLength(3)
@@ -236,7 +236,7 @@ func TestCreateSeveralTopicsInOneRequest(t *testing.T) {
 		}
 	}
 	if len(server.topics.all()) != 2 {
-		t.Errorf("got topics %+v, want first and third", server.topics.all())
+		t.Errorf("got %d topics, want 2: first and third", len(server.topics.all()))
 	}
 }
 
