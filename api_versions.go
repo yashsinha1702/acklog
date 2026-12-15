@@ -8,10 +8,6 @@ package main
 
 const apiKeyApiVersions = 18
 
-// errorUnsupportedVersion is Kafka's error code for "I do not speak that
-// version of this operation".
-const errorUnsupportedVersion = 35
-
 // supportedAPI says that we handle one operation, from minVersion to
 // maxVersion inclusive.
 type supportedAPI struct {
