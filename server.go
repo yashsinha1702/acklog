@@ -140,6 +140,10 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 		return nil, fmt.Errorf("reading request header: %w", r.err)
 	}
 
-	// No operations are supported yet.
-	return nil, fmt.Errorf("api key %d is not supported yet", header.apiKey)
+	switch header.apiKey {
+	case apiKeyApiVersions:
+		return handleApiVersions(header, r)
+	default:
+		return nil, fmt.Errorf("api key %d is not supported yet", header.apiKey)
+	}
 }

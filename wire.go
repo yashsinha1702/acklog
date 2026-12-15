@@ -1,7 +1,7 @@
 package main
 
-// This file holds the small helpers that turn bytes into values, following
-// the rules of the Kafka wire protocol.
+// This file holds the small helpers that turn bytes into values and values
+// into bytes, following the rules of the Kafka wire protocol.
 //
 // The rules we need so far:
 //
@@ -112,4 +112,26 @@ func (r *reader) skipTaggedFields() {
 		size := r.uvarint()
 		r.take(int(size))
 	}
+}
+
+// writer builds the bytes of one response, field by field.
+type writer struct {
+	buf []byte
+}
+
+func (w *writer) int16(value int16) {
+	w.buf = binary.BigEndian.AppendUint16(w.buf, uint16(value))
+}
+
+func (w *writer) int32(value int32) {
+	w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(value))
+}
+
+func (w *writer) uvarint(value uint64) {
+	w.buf = binary.AppendUvarint(w.buf, value)
+}
+
+// noTaggedFields writes an empty tagged-fields section: a count of zero.
+func (w *writer) noTaggedFields() {
+	w.uvarint(0)
 }

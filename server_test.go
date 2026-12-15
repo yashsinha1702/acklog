@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"io"
 	"net"
 	"testing"
@@ -43,12 +44,51 @@ func send(t *testing.T, conn net.Conn, request []byte) {
 	}
 }
 
+// receive reads one response and returns it without the 4-byte size.
+func receive(t *testing.T, conn net.Conn) []byte {
+	t.Helper()
+	response, err := readFrame(conn)
+	if err != nil {
+		t.Fatalf("reading response: %v", err)
+	}
+	return response
+}
+
 // expectClosed checks that the server has closed the connection.
 func expectClosed(t *testing.T, conn net.Conn) {
 	t.Helper()
 	_, err := conn.Read(make([]byte, 1))
 	if err != io.EOF {
 		t.Fatalf("expected the server to close the connection, got: %v", err)
+	}
+}
+
+// ---- several requests on one connection ----
+
+// A client may send several requests without waiting. The answers must come
+// back in the same order.
+func TestTwoRequestsAtOnce(t *testing.T) {
+	conn := connect(t, startServer(t))
+
+	first := []byte{0, 18, 0, 0, 0, 0, 0, 1, 0, 4, 't', 'e', 's', 't'}  // correlation ID 1
+	second := []byte{0, 18, 0, 0, 0, 0, 0, 2, 0, 4, 't', 'e', 's', 't'} // correlation ID 2
+
+	// Put both requests, each with its size in front, into a single write.
+	var both []byte
+	for _, request := range [][]byte{first, second} {
+		both = binary.BigEndian.AppendUint32(both, uint32(len(request)))
+		both = append(both, request...)
+	}
+	if _, err := conn.Write(both); err != nil {
+		t.Fatalf("sending requests: %v", err)
+	}
+
+	for _, wantID := range []uint32{1, 2} {
+		response := receive(t, conn)
+		gotID := binary.BigEndian.Uint32(response[:4])
+		if gotID != wantID {
+			t.Errorf("got the answer to request %d, want %d", gotID, wantID)
+		}
 	}
 }
 
