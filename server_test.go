@@ -122,3 +122,26 @@ func TestUnknownApiKeyClosesConnection(t *testing.T) {
 	})
 	expectClosed(t, conn)
 }
+
+// A broker must survive anything a client sends: if the code handling one
+// connection crashes, the whole broker goes down with it. This test hands the
+// request handler random bytes. Any answer is fine (a response or an error);
+// crashing is not.
+//
+// "go test" runs it only on the examples below. To try millions of random
+// inputs:
+//
+//	go test -fuzz=FuzzHandleRequest -fuzztime=30s -fuzzminimizetime=2s
+//
+// (Without the last flag, Go can spend a minute at a time shrinking an input
+// it found interesting, and the counter looks stuck at 0/sec.)
+func FuzzHandleRequest(f *testing.F) {
+	f.Add([]byte{0, 18, 0, 0, 0, 0, 0, 7, 0, 4, 't', 'e', 's', 't'})
+	f.Add([]byte{0, 18, 0, 3, 0, 0, 0, 8, 0, 4, 't', 'e', 's', 't', 0, 5, 'm', 'y', 'g', 'o', 4, '0', '.', '1', 0})
+	f.Add([]byte{0, 18, 0, 99, 0, 0, 0, 9, 0, 4, 't', 'e', 's', 't', 1, 2, 3, 4, 5})
+
+	server := &Server{}
+	f.Fuzz(func(t *testing.T, request []byte) {
+		server.handleRequest(request)
+	})
+}
