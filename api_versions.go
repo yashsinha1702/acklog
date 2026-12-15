@@ -23,7 +23,20 @@ var apiVersionsRange = supportedAPI{apiKey: apiKeyApiVersions, minVersion: 0, ma
 // supportedAPIs is what we tell clients we can do. It grows as the broker
 // learns new operations.
 var supportedAPIs = []supportedAPI{
+	// Metadata versions 4 to 6 share one request format, and their responses
+	// differ in a single field.
+	{apiKey: apiKeyMetadata, minVersion: 4, maxVersion: 6},
 	apiVersionsRange,
+}
+
+// isSupported reports whether we handle this version of this operation.
+func isSupported(apiKey, version int16) bool {
+	for _, api := range supportedAPIs {
+		if api.apiKey == apiKey {
+			return version >= api.minVersion && version <= api.maxVersion
+		}
+	}
+	return false
 }
 
 // handleApiVersions reads the rest of an ApiVersions request (the header has

@@ -23,6 +23,23 @@ func startServer(t *testing.T) string {
 	return server.Addr()
 }
 
+// newTestServer makes a server that is not listening on the network, for tests
+// that hand requests straight to the request handler.
+func newTestServer() *Server {
+	return &Server{host: "127.0.0.1", port: 9092, topics: newTopicStore()}
+}
+
+// newRequest starts the bytes of a request with the header that every request
+// has. The test then adds the fields of the request itself.
+func newRequest(apiKey, version int16, correlationID int32) *writer {
+	w := &writer{}
+	w.int16(apiKey)
+	w.int16(version)
+	w.int32(correlationID)
+	w.string("test") // client ID
+	return w
+}
+
 // connect opens a TCP connection to the server, the way a client would.
 func connect(t *testing.T, address string) net.Conn {
 	t.Helper()
@@ -140,7 +157,11 @@ func FuzzHandleRequest(f *testing.F) {
 	f.Add([]byte{0, 18, 0, 3, 0, 0, 0, 8, 0, 4, 't', 'e', 's', 't', 0, 5, 'm', 'y', 'g', 'o', 4, '0', '.', '1', 0})
 	f.Add([]byte{0, 18, 0, 99, 0, 0, 0, 9, 0, 4, 't', 'e', 's', 't', 1, 2, 3, 4, 5})
 
-	server := &Server{}
+	// A Metadata request for all topics, and one for a topic by name.
+	f.Add([]byte{0, 3, 0, 6, 0, 0, 0, 1, 0, 4, 't', 'e', 's', 't', 0xff, 0xff, 0xff, 0xff, 1})
+	f.Add([]byte{0, 3, 0, 4, 0, 0, 0, 2, 0, 4, 't', 'e', 's', 't', 0, 0, 0, 1, 0, 2, 'h', 'i', 0})
+
+	server := newTestServer()
 	f.Fuzz(func(t *testing.T, request []byte) {
 		server.handleRequest(request)
 	})

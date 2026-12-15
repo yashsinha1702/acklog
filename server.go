@@ -18,6 +18,14 @@ const maxRequestSize = 16 * 1024 * 1024
 // the requests that arrive on them.
 type Server struct {
 	listener net.Listener
+
+	// The address we give to clients. A client connects to any broker it
+	// knows, asks it for the list of brokers, and from then on uses the
+	// addresses in that list.
+	host string
+	port int32
+
+	topics *topicStore
 }
 
 // Listen opens a TCP port. The address "127.0.0.1:0" asks the operating
@@ -27,7 +35,21 @@ func Listen(address string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{listener: listener}, nil
+
+	listeningOn := listener.Addr().(*net.TCPAddr)
+	host := listeningOn.IP.String()
+	if listeningOn.IP.IsUnspecified() {
+		// We are listening on every network interface (an address like
+		// "0.0.0.0"), and that is not something a client can connect to.
+		host = "localhost"
+	}
+
+	return &Server{
+		listener: listener,
+		host:     host,
+		port:     int32(listeningOn.Port),
+		topics:   newTopicStore(),
+	}, nil
 }
 
 // Addr returns the address the server is listening on, like "127.0.0.1:9092".
@@ -140,10 +162,20 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 		return nil, fmt.Errorf("reading request header: %w", r.err)
 	}
 
-	switch header.apiKey {
-	case apiKeyApiVersions:
+	if header.apiKey == apiKeyApiVersions {
+		// ApiVersions must answer even when it does not know the version the
+		// client used, so it checks the version itself.
 		return handleApiVersions(header, r)
+	}
+
+	if !isSupported(header.apiKey, header.apiVersion) {
+		return nil, fmt.Errorf("api key %d version %d is not supported", header.apiKey, header.apiVersion)
+	}
+
+	switch header.apiKey {
+	case apiKeyMetadata:
+		return s.handleMetadata(header, r)
 	default:
-		return nil, fmt.Errorf("api key %d is not supported yet", header.apiKey)
+		return nil, fmt.Errorf("api key %d is in the supported list but has no handler", header.apiKey)
 	}
 }
