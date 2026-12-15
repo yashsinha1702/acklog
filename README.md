@@ -74,8 +74,10 @@ What the broker promises:
   (`fsync`) before it answers the producer. Start it with `-fsync=false` to
   skip the wait: faster, but a power cut can lose the last messages.
 - **A crash cannot leave half a message behind.** At startup each file is
-  read from the start. A piece of a batch at the end, or a batch whose
-  checksum is wrong, is cut off. Nobody was told that batch was stored.
+  read from the start and every batch's checksum is checked. A piece of a
+  batch at the end is cut off; the producer was never told it was stored.
+  A batch with a wrong checksum is cut off too, with everything after it,
+  and the broker logs how many bytes it removed.
 - **A crash cannot leave half a topic behind.** A new topic's folder is built
   under a temporary name and renamed when it is complete.
 

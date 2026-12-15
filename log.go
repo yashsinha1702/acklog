@@ -49,6 +49,10 @@ func openPartitionLog(path string, syncWrites bool) (*partitionLog, error) {
 // If the broker stopped in the middle of writing a batch, the file ends with a
 // piece of a batch. That piece is cut off. The producer was never told that
 // the batch was stored, so nothing that was promised is lost.
+//
+// A batch whose checksum is wrong is cut off as well, together with everything
+// after it. That can only happen if the disk lost or changed data, and the
+// broker will not hand out messages it cannot trust.
 func (l *partitionLog) recover() error {
 	stat, err := l.file.Stat()
 	if err != nil {

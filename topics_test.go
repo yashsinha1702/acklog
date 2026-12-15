@@ -143,6 +143,32 @@ func TestTopicsAndMessagesSurviveARestart(t *testing.T) {
 	}
 }
 
+// Every other test skips the wait for the disk, to stay fast. This one keeps
+// it on, the way the broker runs by default.
+func TestStoringWhileWaitingForTheDisk(t *testing.T) {
+	dir := t.TempDir()
+	store, err := openTopicStore(dir, true)
+	if err != nil {
+		t.Fatalf("opening the topic store: %v", err)
+	}
+	mustCreate(t, store, "orders", 2)
+	orders, _ := store.get("orders")
+	if offset := appendMessages(t, orders.partitions[1], "a", "b"); offset != 0 {
+		t.Errorf("the first batch got offset %d, want 0", offset)
+	}
+	store.close()
+
+	reopened, err := openTopicStore(dir, true)
+	if err != nil {
+		t.Fatalf("opening the topic store again: %v", err)
+	}
+	defer reopened.close()
+	orders, found := reopened.get("orders")
+	if !found || orders.partitions[1].nextOffset != 2 {
+		t.Errorf("after reopening, the topic or its 2 messages are missing")
+	}
+}
+
 // The broker was stopped in the middle of creating a topic. Nobody was told
 // that the topic exists, so after a restart it must not exist.
 func TestAHalfCreatedTopicIsRemovedAtStartup(t *testing.T) {
