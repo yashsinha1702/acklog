@@ -33,7 +33,6 @@ async function send(partition, values, options = {}) {
 try {
   await admin.connect()
   await admin.createTopics({ topics: [{ topic, numPartitions: 2 }] })
-  await admin.disconnect()
   await producer.connect()
 
   check((await send(0, ['a', 'b', 'c'])) === 0, 'the first 3 messages in partition 0 start at offset 0')
@@ -45,8 +44,14 @@ try {
   await producer.send({ topic, acks: 0, messages: [{ value: 'no answer wanted', partition: 0 }] })
   check((await send(0, ['f'])) === 6, 'a message sent with acks 0 took offset 5, so the next one got 6')
 
+  // Ask the broker where each partition ends.
+  const ends = await admin.fetchTopicOffsets(topic)
+  const endOf = (partition) => Number(ends.find((p) => p.partition === partition).high)
+  check(endOf(0) === 7 && endOf(1) === 2, 'the broker reports 7 messages in partition 0 and 2 in partition 1')
+
   await producer.disconnect()
-  console.log(`\nThe messages are in the broker's data folder, under ${topic}/`)
+  await admin.disconnect()
+  console.log(`\nTo read the messages:  python watch.py ${topic}`)
 } catch (error) {
   console.error(`FAILED ${error.message}`)
   process.exit(1)
