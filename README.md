@@ -11,11 +11,11 @@ on its own, and delivered again if that consumer fails.
 
 ## Where it is now
 
-**Stage 1, step 3.** A client can connect, create topics and send messages.
-Topics and messages are stored on disk and are still there after a restart.
-Messages cannot be read back by a client yet; that is the next step.
+**Stage 1, step 4.** A client can connect, create topics, send messages and
+read them back. Topics and messages are stored on disk and are still there
+after a restart.
 
-It answers four requests:
+It answers six requests:
 
 | Request | Versions | What the client uses it for |
 |---|---|---|
@@ -23,22 +23,29 @@ It answers four requests:
 | `Metadata` | 4 to 6 | to ask which brokers and topics exist |
 | `CreateTopics` | 2 to 4 | to create topics |
 | `Produce` | 3 to 7 | to send messages |
+| `Fetch` | 4 to 6 | to read messages |
+| `ListOffsets` | 2 to 3 | to ask where a partition starts and ends |
 
-Real clients, used without changes (checked 15 Dec 2026):
+Real clients, used without changes (checked 20 Dec 2026):
 
-| Client | Version | Connect, create and list topics | Send messages |
-|---|---|---|---|
-| kafkajs (Node.js) | 2.2.4 | yes | yes |
-| kafka-python | 3.0.13 | yes | yes, with `enable_idempotence=False` |
-| librdkafka (C), through `confluent-kafka` for Python | 2.16.0 | yes | not yet |
+| Client | Version | Topics | Send messages | Read messages |
+|---|---|---|---|---|
+| kafkajs (Node.js) | 2.2.4 | yes | yes | not yet |
+| kafka-python | 3.0.13 | yes | yes, with `enable_idempotence=False` | yes, a partition at a time |
+| librdkafka (C), through `confluent-kafka` for Python | 2.16.0 | yes | yes | yes, a partition at a time |
 
-Why the two gaps:
+Messages sent by one client are read correctly by the others, including
+compressed ones.
 
-- kafka-python by default asks the broker to spot batches that were sent
-  twice (an "idempotent producer"). The broker cannot do that yet, and it
-  says so instead of pretending.
-- librdkafka only sends messages in the current format to a broker that also
-  supports `Fetch`, which is the next step.
+Why the gaps:
+
+- **Consumer groups are missing.** In a group, the broker shares a topic's
+  partitions out between the consumers and remembers how far each has read.
+  kafkajs's consumer always uses a group, so it cannot read yet. The other
+  two can also read a partition directly, and that works.
+- **Spotting a batch that was sent twice is missing.** kafka-python asks for
+  this by default (an "idempotent producer"). The broker cannot do it yet,
+  and says so instead of pretending.
 
 Not supported yet. These are refused with an error, not quietly ignored:
 
@@ -47,6 +54,7 @@ Not supported yet. These are refused with an error, not quietly ignored:
 - topic configs, such as how long messages are kept
 - more than 1000 partitions in one topic
 - transactions, and messages in the formats older than record batches
+- finding the first message written after a point in time
 
 Also, a topic is never created just because a client asked about it. Kafka
 can be set up to do that; here the client is told the topic is unknown.
@@ -81,6 +89,18 @@ What the broker promises:
 - **A crash cannot leave half a topic behind.** A new topic's folder is built
   under a temporary name and renamed when it is complete.
 
+## How messages are read
+
+A consumer asks for a partition's messages from an offset onward. The broker
+keeps a list of where every batch starts in the file, finds the batch that
+holds that offset, and sends the batches from there on, byte for byte as they
+are stored.
+
+A consumer that has read everything asks again and is not answered straight
+away. The broker holds the request until a producer sends something, or until
+the time limit the consumer gave runs out. So a new message reaches a waiting
+consumer at once, and an idle consumer does not keep the broker busy.
+
 ## Run it
 
 You need [Go](https://go.dev/dl/) 1.24 or newer.
@@ -101,6 +121,7 @@ npm install
 node connect.mjs      # the handshake; add --debug to see the request and the response
 node topics.mjs       # create a topic and read it back
 node produce.mjs      # send messages and check their offsets
+node send.mjs <topic> <message>     # send one message
 ```
 
 With Python:
@@ -110,12 +131,24 @@ cd compat
 pip install -r requirements.txt
 python topics_librdkafka.py
 python topics_kafka_python.py
-python produce_kafka_python.py
+python roundtrip_librdkafka.py       # send messages and read them back
+python roundtrip_kafka_python.py
+python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>/0.log     # print the messages in a log file
 ```
 
-`read_log.py` uses kafka-python's own decoder, so it shows the file the way a
-Kafka client sees it.
+To watch a message travel from one client to another, use three terminals:
+the broker in the first, then
+
+```
+node send.mjs orders "first message"      # second terminal: creates the topic and sends
+python watch.py orders                    # third terminal: prints the topic, then waits
+node send.mjs orders "second message"     # second terminal again: it shows up in the third
+```
+
+`read_log.py` reads the file without going through the broker. It uses
+kafka-python's own decoder, so it shows the file the way a Kafka client sees
+it.
 
 ## The code
 
@@ -128,8 +161,11 @@ Kafka client sees it.
 | `metadata.go` | the `Metadata` request: which brokers and topics exist |
 | `create_topics.go` | the `CreateTopics` request |
 | `produce.go` | the `Produce` request: storing the messages a client sends |
+| `fetch.go` | the `Fetch` request: handing messages to a consumer, or waiting for some to arrive |
+| `list_offsets.go` | the `ListOffsets` request: where a partition starts and ends |
+| `signal.go` | how producers wake up the consumers that are waiting for messages |
 | `topics.go` | the topics the broker keeps, as folders on disk, and the rules for topic names |
-| `log.go` | the file behind one partition: adding batches, and checking the file at startup |
+| `log.go` | the file behind one partition: adding batches, reading them back, and checking the file at startup |
 | `batch.go` | the header of a record batch, the unit in which messages arrive |
 | `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
@@ -159,9 +195,10 @@ Stage 1, a single broker:
 - [x] answer `ApiVersions`
 - [x] `Metadata` and `CreateTopics`, so clients can see topics
 - [x] `Produce`: write messages to a log file on disk
-- [ ] `Fetch`: read them back
-- [ ] spotting batches that a producer sent twice (idempotent producers)
+- [x] `Fetch`: read them back
 - [ ] a benchmark
+- [ ] consumer groups, which most consumers use to share out a topic's partitions
+- [ ] spotting batches that a producer sent twice (idempotent producers)
 
 After that:
 
