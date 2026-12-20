@@ -444,18 +444,20 @@ func TestMessagesStayHiddenUntilTheDiskConfirmsThem(t *testing.T) {
 		return nil
 	}
 
-	// The three batches as they are stored.
-	a, b, c := makeBatch("a"), makeBatch("b"), makeBatch("c")
-	b[7], c[7] = 1, 2 // base offsets 1 and 2
+	// The four batches as they are stored.
+	a, b, c, d := makeBatch("a"), makeBatch("b"), makeBatch("c"), makeBatch("d")
+	b[7], c[7], d[7] = 1, 2, 3 // base offsets 1, 2 and 3
 
-	// shown returns what a consumer gets that reads from the start.
-	shown := func() []byte {
-		got, _, err := l.read(0, 1000000, true)
+	// shown returns what a consumer gets that reads from the start and takes
+	// at most maxBytes.
+	shown := func(maxBytes int) []byte {
+		got, _, err := l.read(0, maxBytes, true)
 		if err != nil {
 			t.Fatalf("reading: %v", err)
 		}
 		return got
 	}
+	const everything = 1000000
 
 	// send appends a message in the background and reports when the producer
 	// would be answered.
@@ -469,18 +471,23 @@ func TestMessagesStayHiddenUntilTheDiskConfirmsThem(t *testing.T) {
 		}()
 	}
 
-	// "b" is written and starts a sync, which does not finish yet. "c" is
-	// written while that sync is running.
+	// "b" is written and starts a sync, which does not finish yet. "c" and
+	// "d" are written while that sync is running.
 	send("b")
 	<-syncStarted
 	send("c")
 	waitUntilWritten(t, l, 3)
+	send("d")
+	waitUntilWritten(t, l, 4)
 
-	if got := shown(); !bytes.Equal(got, a) {
-		t.Errorf("with two batches unconfirmed, a consumer was shown %d bytes, want only the first batch (%d bytes)", len(got), len(a))
+	if got := shown(everything); !bytes.Equal(got, a) {
+		t.Errorf("with three batches unconfirmed, a consumer was shown %d bytes, want only the first batch (%d bytes)", len(got), len(a))
+	}
+	if got := shown(len(a) + len(b)); !bytes.Equal(got, a) {
+		t.Errorf("with three batches unconfirmed, a consumer with room for two batches was shown %d bytes, want only the first batch (%d bytes)", len(got), len(a))
 	}
 	if end := l.end(); end != 1 {
-		t.Errorf("with two batches unconfirmed, the log ended at offset %d, want 1", end)
+		t.Errorf("with three batches unconfirmed, the log ended at offset %d, want 1", end)
 	}
 	select {
 	case value := <-answered:
@@ -488,24 +495,26 @@ func TestMessagesStayHiddenUntilTheDiskConfirmsThem(t *testing.T) {
 	default:
 	}
 
-	// The first sync finishes. It began before "c" was written, so it
-	// confirms only "b", and "c" needs a sync of its own.
+	// The first sync finishes. It began before "c" and "d" were written, so
+	// it confirms only "b". The other two need a second sync, which they
+	// share.
 	letSyncFinish <- true
 	if value := <-answered; value != "b" {
 		t.Fatalf("the producer of %q was answered first, want b", value)
 	}
 	<-syncStarted
-	if got := shown(); !bytes.Equal(got, append(a, b...)) {
-		t.Errorf("with the last batch unconfirmed, a consumer was shown %d bytes, want the first two batches", len(got))
+	if got := shown(everything); !bytes.Equal(got, append(a, b...)) {
+		t.Errorf("with two batches unconfirmed, a consumer was shown %d bytes, want the first two batches", len(got))
 	}
 
-	// The second sync finishes.
+	// The second sync finishes, and both producers are answered.
 	letSyncFinish <- true
-	if value := <-answered; value != "c" {
-		t.Fatalf("the producer of %q was answered, want c", value)
+	if first, second := <-answered, <-answered; first+second != "cd" && first+second != "dc" {
+		t.Fatalf("the producers of %q and %q were answered, want c and d", first, second)
 	}
-	if got := shown(); !bytes.Equal(got, append(append(a, b...), c...)) {
-		t.Errorf("after the disk confirmed everything, a consumer was shown %d bytes, want all three batches", len(got))
+	want := append(append(append(a, b...), c...), d...)
+	if got := shown(everything); !bytes.Equal(got, want) {
+		t.Errorf("after the disk confirmed everything, a consumer was shown %d bytes, want all four batches", len(got))
 	}
 }
 
