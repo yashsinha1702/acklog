@@ -140,6 +140,20 @@ func TestReadAndWriteInt64(t *testing.T) {
 	}
 }
 
+func TestWriteBytes(t *testing.T) {
+	var w writer
+	w.bytes([]byte("abc"))
+	w.bytes(nil)
+
+	want := []byte{
+		0, 0, 0, 3, 'a', 'b', 'c', // 3 bytes
+		0, 0, 0, 0, // no bytes: length 0
+	}
+	if !bytes.Equal(w.buf, want) {
+		t.Errorf("got  %v\nwant %v", w.buf, want)
+	}
+}
+
 func TestReadBytes(t *testing.T) {
 	r := &reader{buf: []byte{
 		0, 0, 0, 3, 'a', 'b', 'c', // 3 bytes

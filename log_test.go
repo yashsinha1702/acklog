@@ -116,6 +116,123 @@ func TestManyWritersGetDifferentOffsets(t *testing.T) {
 	}
 }
 
+// ---- reading ----
+
+// threeBatches fills a log with three batches: offsets 0-2, 3-4 and 5. It
+// returns the bytes of each batch as they are stored.
+func threeBatches(t *testing.T, l *partitionLog) (first, second, third []byte) {
+	t.Helper()
+	appendMessages(t, l, "a", "b", "c")
+	appendMessages(t, l, "d", "e")
+	appendMessages(t, l, "f")
+
+	first = makeBatch("a", "b", "c")
+	second = makeBatch("d", "e")
+	second[7] = 3 // base offset 3
+	third = makeBatch("f")
+	third[7] = 5 // base offset 5
+	return first, second, third
+}
+
+func TestReadFromTheStartReturnsEverything(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	first, second, third := threeBatches(t, l)
+
+	got, nextOffset, err := l.read(0, 1000000, true)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := append(append(first, second...), third...)
+	if !bytes.Equal(got, want) {
+		t.Errorf("got %d bytes that are not the three batches (%d bytes)", len(got), len(want))
+	}
+	if nextOffset != 6 {
+		t.Errorf("got next offset %d, want 6", nextOffset)
+	}
+}
+
+// A consumer that asks for offset 4 gets the batch that holds it, which starts
+// at offset 3. Batches are never cut up; the consumer skips what it has seen.
+func TestReadFromTheMiddleOfABatch(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	_, second, third := threeBatches(t, l)
+
+	got, _, err := l.read(4, 1000000, true)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := append(second, third...); !bytes.Equal(got, want) {
+		t.Errorf("got %d bytes that are not the second and third batch (%d bytes)", len(got), len(want))
+	}
+}
+
+func TestReadStopsAtTheByteLimit(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	first, second, _ := threeBatches(t, l)
+
+	// Room for the first two batches and a bit, but not for the third.
+	got, _, err := l.read(0, len(first)+len(second)+10, true)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := append(first, second...); !bytes.Equal(got, want) {
+		t.Errorf("got %d bytes, want exactly the first two batches (%d bytes)", len(got), len(want))
+	}
+}
+
+func TestReadWithALimitSmallerThanTheFirstBatch(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	first, _, _ := threeBatches(t, l)
+
+	// When it must return something, the first batch comes back whole.
+	got, _, err := l.read(0, 10, true)
+	if err != nil || !bytes.Equal(got, first) {
+		t.Errorf("when at least one batch is wanted: got %d bytes (error %v), want the first batch", len(got), err)
+	}
+
+	// When it need not, nothing comes back.
+	got, _, err = l.read(0, 10, false)
+	if err != nil || len(got) != 0 {
+		t.Errorf("when the limit is strict: got %d bytes (error %v), want none", len(got), err)
+	}
+}
+
+func TestReadAtTheEndAndBeyond(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	threeBatches(t, l)
+
+	// Offset 6 is where the next message will go: nothing to read yet.
+	got, nextOffset, err := l.read(6, 1000000, true)
+	if err != nil || len(got) != 0 || nextOffset != 6 {
+		t.Errorf("at the end: got %d bytes, next offset %d, error %v; want nothing, 6 and no error", len(got), nextOffset, err)
+	}
+
+	for _, offset := range []int64{7, -1} {
+		if _, _, err := l.read(offset, 1000000, true); err != errOffsetOutOfRange {
+			t.Errorf("offset %d: got error %v, want errOffsetOutOfRange", offset, err)
+		}
+	}
+}
+
+// The list of where batches start lives in memory. It has to be built again
+// when the file is opened.
+func TestReadAfterReopening(t *testing.T) {
+	path := newLogFile(t)
+	l := openLog(t, path)
+	_, _, third := threeBatches(t, l)
+	l.close()
+
+	reopened := openLog(t, path)
+	got, _, err := reopened.read(5, 1000000, true)
+
+	if err != nil || !bytes.Equal(got, third) {
+		t.Errorf("got %d bytes (error %v), want the third batch", len(got), err)
+	}
+}
+
 // ---- stopping and starting again ----
 
 func TestLogContinuesAfterReopening(t *testing.T) {

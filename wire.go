@@ -61,6 +61,14 @@ func (r *reader) take(n int) []byte {
 	return taken
 }
 
+func (r *reader) int8() int8 {
+	b := r.take(1)
+	if b == nil {
+		return 0
+	}
+	return int8(b[0])
+}
+
 func (r *reader) int16() int16 {
 	b := r.take(2)
 	if b == nil {
@@ -209,6 +217,12 @@ func (w *writer) nullableString(value string) {
 		return
 	}
 	w.string(value)
+}
+
+// bytes writes a block of raw bytes: a 4-byte length, then the bytes.
+func (w *writer) bytes(value []byte) {
+	w.int32(int32(len(value)))
+	w.buf = append(w.buf, value...)
 }
 
 // arrayLength writes the count at the start of an old-style array. The items
