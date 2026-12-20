@@ -1,0 +1,171 @@
+package main
+
+// Benchmarks: how fast is the broker? Run them with
+//
+//	go test -run NONE -bench . -benchtime 2s
+//
+// ("-run NONE" skips the ordinary tests: none of them is called NONE.)
+//
+// Each benchmark starts a real broker, talks to it over TCP the way a client
+// does, and keeps its data in a folder next to the code, so that the disk
+// being measured is the disk the code is on.
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+// The benchmarks send batches of 10 messages of 100 bytes each.
+const (
+	benchMessagesPerBatch = 10
+	benchMessageSize      = 100
+)
+
+func benchBatch() []byte {
+	values := make([]string, benchMessagesPerBatch)
+	for i := range values {
+		values[i] = strings.Repeat("x", benchMessageSize)
+	}
+	return makeBatch(values...)
+}
+
+// benchServer starts a broker with one topic, "bench", that has one partition.
+func benchServer(b *testing.B, syncWrites bool) *Server {
+	b.Helper()
+	dataDir, err := os.MkdirTemp(".", "bench-data-")
+	if err != nil {
+		b.Fatalf("making a data folder: %v", err)
+	}
+	b.Cleanup(func() { os.RemoveAll(dataDir) })
+
+	server, err := Listen("127.0.0.1:0", dataDir, syncWrites)
+	if err != nil {
+		b.Fatalf("starting server: %v", err)
+	}
+	go server.Serve()
+	b.Cleanup(func() { server.Close() })
+
+	if code, message := server.topics.create("bench", 1, false); code != errorNone {
+		b.Fatalf("creating the topic: %s", message)
+	}
+	return server
+}
+
+// BenchmarkProduce measures sending messages. Every producer has its own
+// connection and sends one request after another, waiting for each answer.
+//
+// With fsync on, the broker answers only when the messages are on the disk.
+func BenchmarkProduce(b *testing.B) {
+	for _, syncWrites := range []bool{false, true} {
+		for _, producers := range []int{1, 8, 64} {
+			name := fmt.Sprintf("fsync=%v/producers=%d", syncWrites, producers)
+			b.Run(name, func(b *testing.B) { benchmarkProduce(b, syncWrites, producers) })
+		}
+	}
+}
+
+func benchmarkProduce(b *testing.B, syncWrites bool, producers int) {
+	server := benchServer(b, syncWrites)
+	partition := mustGetPartition(b, server)
+	batch := benchBatch()
+	request := produceRequest(7, -1, "bench", 0, batch)
+
+	connections := make([]net.Conn, producers)
+	for i := range connections {
+		conn, err := net.Dial("tcp", server.Addr())
+		if err != nil {
+			b.Fatalf("connecting: %v", err)
+		}
+		defer conn.Close()
+		connections[i] = conn
+	}
+
+	// The producers share out b.N requests between them.
+	remaining := int64(b.N)
+	var failed atomic.Bool
+	var done sync.WaitGroup
+
+	b.SetBytes(int64(len(batch)))
+	b.ResetTimer()
+	for _, conn := range connections {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			for atomic.AddInt64(&remaining, -1) >= 0 {
+				if err := writeFrame(conn, request); err != nil {
+					failed.Store(true)
+					return
+				}
+				if _, err := readFrame(conn); err != nil {
+					failed.Store(true)
+					return
+				}
+			}
+		}()
+	}
+	done.Wait()
+	b.StopTimer()
+
+	if failed.Load() {
+		b.Fatalf("a request failed")
+	}
+	if stored := partition.end(); stored != int64(b.N)*benchMessagesPerBatch {
+		b.Fatalf("the broker stored %d messages, want %d", stored, int64(b.N)*benchMessagesPerBatch)
+	}
+	b.ReportMetric(float64(b.N)*benchMessagesPerBatch/b.Elapsed().Seconds(), "messages/s")
+}
+
+func mustGetPartition(b *testing.B, server *Server) *partitionLog {
+	b.Helper()
+	t, found := server.topics.get("bench")
+	if !found {
+		b.Fatalf("the topic is gone")
+	}
+	return t.partitions[0]
+}
+
+// BenchmarkFetch measures reading messages. Each request asks for up to 1 MB
+// of messages from the start of a partition that already holds 20,000
+// batches, about 23 MB.
+func BenchmarkFetch(b *testing.B) {
+	server := benchServer(b, false)
+	batch := benchBatch()
+	partition := mustGetPartition(b, server)
+	for i := 0; i < 20000; i++ {
+		if _, err := partition.append(append([]byte(nil), batch...), benchMessagesPerBatch); err != nil {
+			b.Fatalf("filling the partition: %v", err)
+		}
+	}
+
+	conn, err := net.Dial("tcp", server.Addr())
+	if err != nil {
+		b.Fatalf("connecting: %v", err)
+	}
+	defer conn.Close()
+
+	// fetchRequest asks for at most 1,000,000 bytes.
+	request := fetchRequest(6, "bench", 0, 0, 0, 1)
+	batchesPerResponse := 1000000 / len(batch)
+
+	b.SetBytes(int64(batchesPerResponse * len(batch)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := writeFrame(conn, request); err != nil {
+			b.Fatalf("sending: %v", err)
+		}
+		response, err := readFrame(conn)
+		if err != nil {
+			b.Fatalf("receiving: %v", err)
+		}
+		if len(response) < batchesPerResponse*len(batch) {
+			b.Fatalf("got a response of %d bytes, want about 1 MB of messages", len(response))
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(b.N)*float64(batchesPerResponse)*benchMessagesPerBatch/b.Elapsed().Seconds(), "messages/s")
+}

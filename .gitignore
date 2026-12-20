@@ -7,3 +7,6 @@ node_modules/
 
 # where the broker keeps topics and messages when started with "go run ."
 /data/
+
+# data written by the benchmarks
+/bench-data-*/
