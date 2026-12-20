@@ -40,7 +40,11 @@ func newTestServer(t testing.TB) *Server {
 		t.Fatalf("opening the topic store: %v", err)
 	}
 	t.Cleanup(topics.close)
-	return &Server{host: "127.0.0.1", port: 9092, topics: topics}
+
+	server := newServer(topics)
+	server.host = "127.0.0.1"
+	server.port = 9092
+	return server
 }
 
 // newRequest starts the bytes of a request with the header that every request
@@ -192,7 +196,11 @@ func FuzzHandleRequest(f *testing.F) {
 	produce.buf = append(produce.buf, realBatch...)
 	f.Add(produce.buf)
 
+	// A Fetch request for the same partition.
+	f.Add(fetchRequest(6, "hi", 0, 0, 0, 1))
+
 	server := newTestServer(f)
+	server.maxFetchWait = 0 // a random request must not make the test sit and wait for messages
 	f.Fuzz(func(t *testing.T, request []byte) {
 		server.handleRequest(request)
 	})

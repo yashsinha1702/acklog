@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
 )
 
 // maxRequestSize is the largest request we accept, in bytes. Every request
@@ -28,12 +29,32 @@ type Server struct {
 
 	topics *topicStore
 
+	// A consumer that has read everything waits for more. Producers announce
+	// new messages here, and the waiting consumers look again.
+	newMessages *signal
+
+	// The longest a consumer may be kept waiting for new messages, whatever
+	// it asks for.
+	maxFetchWait time.Duration
+
 	// To stop cleanly, Close has to shut the open connections and wait for
 	// the goroutines that are serving them. So the server keeps track of both.
 	mu          sync.Mutex
 	connections map[net.Conn]bool
 	closed      bool
+	closing     chan struct{}  // closed when Close is called, to end any waiting
 	serving     sync.WaitGroup // counts the goroutines serving a connection
+}
+
+// newServer makes a server around a set of topics. It is not listening yet.
+func newServer(topics *topicStore) *Server {
+	return &Server{
+		topics:       topics,
+		newMessages:  newSignal(),
+		maxFetchWait: time.Minute,
+		connections:  make(map[net.Conn]bool),
+		closing:      make(chan struct{}),
+	}
 }
 
 // Listen opens the data folder and a TCP port. The address "127.0.0.1:0" asks
@@ -61,13 +82,11 @@ func Listen(address, dataDir string, syncWrites bool) (*Server, error) {
 		host = "localhost"
 	}
 
-	return &Server{
-		listener:    listener,
-		host:        host,
-		port:        int32(listeningOn.Port),
-		topics:      topics,
-		connections: make(map[net.Conn]bool),
-	}, nil
+	server := newServer(topics)
+	server.listener = listener
+	server.host = host
+	server.port = int32(listeningOn.Port)
+	return server, nil
 }
 
 // Addr returns the address the server is listening on, like "127.0.0.1:9092".
@@ -79,6 +98,9 @@ func (s *Server) Addr() string {
 // waits until no request is being handled any more, and then closes the files.
 func (s *Server) Close() error {
 	s.mu.Lock()
+	if !s.closed {
+		close(s.closing)
+	}
 	s.closed = true
 	err := s.listener.Close()
 	for conn := range s.connections {
@@ -237,6 +259,8 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 	switch header.apiKey {
 	case apiKeyProduce:
 		return s.handleProduce(header, r)
+	case apiKeyFetch:
+		return s.handleFetch(header, r)
 	case apiKeyMetadata:
 		return s.handleMetadata(header, r)
 	case apiKeyCreateTopics:

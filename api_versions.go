@@ -26,6 +26,9 @@ var supportedAPIs = []supportedAPI{
 	// Produce version 3 is the first that carries messages in today's batch
 	// format. Version 8 changes the response, so we stop at 7.
 	{apiKey: apiKeyProduce, minVersion: 3, maxVersion: 7},
+	// Fetch version 4 is the oldest that Kafka itself still accepts. Version
+	// 7 adds "fetch sessions", which we do not have.
+	{apiKey: apiKeyFetch, minVersion: 4, maxVersion: 6},
 	// Metadata versions 4 to 6 share one request format, and their responses
 	// differ in a single field.
 	{apiKey: apiKeyMetadata, minVersion: 4, maxVersion: 6},

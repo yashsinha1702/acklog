@@ -48,15 +48,20 @@ func (s *Server) handleProduce(header requestHeader, r *reader) ([]byte, error) 
 		return nil, r.err
 	}
 
-	somethingFailed := false
+	somethingFailed, somethingStored := false, false
 	for i := range topics {
 		for j := range topics[i].batches {
 			b := &topics[i].batches[j]
 			b.errorCode, b.baseOffset = s.storeBatch(acks, topics[i].name, b.partition, b.batch)
-			if b.errorCode != errorNone {
+			if b.errorCode == errorNone {
+				somethingStored = true
+			} else {
 				somethingFailed = true
 			}
 		}
+	}
+	if somethingStored {
+		s.newMessages.announce() // wake the consumers that are waiting for messages
 	}
 
 	// "acks" says how sure the producer wants to be before it carries on:

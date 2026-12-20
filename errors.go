@@ -5,6 +5,7 @@ package main
 // we use, under the names Kafka gives them.
 const (
 	errorNone                        int16 = 0
+	errorOffsetOutOfRange            int16 = 1  // a consumer asked for an offset the partition does not hold
 	errorCorruptMessage              int16 = 2  // a batch of messages is damaged or malformed
 	errorUnknownTopicOrPartition     int16 = 3  // the topic does not exist
 	errorInvalidTopic                int16 = 17 // the topic name is not allowed
