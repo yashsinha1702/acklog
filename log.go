@@ -111,18 +111,22 @@ func (l *partitionLog) recover() error {
 		l.writtenOffset += info.messages
 	}
 
-	// Everything that passed the check counts as safe.
-	l.safeSize, l.safeOffset, l.safeBatches = l.writtenSize, l.writtenOffset, len(l.batches)
-
-	if l.writtenSize == fileSize {
-		return nil
+	if l.writtenSize < fileSize {
+		log.Printf("%s: the bytes after position %d are not a valid batch, removing the last %d bytes",
+			l.path, l.writtenSize, fileSize-l.writtenSize)
+		if err := l.file.Truncate(l.writtenSize); err != nil {
+			return err
+		}
 	}
-	log.Printf("%s: the bytes after position %d are not a valid batch, removing the last %d bytes",
-		l.path, l.writtenSize, fileSize-l.writtenSize)
-	if err := l.file.Truncate(l.writtenSize); err != nil {
+
+	// The last batches may have been written just before the broker stopped,
+	// without the disk ever confirming them. Wait for the disk once now, so
+	// that everything in the file is safe before consumers are shown it.
+	if err := l.waitForDisk(); err != nil {
 		return err
 	}
-	return l.file.Sync()
+	l.safeSize, l.safeOffset, l.safeBatches = l.writtenSize, l.writtenOffset, len(l.batches)
+	return nil
 }
 
 // readBatchAt reads the batch that starts at the given position in the file.
