@@ -11,9 +11,10 @@ on its own, and delivered again if that consumer fails.
 
 ## Where it is now
 
-**Stage 1, step 4.** A client can connect, create topics, send messages and
+**Stage 1, step 5.** A client can connect, create topics, send messages and
 read them back. Topics and messages are stored on disk and are still there
-after a restart.
+after a restart. Producers that send at the same moment share the wait for
+the disk, and there are benchmarks that show what that is worth.
 
 It answers six requests:
 
@@ -81,13 +82,27 @@ What the broker promises:
 - **A write it confirmed is on disk.** By default it waits for the disk
   (`fsync`) before it answers the producer. Start it with `-fsync=false` to
   skip the wait: faster, but a power cut can lose the last messages.
+- **A consumer is only shown messages that are on disk.** A batch that is
+  written but that the disk has not confirmed yet stays hidden. So a consumer
+  never reads a message that a power cut then takes away.
 - **A crash cannot leave half a message behind.** At startup each file is
   read from the start and every batch's checksum is checked. A piece of a
   batch at the end is cut off; the producer was never told it was stored.
   A batch with a wrong checksum is cut off too, with everything after it,
-  and the broker logs how many bytes it removed.
+  and the broker logs how many bytes it removed. Then it waits for the disk
+  once, so that everything left in the file is safe before anyone reads it.
 - **A crash cannot leave half a topic behind.** A new topic's folder is built
   under a temporary name and renamed when it is complete.
+
+### Sharing the wait for the disk
+
+Waiting for the disk is the slow part of storing a message, so producers
+share it. While one producer's batch waits for the disk, batches from other
+producers are written to the file straight away, and the next sync covers all
+of them at once. A producer is answered when a sync that began after its
+batch was written has finished. The busier a partition is, the more batches
+each sync covers. Databases do the same with their logs and call it *group
+commit*.
 
 ## How messages are read
 
@@ -101,6 +116,66 @@ away. The broker holds the request until a producer sends something, or until
 the time limit the consumer gave runs out. So a new message reaches a waiting
 consumer at once, and an idle consumer does not keep the broker busy.
 
+## How fast it is
+
+Measured on 20 Dec 2026 on a small cloud machine: 2 CPU cores, shared by the
+broker and the program that measures it, and a disk that confirms a write in
+about 0.1 ms. Read these as rough numbers, and measure on your own machine
+(see "Run it" below).
+
+**Sending.** Every producer has its own connection, sends a request with 10
+messages of 100 bytes, and waits for the answer before it sends the next one.
+All producers send to the same partition. Messages per second, the middle of
+three runs:
+
+| | 1 producer | 8 producers | 64 producers |
+|---|---|---|---|
+| not waiting for the disk (`-fsync=false`) | 1,170,000 | 1,210,000 | 1,280,000 |
+| waiting for the disk, one sync for every request | 82,000 | 76,000 | 75,000 |
+| waiting for the disk, producers share syncs | 77,000 | 227,000 | 528,000 |
+
+"One sync for every request" is how the broker worked before syncs were
+shared, measured on that older code. More producers did not help then: they
+queued up for the disk one by one. Now 64 producers get 7 times as much
+through.
+
+That disk is fast. Many disks need a millisecond or more to confirm a write,
+and then sharing matters much more. The same benchmark with a pretended disk
+that takes 2 ms (it waits 2 ms in place of the sync):
+
+| | 1 producer | 8 producers | 64 producers |
+|---|---|---|---|
+| one sync for every request | 4,400 | 4,400 | 4,400 |
+| producers share syncs | 4,400 | 17,500 | 123,000 |
+| requests covered by each sync | 1 | 4 | 32 |
+
+Each sync covers half of the producers, not all of them. The producers that
+one sync answered send their next request while the next sync is already
+running, so the producers take turns in two halves.
+
+**Reading.** One consumer that asks for 1 MB at a time gets about 4,100,000
+messages a second, 470 MB a second.
+
+**With a real client.** `compat/bench_librdkafka.py` drives librdkafka from
+Python, with the broker waiting for the disk:
+
+- One producer sends a million 100-byte messages as fast as it can: about
+  1,100,000 a second. The client packs thousands of messages into each
+  request, so one sync covers all of them.
+- Producers send one message at a time and wait for each answer. Messages per
+  second, and how long half of the messages took to be confirmed:
+
+  | | 1 producer | 8 producers | 32 producers |
+  |---|---|---|---|
+  | one sync for every request | 4,500, 0.20 ms | 6,600, 1.20 ms | 7,300, 4.26 ms |
+  | producers share syncs | 4,900, 0.18 ms | 14,600, 0.43 ms | 27,300, 0.96 ms |
+
+- One consumer reads everything back at 300,000 to 450,000 messages a second.
+  Here the Python client is the limit, not the broker.
+
+What these numbers leave out: more than one partition, other message sizes,
+a client on another machine, and a comparison with Kafka itself.
+
 ## Run it
 
 You need [Go](https://go.dev/dl/) 1.24 or newer.
@@ -108,6 +183,7 @@ You need [Go](https://go.dev/dl/) 1.24 or newer.
 ```
 go run .           # start the broker on 127.0.0.1:9092, storing data in ./data
 go test ./...      # run the tests
+go test -run NONE -bench . -benchtime 2s     # run the benchmarks (about half a minute)
 ```
 
 To try it with real clients, keep the broker running and use a second
@@ -135,6 +211,7 @@ python roundtrip_librdkafka.py       # send messages and read them back
 python roundtrip_kafka_python.py
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>/0.log     # print the messages in a log file
+python bench_librdkafka.py           # measure sending and reading with a real client
 ```
 
 To watch a message travel from one client to another, use three terminals:
@@ -154,7 +231,7 @@ it.
 
 | File | What it does |
 |---|---|
-| `main.go` | reads the `-addr` flag and starts the server |
+| `main.go` | reads the flags (`-addr`, `-data`, `-fsync`) and starts the server |
 | `server.go` | accepts connections, reads one request at a time, sends the response |
 | `wire.go` | turns bytes into numbers and strings, and back, the way Kafka defines them |
 | `api_versions.go` | the `ApiVersions` request and its response |
@@ -163,12 +240,13 @@ it.
 | `produce.go` | the `Produce` request: storing the messages a client sends |
 | `fetch.go` | the `Fetch` request: handing messages to a consumer, or waiting for some to arrive |
 | `list_offsets.go` | the `ListOffsets` request: where a partition starts and ends |
-| `signal.go` | how producers wake up the consumers that are waiting for messages |
+| `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, producers waiting for the disk |
 | `topics.go` | the topics the broker keeps, as folders on disk, and the rules for topic names |
-| `log.go` | the file behind one partition: adding batches, reading them back, and checking the file at startup |
+| `log.go` | the file behind one partition: adding batches, sharing the wait for the disk, reading batches back, and checking the file at startup |
 | `batch.go` | the header of a record batch, the unit in which messages arrive |
 | `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
+| `bench_test.go` | the benchmarks: how fast sending and reading are |
 | `compat/` | scripts that run real clients against the broker |
 
 The broker uses only Go's standard library.
@@ -196,7 +274,7 @@ Stage 1, a single broker:
 - [x] `Metadata` and `CreateTopics`, so clients can see topics
 - [x] `Produce`: write messages to a log file on disk
 - [x] `Fetch`: read them back
-- [ ] a benchmark
+- [x] benchmarks, and producers that share the wait for the disk
 - [ ] consumer groups, which most consumers use to share out a topic's partitions
 - [ ] spotting batches that a producer sent twice (idempotent producers)
 
