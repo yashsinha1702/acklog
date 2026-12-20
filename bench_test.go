@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The benchmarks send batches of 10 messages of 100 bytes each.
@@ -64,15 +65,39 @@ func BenchmarkProduce(b *testing.B) {
 	for _, syncWrites := range []bool{false, true} {
 		for _, producers := range []int{1, 8, 64} {
 			name := fmt.Sprintf("fsync=%v/producers=%d", syncWrites, producers)
-			b.Run(name, func(b *testing.B) { benchmarkProduce(b, syncWrites, producers) })
+			b.Run(name, func(b *testing.B) { benchmarkProduce(b, syncWrites, producers, 0) })
 		}
 	}
 }
 
-func benchmarkProduce(b *testing.B, syncWrites bool, producers int) {
+// BenchmarkProduceOnASlowDisk is BenchmarkProduce with fsync on and a disk
+// that takes 2 ms to confirm a write. Many laptop disks need a millisecond or
+// more. The disk is pretended: the sync is replaced by a 2 ms wait. It shows
+// what sharing syncs between producers is worth where syncs are slow.
+func BenchmarkProduceOnASlowDisk(b *testing.B) {
+	for _, producers := range []int{1, 8, 64} {
+		name := fmt.Sprintf("producers=%d", producers)
+		b.Run(name, func(b *testing.B) { benchmarkProduce(b, true, producers, 2*time.Millisecond) })
+	}
+}
+
+func benchmarkProduce(b *testing.B, syncWrites bool, producers int, pretendSyncTakes time.Duration) {
 	server := benchServer(b, syncWrites)
 	partition := mustGetPartition(b, server)
 	batch := benchBatch()
+
+	// Count the disk syncs. For the slow disk, wait instead of syncing.
+	var syncs atomic.Int64
+	diskSync := partition.waitForDisk
+	partition.waitForDisk = func() error {
+		syncs.Add(1)
+		if pretendSyncTakes > 0 {
+			time.Sleep(pretendSyncTakes)
+			return nil
+		}
+		return diskSync()
+	}
+
 	request := produceRequest(7, -1, "bench", 0, batch)
 
 	connections := make([]net.Conn, producers)
@@ -118,6 +143,9 @@ func benchmarkProduce(b *testing.B, syncWrites bool, producers int) {
 		b.Fatalf("the broker stored %d messages, want %d", stored, int64(b.N)*benchMessagesPerBatch)
 	}
 	b.ReportMetric(float64(b.N)*benchMessagesPerBatch/b.Elapsed().Seconds(), "messages/s")
+	if count := syncs.Load(); count > 0 {
+		b.ReportMetric(float64(b.N)/float64(count), "requests/sync")
+	}
 }
 
 func mustGetPartition(b *testing.B, server *Server) *partitionLog {
