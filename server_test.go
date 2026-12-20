@@ -196,8 +196,9 @@ func FuzzHandleRequest(f *testing.F) {
 	produce.buf = append(produce.buf, realBatch...)
 	f.Add(produce.buf)
 
-	// A Fetch request for the same partition.
+	// A Fetch request and a ListOffsets request for the same partition.
 	f.Add(fetchRequest(6, "hi", 0, 0, 0, 1))
+	f.Add(listOffsetsRequest(3, "hi", 0, latestOffset))
 
 	server := newTestServer(f)
 	server.maxFetchWait = 0 // a random request must not make the test sit and wait for messages

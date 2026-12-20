@@ -29,6 +29,8 @@ var supportedAPIs = []supportedAPI{
 	// Fetch version 4 is the oldest that Kafka itself still accepts. Version
 	// 7 adds "fetch sessions", which we do not have.
 	{apiKey: apiKeyFetch, minVersion: 4, maxVersion: 6},
+	// ListOffsets versions 2 and 3 have the same format.
+	{apiKey: apiKeyListOffsets, minVersion: 2, maxVersion: 3},
 	// Metadata versions 4 to 6 share one request format, and their responses
 	// differ in a single field.
 	{apiKey: apiKeyMetadata, minVersion: 4, maxVersion: 6},

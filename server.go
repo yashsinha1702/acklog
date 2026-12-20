@@ -261,6 +261,8 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 		return s.handleProduce(header, r)
 	case apiKeyFetch:
 		return s.handleFetch(header, r)
+	case apiKeyListOffsets:
+		return s.handleListOffsets(header, r)
 	case apiKeyMetadata:
 		return s.handleMetadata(header, r)
 	case apiKeyCreateTopics:
