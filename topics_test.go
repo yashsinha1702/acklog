@@ -135,10 +135,10 @@ func TestTopicsAndMessagesSurviveARestart(t *testing.T) {
 		all[1].name != "payments" || len(all[1].partitions) != 1 {
 		t.Fatalf("after the restart there are %d topics; want orders with 3 partitions and payments with 1", len(all))
 	}
-	if next := all[0].partitions[2].nextOffset; next != 2 {
+	if next := all[0].partitions[2].safeOffset; next != 2 {
 		t.Errorf("partition 2 of orders would give the next message offset %d, want 2", next)
 	}
-	if next := all[0].partitions[0].nextOffset; next != 0 {
+	if next := all[0].partitions[0].safeOffset; next != 0 {
 		t.Errorf("partition 0 of orders would give the next message offset %d, want 0", next)
 	}
 }
@@ -164,7 +164,7 @@ func TestStoringWhileWaitingForTheDisk(t *testing.T) {
 	}
 	defer reopened.close()
 	orders, found := reopened.get("orders")
-	if !found || orders.partitions[1].nextOffset != 2 {
+	if !found || orders.partitions[1].safeOffset != 2 {
 		t.Errorf("after reopening, the topic or its 2 messages are missing")
 	}
 }

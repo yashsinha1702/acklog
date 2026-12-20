@@ -20,22 +20,39 @@ var errOffsetOutOfRange = errors.New("the offset is outside the log")
 
 // partitionLog is the file behind one partition.
 type partitionLog struct {
-	path       string
-	syncWrites bool // wait for the disk to confirm each write before reporting it done
+	path        string
+	syncWrites  bool         // wait for the disk to confirm each write before reporting it done
+	waitForDisk func() error // the file's Sync, except in tests
 
 	// Two producers can send to the same partition at the same moment, and
 	// their batches must go into the file one after the other. The mutex lets
 	// one goroutine at a time use the fields below.
-	mu         sync.Mutex
-	file       *os.File
-	size       int64 // how many bytes the file holds
-	nextOffset int64 // the offset the next message will get
-	broken     error // set when a write failed, see append
+	mu     sync.Mutex
+	file   *os.File
+	broken error // set when a write or a sync failed, see fail
+
+	// What is written: the whole file, whether or not the disk has confirmed
+	// it yet.
+	writtenSize   int64 // how many bytes the file holds
+	writtenOffset int64 // the offset the next message will get
 
 	// Where each batch starts in the file, in order. A consumer asks for
 	// messages by offset, and this list turns an offset into a place in the
 	// file. It is kept in memory and built again each time the file is opened.
 	batches []batchPosition
+
+	// What is safe: the first part of the file, which the disk has confirmed.
+	// Producers are told about their messages, and consumers are shown them,
+	// only once they are in this part. With syncWrites off, everything that
+	// is written counts as safe.
+	safeSize    int64 // how many bytes are safe
+	safeOffset  int64 // the offset after the last safe message
+	safeBatches int   // how many of the batches are safe
+
+	// One goroutine at a time waits for the disk, for itself and for everyone
+	// whose batch is already written. See makeSafe.
+	syncing      bool
+	syncFinished *signal
 }
 
 // batchPosition says where one batch is.
@@ -52,7 +69,7 @@ func openPartitionLog(path string, syncWrites bool) (*partitionLog, error) {
 		return nil, err
 	}
 
-	l := &partitionLog{path: path, syncWrites: syncWrites, file: file}
+	l := &partitionLog{path: path, syncWrites: syncWrites, waitForDisk: file.Sync, file: file, syncFinished: newSignal()}
 	if err := l.recover(); err != nil {
 		file.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -78,7 +95,7 @@ func (l *partitionLog) recover() error {
 	fileSize := stat.Size()
 
 	for {
-		batch, err := readBatchAt(l.file, l.size, fileSize)
+		batch, err := readBatchAt(l.file, l.writtenSize, fileSize)
 		if err != nil {
 			return err
 		}
@@ -86,20 +103,23 @@ func (l *partitionLog) recover() error {
 			break // what is left cannot be a whole batch
 		}
 		info, problem := checkBatch(batch)
-		if problem != nil || info.baseOffset != l.nextOffset {
+		if problem != nil || info.baseOffset != l.writtenOffset {
 			break // the batch is damaged
 		}
-		l.batches = append(l.batches, batchPosition{baseOffset: info.baseOffset, position: l.size})
-		l.size += int64(len(batch))
-		l.nextOffset += info.messages
+		l.batches = append(l.batches, batchPosition{baseOffset: info.baseOffset, position: l.writtenSize})
+		l.writtenSize += int64(len(batch))
+		l.writtenOffset += info.messages
 	}
 
-	if l.size == fileSize {
+	// Everything that passed the check counts as safe.
+	l.safeSize, l.safeOffset, l.safeBatches = l.writtenSize, l.writtenOffset, len(l.batches)
+
+	if l.writtenSize == fileSize {
 		return nil
 	}
 	log.Printf("%s: the bytes after position %d are not a valid batch, removing the last %d bytes",
-		l.path, l.size, fileSize-l.size)
-	if err := l.file.Truncate(l.size); err != nil {
+		l.path, l.writtenSize, fileSize-l.writtenSize)
+	if err := l.file.Truncate(l.writtenSize); err != nil {
 		return err
 	}
 	return l.file.Sync()
@@ -133,6 +153,8 @@ func readBatchAt(file *os.File, position, fileSize int64) ([]byte, error) {
 // append writes one batch to the end of the log and returns the offset that
 // its first message got. The batch must have passed checkBatch, which also
 // says how many messages it holds.
+//
+// With syncWrites on, it returns only when the batch is safely on the disk.
 func (l *partitionLog) append(batch []byte, messages int64) (int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -143,40 +165,95 @@ func (l *partitionLog) append(batch []byte, messages int64) (int64, error) {
 
 	// Fill in the two fields that only the broker knows. Neither is covered by
 	// the batch's checksum.
-	baseOffset := l.nextOffset
+	baseOffset := l.writtenOffset
 	binary.BigEndian.PutUint64(batch[0:8], uint64(baseOffset))
 	binary.BigEndian.PutUint32(batch[12:16], 0) // partition leader epoch
 
-	_, err := l.file.WriteAt(batch, l.size)
-	if err == nil && l.syncWrites {
-		// Without this, "written" only means the operating system has the
-		// bytes in memory. Sync waits until they are on the disk itself.
-		err = l.file.Sync()
+	if _, err := l.file.WriteAt(batch, l.writtenSize); err != nil {
+		return 0, l.fail(err)
 	}
-	if err != nil {
-		// We no longer know what the end of the file looks like: all of the
-		// batch, part of it, or none. The partition stops taking writes. When
-		// the broker restarts, recover checks the file and cuts off any piece.
-		l.broken = fmt.Errorf("%s: writing failed, the partition is closed until the broker restarts: %w", l.path, err)
-		return 0, l.broken
-	}
+	l.batches = append(l.batches, batchPosition{baseOffset: baseOffset, position: l.writtenSize})
+	l.writtenSize += int64(len(batch))
+	l.writtenOffset += messages
 
-	l.batches = append(l.batches, batchPosition{baseOffset: baseOffset, position: l.size})
-	l.size += int64(len(batch))
-	l.nextOffset += messages
+	if err := l.makeSafe(l.writtenSize); err != nil {
+		return 0, err
+	}
 	return baseOffset, nil
 }
 
+// makeSafe returns once the file is safely stored up to the given size. The
+// caller holds the mutex.
+//
+// "Written" only means the operating system has the bytes in memory. They are
+// safe after a sync, which waits until they are on the disk itself. A sync is
+// slow, so writers share them: while one writer waits for the disk, the others
+// go on writing, and then a single sync covers all of their batches at once.
+// The busier the partition, the more batches each sync covers.
+func (l *partitionLog) makeSafe(upTo int64) error {
+	if !l.syncWrites {
+		// We were told not to wait for the disk, so written counts as safe.
+		l.safeSize, l.safeOffset, l.safeBatches = l.writtenSize, l.writtenOffset, len(l.batches)
+		return nil
+	}
+
+	for l.safeSize < upTo {
+		if l.broken != nil {
+			return l.broken
+		}
+
+		if l.syncing {
+			// Someone else is waiting for the disk. Their sync may have begun
+			// before our batch was written, so it may not cover it. Wait for
+			// it to finish, then look again.
+			finished := l.syncFinished.wait()
+			l.mu.Unlock()
+			<-finished
+			l.mu.Lock()
+			continue
+		}
+
+		// Nobody is syncing, so we do it: for our own batch and for every
+		// other batch written so far.
+		l.syncing = true
+		size, offset, batches := l.writtenSize, l.writtenOffset, len(l.batches)
+
+		l.mu.Unlock() // let other producers write while we wait for the disk
+		err := l.waitForDisk()
+		l.mu.Lock()
+
+		l.syncing = false
+		if err != nil {
+			l.fail(err)
+		} else {
+			l.safeSize, l.safeOffset, l.safeBatches = size, offset, batches
+		}
+		l.syncFinished.announce()
+	}
+	return nil
+}
+
+// fail records that a write or a sync went wrong. We no longer know what the
+// end of the file looks like: all of a batch, part of it, or none. So the
+// partition stops taking writes. When the broker restarts, recover checks the
+// file and cuts off anything that is not a whole batch.
+func (l *partitionLog) fail(err error) error {
+	if l.broken == nil {
+		l.broken = fmt.Errorf("%s: writing failed, the partition is closed until the broker restarts: %w", l.path, err)
+	}
+	return l.broken
+}
+
 // read returns the batches from the one that holds the given offset onward:
-// as many whole batches as fit in maxBytes. It also returns the offset that
-// the next message to arrive will get, which tells a consumer how far behind
-// it is.
+// as many whole batches as fit in maxBytes. Only safe batches are returned.
+// It also returns the offset after the last safe message, which tells a
+// consumer how far behind it is.
 //
 // The first batch may be bigger than maxBytes. With atLeastOne it is returned
 // anyway, so that a consumer can never get stuck in front of a big batch.
 //
-// No batches come back when the offset is the next offset: the consumer has
-// read everything there is.
+// No batches come back when the offset is the one after the last safe
+// message: the consumer has read everything there is.
 func (l *partitionLog) read(offset int64, maxBytes int, atLeastOne bool) ([]byte, int64, error) {
 	start, end, nextOffset, err := l.find(offset, maxBytes, atLeastOne)
 	if err != nil || start == end {
@@ -198,23 +275,26 @@ func (l *partitionLog) find(offset int64, maxBytes int, atLeastOne bool) (start,
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if offset < 0 || offset > l.nextOffset {
-		return 0, 0, l.nextOffset, errOffsetOutOfRange
+	if offset < 0 || offset > l.safeOffset {
+		return 0, 0, l.safeOffset, errOffsetOutOfRange
 	}
-	if offset == l.nextOffset {
-		return 0, 0, l.nextOffset, nil
+	if offset == l.safeOffset {
+		return 0, 0, l.safeOffset, nil
 	}
+
+	// Only batches that are safely stored are handed out.
+	safe := l.batches[:l.safeBatches]
 
 	// The batch that holds the offset is the last one that starts at or
 	// before it. The list is sorted, so a binary search finds it.
-	first := sort.Search(len(l.batches), func(i int) bool { return l.batches[i].baseOffset > offset }) - 1
-	start = l.batches[first].position
+	first := sort.Search(len(safe), func(i int) bool { return safe[i].baseOffset > offset }) - 1
+	start = safe[first].position
 	end = start
 
-	for i := first; i < len(l.batches); i++ {
-		endOfBatch := l.size
-		if i+1 < len(l.batches) {
-			endOfBatch = l.batches[i+1].position
+	for i := first; i < len(safe); i++ {
+		endOfBatch := l.safeSize
+		if i+1 < len(safe) {
+			endOfBatch = safe[i+1].position
 		}
 		fits := endOfBatch-start <= int64(maxBytes)
 		if !fits && !(i == first && atLeastOne) {
@@ -222,14 +302,15 @@ func (l *partitionLog) find(offset int64, maxBytes int, atLeastOne bool) (start,
 		}
 		end = endOfBatch
 	}
-	return start, end, l.nextOffset, nil
+	return start, end, l.safeOffset, nil
 }
 
-// end returns the offset that the next message will get.
+// end returns the offset after the last message that is safely stored. It is
+// where a consumer that has read everything waits.
 func (l *partitionLog) end() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.nextOffset
+	return l.safeOffset
 }
 
 // close closes the file.

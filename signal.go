@@ -5,8 +5,9 @@ import "sync"
 // signal lets any number of goroutines wait for something to happen, and lets
 // another goroutine tell all of them at once that it has.
 //
-// It is used for consumers that have read everything: they wait here until a
-// producer announces new messages.
+// It is used in two places. Consumers that have read everything wait until a
+// producer announces new messages. And producers whose batch is written wait
+// until a disk sync has finished, see makeSafe in log.go.
 //
 // The trick is a channel that is never sent on, only closed. Closing a channel
 // wakes up everyone who is waiting on it, all at the same moment. A closed

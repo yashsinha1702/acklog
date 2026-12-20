@@ -192,8 +192,8 @@ func TestProduceRefusesWhatItCannotStore(t *testing.T) {
 
 	orders, _ := server.topics.get("orders")
 	for i, partition := range orders.partitions {
-		if partition.nextOffset != 0 {
-			t.Errorf("partition %d holds %d messages, want none: a refused batch was stored", i, partition.nextOffset)
+		if end := partition.end(); end != 0 {
+			t.Errorf("partition %d holds %d messages, want none: a refused batch was stored", i, end)
 		}
 	}
 }
@@ -272,7 +272,7 @@ func TestProduceWithoutAnAnswer(t *testing.T) {
 	if response != nil || err != nil {
 		t.Errorf("got a response of %d bytes and error %v; want neither", len(response), err)
 	}
-	if orders, _ := server.topics.get("orders"); orders.partitions[0].nextOffset != 1 {
+	if orders, _ := server.topics.get("orders"); orders.partitions[0].end() != 1 {
 		t.Errorf("the message was not stored")
 	}
 }
@@ -305,7 +305,7 @@ func TestNoAnswerMeansNoBytesOnTheConnection(t *testing.T) {
 	if len(decoded.topics) != 1 || decoded.topics[0].name != "orders" {
 		t.Errorf("got %+v, want the metadata of orders", decoded.topics)
 	}
-	if orders, _ := server.topics.get("orders"); orders.partitions[0].nextOffset != 1 {
+	if orders, _ := server.topics.get("orders"); orders.partitions[0].end() != 1 {
 		t.Errorf("the message was not stored")
 	}
 }

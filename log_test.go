@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // ---- helpers ----
@@ -54,8 +58,8 @@ func TestAppendGivesEachBatchTheNextOffsets(t *testing.T) {
 	if first != 0 || second != 3 || third != 5 {
 		t.Errorf("got offsets %d, %d, %d; want 0, 3, 5", first, second, third)
 	}
-	if l.nextOffset != 6 {
-		t.Errorf("the next message would get offset %d, want 6", l.nextOffset)
+	if l.safeOffset != 6 {
+		t.Errorf("the next message would get offset %d, want 6", l.safeOffset)
 	}
 }
 
@@ -111,8 +115,8 @@ func TestManyWritersGetDifferentOffsets(t *testing.T) {
 
 	// Opening the file again reads every batch back and checks it.
 	l.close()
-	if reopened := openLog(t, path); reopened.nextOffset != writers {
-		t.Errorf("after reopening, the log holds %d messages, want %d", reopened.nextOffset, writers)
+	if reopened := openLog(t, path); reopened.safeOffset != writers {
+		t.Errorf("after reopening, the log holds %d messages, want %d", reopened.safeOffset, writers)
 	}
 }
 
@@ -255,7 +259,7 @@ func TestRecoveryRemovesAnIncompleteBatch(t *testing.T) {
 	l := openLog(t, path)
 	appendMessages(t, l, "a", "b")
 	appendMessages(t, l, "c")
-	sizeBefore := l.size
+	sizeBefore := l.safeSize
 	l.close()
 
 	// Put the first 30 bytes of a batch at the end of the file.
@@ -268,9 +272,9 @@ func TestRecoveryRemovesAnIncompleteBatch(t *testing.T) {
 
 	reopened := openLog(t, path)
 
-	if reopened.size != sizeBefore || reopened.nextOffset != 3 {
+	if reopened.safeSize != sizeBefore || reopened.safeOffset != 3 {
 		t.Errorf("after recovery: %d bytes and next offset %d; want %d bytes and next offset 3",
-			reopened.size, reopened.nextOffset, sizeBefore)
+			reopened.safeSize, reopened.safeOffset, sizeBefore)
 	}
 	if stat, _ := os.Stat(path); stat.Size() != sizeBefore {
 		t.Errorf("the file is %d bytes long, want %d: the piece was not removed", stat.Size(), sizeBefore)
@@ -286,7 +290,7 @@ func TestRecoveryRemovesADamagedBatch(t *testing.T) {
 	path := newLogFile(t)
 	l := openLog(t, path)
 	appendMessages(t, l, "a", "b")
-	sizeOfFirst := l.size
+	sizeOfFirst := l.safeSize
 	appendMessages(t, l, "c")
 	l.close()
 
@@ -297,9 +301,273 @@ func TestRecoveryRemovesADamagedBatch(t *testing.T) {
 
 	reopened := openLog(t, path)
 
-	if reopened.size != sizeOfFirst || reopened.nextOffset != 2 {
+	if reopened.safeSize != sizeOfFirst || reopened.safeOffset != 2 {
 		t.Errorf("after recovery: %d bytes and next offset %d; want %d bytes and next offset 2",
-			reopened.size, reopened.nextOffset, sizeOfFirst)
+			reopened.safeSize, reopened.safeOffset, sizeOfFirst)
+	}
+}
+
+// ---- sharing disk syncs ----
+
+// slowDisk makes a log behave as if every disk sync took the given time. It
+// returns a counter of the syncs.
+func slowDisk(l *partitionLog, delay time.Duration) *atomic.Int64 {
+	var syncs atomic.Int64
+	l.syncWrites = true
+	l.waitForDisk = func() error {
+		time.Sleep(delay)
+		syncs.Add(1)
+		return nil
+	}
+	return &syncs
+}
+
+// Forty producers write at the same moment to a disk that needs 20 ms per
+// sync. One sync each would take 800 ms. Sharing them, a few syncs are enough.
+func TestWritersShareDiskSyncs(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	syncs := slowDisk(l, 20*time.Millisecond)
+
+	const writers = 40
+	offsets := make(chan int64)
+	for i := 0; i < writers; i++ {
+		go func() {
+			offset, err := l.append(makeBatch("x"), 1)
+			if err != nil {
+				offset = -1
+			}
+			offsets <- offset
+		}()
+	}
+
+	seen := make(map[int64]bool)
+	for i := 0; i < writers; i++ {
+		seen[<-offsets] = true
+	}
+	for offset := int64(0); offset < writers; offset++ {
+		if !seen[offset] {
+			t.Errorf("no writer got offset %d", offset)
+		}
+	}
+	if count := syncs.Load(); count > 10 {
+		t.Errorf("%d writers needed %d disk syncs, want them to share a few", writers, count)
+	}
+}
+
+// The promise behind fsync: when a producer is told its batch is stored, a
+// disk sync that began after the batch was written has finished. A sync that
+// was already running when the batch was written does not count, because it
+// may have missed the batch. This checks the promise for many writers at once.
+func TestEveryStoredBatchWasCoveredByASync(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	l.syncWrites = true
+
+	// How many bytes of the file the disk has confirmed. A sync confirms the
+	// bytes that were in the file when it began.
+	var confirmed atomic.Int64
+	l.waitForDisk = func() error {
+		stat, err := l.file.Stat()
+		if err != nil {
+			return err
+		}
+		time.Sleep(100 * time.Microsecond)
+		confirmed.Store(stat.Size())
+		return nil
+	}
+
+	const writers, batchesEach = 20, 50
+	batchSize := int64(len(makeBatch("x")))
+	problems := make(chan string, writers)
+	for i := 0; i < writers; i++ {
+		go func() {
+			problem := ""
+			for j := 0; j < batchesEach; j++ {
+				offset, err := l.append(makeBatch("x"), 1)
+				if err != nil {
+					problem = err.Error()
+					break
+				}
+				// Every batch holds one message, so the batch with offset n
+				// ends at byte (n+1) * batchSize.
+				if end := (offset + 1) * batchSize; confirmed.Load() < end {
+					problem = fmt.Sprintf("offset %d was reported stored when the disk had confirmed only %d of its %d bytes",
+						offset, confirmed.Load(), end)
+					break
+				}
+			}
+			problems <- problem
+		}()
+	}
+	for i := 0; i < writers; i++ {
+		if problem := <-problems; problem != "" {
+			t.Error(problem)
+		}
+	}
+	if end := l.end(); end != writers*batchesEach {
+		t.Errorf("the log ends at offset %d, want %d", end, writers*batchesEach)
+	}
+}
+
+// waitUntilWritten waits until the log has written the messages before the
+// given offset, whether or not the disk has confirmed them.
+func waitUntilWritten(t *testing.T, l *partitionLog, offset int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l.mu.Lock()
+		written := l.writtenOffset
+		l.mu.Unlock()
+		if written >= offset {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the log has written up to offset %d, expected it to reach %d", written, offset)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Until the disk has confirmed a batch, the producer gets no answer and
+// consumers do not see the messages. Otherwise a consumer could read a message
+// that is gone again after a power cut.
+func TestMessagesStayHiddenUntilTheDiskConfirmsThem(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	appendMessages(t, l, "a") // stored before the disk gets slow
+
+	// From here on the test decides when each disk sync finishes.
+	syncStarted := make(chan bool)
+	letSyncFinish := make(chan bool)
+	l.syncWrites = true
+	l.waitForDisk = func() error {
+		syncStarted <- true
+		<-letSyncFinish
+		return nil
+	}
+
+	// The three batches as they are stored.
+	a, b, c := makeBatch("a"), makeBatch("b"), makeBatch("c")
+	b[7], c[7] = 1, 2 // base offsets 1 and 2
+
+	// shown returns what a consumer gets that reads from the start.
+	shown := func() []byte {
+		got, _, err := l.read(0, 1000000, true)
+		if err != nil {
+			t.Fatalf("reading: %v", err)
+		}
+		return got
+	}
+
+	// send appends a message in the background and reports when the producer
+	// would be answered.
+	answered := make(chan string)
+	send := func(value string) {
+		go func() {
+			if _, err := l.append(makeBatch(value), 1); err != nil {
+				t.Errorf("appending %q: %v", value, err)
+			}
+			answered <- value
+		}()
+	}
+
+	// "b" is written and starts a sync, which does not finish yet. "c" is
+	// written while that sync is running.
+	send("b")
+	<-syncStarted
+	send("c")
+	waitUntilWritten(t, l, 3)
+
+	if got := shown(); !bytes.Equal(got, a) {
+		t.Errorf("with two batches unconfirmed, a consumer was shown %d bytes, want only the first batch (%d bytes)", len(got), len(a))
+	}
+	if end := l.end(); end != 1 {
+		t.Errorf("with two batches unconfirmed, the log ended at offset %d, want 1", end)
+	}
+	select {
+	case value := <-answered:
+		t.Fatalf("the producer of %q was answered before the disk confirmed its batch", value)
+	default:
+	}
+
+	// The first sync finishes. It began before "c" was written, so it
+	// confirms only "b", and "c" needs a sync of its own.
+	letSyncFinish <- true
+	if value := <-answered; value != "b" {
+		t.Fatalf("the producer of %q was answered first, want b", value)
+	}
+	<-syncStarted
+	if got := shown(); !bytes.Equal(got, append(a, b...)) {
+		t.Errorf("with the last batch unconfirmed, a consumer was shown %d bytes, want the first two batches", len(got))
+	}
+
+	// The second sync finishes.
+	letSyncFinish <- true
+	if value := <-answered; value != "c" {
+		t.Fatalf("the producer of %q was answered, want c", value)
+	}
+	if got := shown(); !bytes.Equal(got, append(append(a, b...), c...)) {
+		t.Errorf("after the disk confirmed everything, a consumer was shown %d bytes, want all three batches", len(got))
+	}
+}
+
+// If the disk reports a failure, every producer whose batch was waiting for
+// that sync must be told, not only the one that happened to start it.
+func TestAFailedSyncFailsEveryWaitingWriter(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	l.syncWrites = true
+	l.waitForDisk = func() error {
+		time.Sleep(20 * time.Millisecond)
+		return errors.New("the disk is gone")
+	}
+
+	const writers = 5
+	results := make(chan error)
+	for i := 0; i < writers; i++ {
+		go func() {
+			_, err := l.append(makeBatch("x"), 1)
+			results <- err
+		}()
+	}
+	for i := 0; i < writers; i++ {
+		if err := <-results; err == nil {
+			t.Errorf("a writer was told its batch was stored although the disk failed")
+		}
+	}
+	if end := l.end(); end != 0 {
+		t.Errorf("the log ends at offset %d, want 0: nothing was confirmed", end)
+	}
+}
+
+// A batch that the disk confirmed is reported as stored, even if the partition
+// breaks a moment later, before its producer has been answered.
+func TestAConfirmedBatchIsReportedStoredEvenIfTheLogBreaksRightAfter(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	syncStarted := make(chan bool)
+	letSyncFinish := make(chan bool)
+	l.syncWrites = true
+	l.waitForDisk = func() error {
+		syncStarted <- true
+		<-letSyncFinish
+		return nil
+	}
+
+	stored := make(chan error)
+	go func() {
+		_, err := l.append(makeBatch("a"), 1)
+		stored <- err
+	}()
+	<-syncStarted // "a" is written and is waiting for the disk
+
+	l.file.Close() // from now on every write fails
+	if _, err := l.append(makeBatch("b"), 1); err == nil {
+		t.Fatalf("a write to a closed file was reported as stored")
+	}
+
+	letSyncFinish <- true // the disk confirms "a"
+	if err := <-stored; err != nil {
+		t.Errorf("the batch the disk confirmed was reported as failed: %v", err)
+	}
+	if end := l.end(); end != 1 {
+		t.Errorf("the log ends at offset %d, want 1", end)
 	}
 }
 
@@ -319,7 +587,7 @@ func TestLogStopsTakingWritesAfterAFailure(t *testing.T) {
 	if _, err := l.append(makeBatch("c"), 1); err == nil {
 		t.Errorf("the log took another write after one had failed")
 	}
-	if l.nextOffset != 1 {
-		t.Errorf("the next offset moved to %d although nothing was stored, want 1", l.nextOffset)
+	if end := l.end(); end != 1 {
+		t.Errorf("the log ends at offset %d although nothing was stored, want 1", end)
 	}
 }
