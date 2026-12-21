@@ -52,6 +52,10 @@ type groupStore struct {
 	closing <-chan struct{}  // closed when the server stops, to end any waiting
 	now     func() time.Time // the clock; tests replace it
 
+	// How long a group that was empty waits for more consumers before its
+	// first rebalance is decided. See startRebalance.
+	firstRebalanceDelay time.Duration
+
 	// newMemberID makes up a name for a new member; tests replace it.
 	newMemberID func(clientID string) string
 
@@ -78,6 +82,10 @@ type group struct {
 	// When the rebalance in progress stops waiting: for members to join again
 	// while joining, and for members to fetch their share afterwards.
 	deadline time.Time
+
+	// A group that was empty does not decide its first rebalance before this
+	// time, so that consumers that start together are shared out in one go.
+	waitUntil time.Time
 
 	// Announced whenever something about the group changes, to wake up the
 	// requests that are waiting.
@@ -419,6 +427,13 @@ func (g *group) sortedMembers() []*member {
 // startRebalance begins a new round: every member has to join again. The
 // caller holds the mutex.
 func (s *groupStore) startRebalance(g *group) {
+	if g.state == groupEmpty {
+		// The first consumer of a group is rarely alone for long: a program
+		// usually starts several. Decided at once, the first one would be
+		// given every partition and would have to hand most of them back a
+		// moment later. So the group waits a little for the others.
+		g.waitUntil = s.now().Add(s.firstRebalanceDelay)
+	}
 	g.state = groupJoining
 	g.deadline = s.now().Add(g.rebalanceTimeout())
 	// Members that are waiting for their share in SyncGroup must be told that
@@ -429,7 +444,7 @@ func (s *groupStore) startRebalance(g *group) {
 // finishJoiningIfEveryoneIsIn ends the joining early when there is nobody left
 // to wait for. The caller holds the mutex.
 func (s *groupStore) finishJoiningIfEveryoneIsIn(g *group) {
-	if g.state != groupJoining || len(g.promised) > 0 {
+	if g.state != groupJoining || len(g.promised) > 0 || s.now().Before(g.waitUntil) {
 		return
 	}
 	for _, m := range g.members {

@@ -303,6 +303,64 @@ func TestBadJoinRequestsAreRefused(t *testing.T) {
 	tg.expectGroup(groupStable, 1, 1) // none of this disturbed the group
 }
 
+// ---- the first rebalance of a new group ----
+
+// The consumers of one program usually start together. A new group waits a
+// moment before it decides its first rebalance, so that they are all part of
+// it. Otherwise the first one is given everything and has to hand most of it
+// back a moment later.
+func TestANewGroupWaitsAMomentForMoreConsumers(t *testing.T) {
+	tg := newTestGroups(t)
+	tg.firstRebalanceDelay = 3 * time.Second
+
+	first := tg.getID()
+	firstJoin := tg.joinLater(joinRequestFor(first))
+	tg.waitUntilHeld(1)
+	tg.expectGroup(groupJoining, 0, 1) // it is the only one, and still the group is not decided
+
+	tg.advance(2 * time.Second)
+	second := tg.getID()
+	secondJoin := tg.joinLater(joinRequestFor(second))
+	tg.waitUntilHeld(2)
+	tg.expectGroup(groupJoining, 0, 2)
+
+	tg.advance(2 * time.Second) // 4 seconds after the first consumer arrived
+
+	firstAnswer, secondAnswer := tg.answerTo(firstJoin), tg.answerTo(secondJoin)
+	if firstAnswer.generation != 1 || len(firstAnswer.members) != 2 || secondAnswer.generation != 1 {
+		t.Fatalf("the two consumers were answered with %+v and %+v, want both in generation 1", firstAnswer, secondAnswer)
+	}
+	tg.syncEveryone([]string{first, second}, 1)
+
+	// Only a group that was empty waits. This one has members now, so its
+	// next rebalance is decided as soon as everyone has joined again.
+	thirdJoin := tg.joinLater(joinRequestFor(tg.getID()))
+	tg.waitUntilHeld(1)
+	tg.joinLater(joinRequestFor(first))
+	tg.waitUntilHeld(2)
+	tg.joinLater(joinRequestFor(second))
+	if answer := tg.answerTo(thirdJoin); answer.errorCode != errorNone || answer.generation != 2 {
+		t.Errorf("the third consumer was answered with %+v, want generation 2 without any wait", answer)
+	}
+}
+
+// The wait is never longer than a consumer is willing to spend on a rebalance
+// (30 seconds here).
+func TestTheFirstRebalanceWaitsNoLongerThanTheRebalanceTimeout(t *testing.T) {
+	tg := newTestGroups(t)
+	tg.firstRebalanceDelay = time.Minute
+
+	join := tg.joinLater(joinRequestFor(tg.getID()))
+	tg.waitUntilHeld(1)
+	tg.advance(29 * time.Second)
+	tg.expectGroup(groupJoining, 0, 1)
+
+	tg.advance(2 * time.Second)
+	if answer := tg.answerTo(join); answer.errorCode != errorNone || answer.generation != 1 {
+		t.Errorf("after 31 seconds the consumer was answered with %+v, want generation 1", answer)
+	}
+}
+
 // ---- rebalancing ----
 
 // When a second consumer joins, the first one learns about it from its next

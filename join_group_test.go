@@ -255,6 +255,31 @@ func TestTwoConsumersInAGroupOverTCP(t *testing.T) {
 	}
 }
 
+// With a wait before a new group's first rebalance, two consumers that start
+// one after the other are members from the first generation on. Here the wait
+// is 300 ms, on the real clock.
+func TestConsumersThatStartTogetherShareTheFirstGeneration(t *testing.T) {
+	server, err := Listen("127.0.0.1:0", t.TempDir(), false, 300*time.Millisecond)
+	if err != nil {
+		t.Fatalf("starting server: %v", err)
+	}
+	go server.Serve()
+	t.Cleanup(func() { server.Close() })
+	first, second := connect(t, server.Addr()), connect(t, server.Addr())
+
+	start := time.Now()
+	send(t, first, joinGroupRequest(4, askForMemberID(t, first)))
+	send(t, second, joinGroupRequest(4, askForMemberID(t, second)))
+	firstAnswer, secondAnswer := decodeJoinGroup(t, receive(t, first)), decodeJoinGroup(t, receive(t, second))
+
+	if waited := time.Since(start); waited < 250*time.Millisecond {
+		t.Errorf("the consumers were answered after %v, want the group to wait about 300 ms", waited)
+	}
+	if firstAnswer.generation != 1 || secondAnswer.generation != 1 || len(firstAnswer.members)+len(secondAnswer.members) != 2 {
+		t.Errorf("the consumers were answered with %+v and %+v, want both in generation 1 and the leader told about 2 members", firstAnswer, secondAnswer)
+	}
+}
+
 // The broker's clock removes a member that goes quiet. This test uses the real
 // clock, with a session timeout of a fifth of a second.
 func TestAQuietMemberIsRemovedOverTCP(t *testing.T) {

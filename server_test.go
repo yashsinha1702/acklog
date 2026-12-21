@@ -22,7 +22,7 @@ func startServer(t *testing.T) string {
 // use it to stop a server and start a new one on the same data.
 func startServerIn(t *testing.T, dataDir string) *Server {
 	t.Helper()
-	server, err := Listen("127.0.0.1:0", dataDir, false)
+	server, err := Listen("127.0.0.1:0", dataDir, false, 0)
 	if err != nil {
 		t.Fatalf("starting server: %v", err)
 	}

@@ -69,7 +69,10 @@ func newServer(topics *topicStore, offsets *offsetStore) *Server {
 //
 // With syncWrites the broker waits for the disk to confirm every write before
 // it tells a client that the write is done.
-func Listen(address, dataDir string, syncWrites bool) (*Server, error) {
+//
+// groupDelay is how long a new consumer group waits for more consumers to join
+// before it shares out the partitions for the first time.
+func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) (*Server, error) {
 	topics, err := openTopicStore(dataDir, syncWrites)
 	if err != nil {
 		return nil, fmt.Errorf("opening the data folder: %w", err)
@@ -99,6 +102,7 @@ func Listen(address, dataDir string, syncWrites bool) (*Server, error) {
 	server.listener = listener
 	server.host = host
 	server.port = int32(listeningOn.Port)
+	server.groups.firstRebalanceDelay = groupDelay
 
 	// One more goroutine watches the clock for the consumer groups. Close
 	// waits for it like it waits for the connections.

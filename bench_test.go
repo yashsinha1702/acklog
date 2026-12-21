@@ -44,7 +44,7 @@ func benchServer(b *testing.B, syncWrites bool) *Server {
 	}
 	b.Cleanup(func() { os.RemoveAll(dataDir) })
 
-	server, err := Listen("127.0.0.1:0", dataDir, syncWrites)
+	server, err := Listen("127.0.0.1:0", dataDir, syncWrites, 0)
 	if err != nil {
 		b.Fatalf("starting server: %v", err)
 	}
