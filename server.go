@@ -212,7 +212,9 @@ func (s *Server) handleConnection(conn net.Conn) {
 		}
 
 		if err := writeFrame(conn, response); err != nil {
-			log.Printf("%s: writing response: %v", conn.RemoteAddr(), err)
+			// The client has gone away without waiting for its answer. That
+			// is normal: a consumer that shuts down often has a request
+			// waiting here for new messages.
 			return
 		}
 	}
