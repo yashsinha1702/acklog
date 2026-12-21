@@ -41,6 +41,11 @@ type partitionLog struct {
 	// file. It is kept in memory and built again each time the file is opened.
 	batches []batchPosition
 
+	// The last batches of each producer that numbers its batches, for telling
+	// when a batch is sent twice. See producers.go. Like the list above, this
+	// is kept in memory and built again each time the file is opened.
+	producers producerTable
+
 	// What is safe: the first part of the file, which the disk has confirmed.
 	// Producers are told about their messages, and consumers are shown them,
 	// only once they are in this part. With syncWrites off, everything that
@@ -69,7 +74,14 @@ func openPartitionLog(path string, syncWrites bool) (*partitionLog, error) {
 		return nil, err
 	}
 
-	l := &partitionLog{path: path, syncWrites: syncWrites, waitForDisk: file.Sync, file: file, syncFinished: newSignal()}
+	l := &partitionLog{
+		path:         path,
+		syncWrites:   syncWrites,
+		waitForDisk:  file.Sync,
+		file:         file,
+		producers:    producerTable{},
+		syncFinished: newSignal(),
+	}
 	if err := l.recover(); err != nil {
 		file.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -78,7 +90,7 @@ func openPartitionLog(path string, syncWrites bool) (*partitionLog, error) {
 }
 
 // recover reads the file from the start, batch by batch, to find out how many
-// bytes and how many messages it holds.
+// bytes and how many messages it holds, and what each producer stored last.
 //
 // If the broker stopped in the middle of writing a batch, the file ends with a
 // piece of a batch. That piece is cut off. The producer was never told that
@@ -107,6 +119,7 @@ func (l *partitionLog) recover() error {
 			break // the batch is damaged
 		}
 		l.batches = append(l.batches, batchPosition{baseOffset: info.baseOffset, position: l.writtenSize})
+		l.producers.remember(info, info.baseOffset)
 		l.writtenSize += int64(len(batch))
 		l.writtenOffset += info.messages
 	}
@@ -155,16 +168,34 @@ func readBatchAt(file *os.File, position, fileSize int64) ([]byte, error) {
 }
 
 // append writes one batch to the end of the log and returns the offset that
-// its first message got. The batch must have passed checkBatch, which also
-// says how many messages it holds.
+// its first message got. The batch must have passed checkBatch, and info is
+// what checkBatch said about it.
+//
+// A batch that its producer already sent is not written a second time. append
+// then returns the offset that the first copy got. A batch that arrives out
+// of order is refused with errOutOfOrderSequence or errOldProducerEpoch. See
+// producers.go for both.
 //
 // With syncWrites on, it returns only when the batch is safely on the disk.
-func (l *partitionLog) append(batch []byte, messages int64) (int64, error) {
+func (l *partitionLog) append(batch []byte, info batchInfo) (int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if l.broken != nil {
 		return 0, l.broken
+	}
+
+	if baseOffset, found := l.producers.findRepeat(info); found {
+		// The first copy is somewhere in what is written, but the disk may
+		// not have confirmed it yet. Once all that is written is safe, the
+		// first copy is too, and only then may the producer hear "stored".
+		if err := l.makeSafe(l.writtenSize); err != nil {
+			return 0, err
+		}
+		return baseOffset, nil
+	}
+	if err := l.producers.check(info); err != nil {
+		return 0, err
 	}
 
 	// Fill in the two fields that only the broker knows. Neither is covered by
@@ -177,8 +208,9 @@ func (l *partitionLog) append(batch []byte, messages int64) (int64, error) {
 		return 0, l.fail(err)
 	}
 	l.batches = append(l.batches, batchPosition{baseOffset: baseOffset, position: l.writtenSize})
+	l.producers.remember(info, baseOffset)
 	l.writtenSize += int64(len(batch))
-	l.writtenOffset += messages
+	l.writtenOffset += info.messages
 
 	if err := l.makeSafe(l.writtenSize); err != nil {
 		return 0, err

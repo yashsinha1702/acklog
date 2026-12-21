@@ -336,3 +336,73 @@ func TestMessagesSurviveARestart(t *testing.T) {
 		t.Errorf("after the restart: got %+v, want offset 3 and no error", after)
 	}
 }
+
+// ---- batches that are sent twice ----
+
+func TestProduceAnswersARepeatWithTheFirstOffset(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("orders", 2, false)
+	send := func(partition int32, batch []byte) produceResult {
+		t.Helper()
+		return produceOne(t, server, 7, produceRequest(7, -1, "orders", partition, batch))
+	}
+
+	// Producer 7 sends two batches to partition 0.
+	if got := send(0, numbered(makeBatch("a", "b"), 7, 0, 0)); got.errorCode != errorNone || got.baseOffset != 0 {
+		t.Fatalf("the first batch: got error %d and offset %d, want no error and offset 0", got.errorCode, got.baseOffset)
+	}
+	if got := send(0, numbered(makeBatch("c"), 7, 0, 2)); got.errorCode != errorNone || got.baseOffset != 2 {
+		t.Fatalf("the second batch: got error %d and offset %d, want no error and offset 2", got.errorCode, got.baseOffset)
+	}
+
+	// It sends both again. The answers are the same, and nothing is stored.
+	if got := send(0, numbered(makeBatch("a", "b"), 7, 0, 0)); got.errorCode != errorNone || got.baseOffset != 0 {
+		t.Errorf("the first batch again: got error %d and offset %d, want no error and offset 0", got.errorCode, got.baseOffset)
+	}
+	if got := send(0, numbered(makeBatch("c"), 7, 0, 2)); got.errorCode != errorNone || got.baseOffset != 2 {
+		t.Errorf("the second batch again: got error %d and offset %d, want no error and offset 2", got.errorCode, got.baseOffset)
+	}
+
+	// A producer counts for each partition on its own, so its first batch
+	// for partition 1 starts at 0 again and is not a repeat.
+	if got := send(1, numbered(makeBatch("a", "b"), 7, 0, 0)); got.errorCode != errorNone || got.baseOffset != 0 {
+		t.Errorf("the first batch for partition 1: got error %d and offset %d, want no error and offset 0", got.errorCode, got.baseOffset)
+	}
+
+	orders, _ := server.topics.get("orders")
+	if end := orders.partitions[0].end(); end != 3 {
+		t.Errorf("partition 0 holds %d messages, want 3", end)
+	}
+	if end := orders.partitions[1].end(); end != 2 {
+		t.Errorf("partition 1 holds %d messages, want 2", end)
+	}
+}
+
+func TestProduceRefusesNumberedBatchesOutOfOrder(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("orders", 1, false)
+	send := func(batch []byte) produceResult {
+		t.Helper()
+		return produceOne(t, server, 7, produceRequest(7, -1, "orders", 0, batch))
+	}
+
+	send(numbered(makeBatch("a"), 7, 0, 0))
+	send(numbered(makeBatch("b"), 7, 1, 0)) // the producer moves to epoch 1
+
+	if got := send(numbered(makeBatch("c"), 7, 1, 2)); got.errorCode != errorOutOfOrderSequenceNumber || got.baseOffset != -1 {
+		t.Errorf("a batch that skips a sequence number: got error %d and offset %d, want error %d and offset -1",
+			got.errorCode, got.baseOffset, errorOutOfOrderSequenceNumber)
+	}
+	if got := send(numbered(makeBatch("c"), 7, 0, 1)); got.errorCode != errorInvalidProducerEpoch || got.baseOffset != -1 {
+		t.Errorf("a batch from an old epoch: got error %d and offset %d, want error %d and offset -1",
+			got.errorCode, got.baseOffset, errorInvalidProducerEpoch)
+	}
+
+	orders, _ := server.topics.get("orders")
+	if end := orders.partitions[0].end(); end != 2 {
+		t.Errorf("the partition holds %d messages, want 2: the refused batches must not be stored", end)
+	}
+	if got := send(numbered(makeBatch("c"), 7, 1, 1)); got.errorCode != errorNone || got.baseOffset != 2 {
+		t.Errorf("the batch that was next in line: got error %d and offset %d, want no error and offset 2", got.errorCode, got.baseOffset)
+	}
+}

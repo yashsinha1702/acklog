@@ -84,6 +84,16 @@ func numbered(batch []byte, producerID int64, epoch int16, firstSequence int32) 
 	return batch
 }
 
+// infoOf returns what checkBatch says about a batch that the test knows to be
+// a good one.
+func infoOf(batch []byte) batchInfo {
+	info, err := checkBatch(batch)
+	if err != nil {
+		panic(err)
+	}
+	return info
+}
+
 // The helper above must build what a real client builds, or the other tests
 // would only be checking our own idea of the format.
 func TestMakeBatchMatchesARealClient(t *testing.T) {

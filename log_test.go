@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -39,11 +40,17 @@ func openLog(t *testing.T, path string) *partitionLog {
 // offset of the first one.
 func appendMessages(t *testing.T, l *partitionLog, values ...string) int64 {
 	t.Helper()
-	offset, err := l.append(makeBatch(values...), int64(len(values)))
+	offset, err := appendBatch(l, makeBatch(values...))
 	if err != nil {
 		t.Fatalf("appending: %v", err)
 	}
 	return offset
+}
+
+// appendBatch appends a batch the way the broker does: with what checkBatch
+// says about it.
+func appendBatch(l *partitionLog, batch []byte) (int64, error) {
+	return l.append(batch, infoOf(batch))
 }
 
 // ---- appending ----
@@ -95,7 +102,7 @@ func TestManyWritersGetDifferentOffsets(t *testing.T) {
 	offsets := make(chan int64)
 	for i := 0; i < writers; i++ {
 		go func() {
-			offset, err := l.append(makeBatch("x"), 1)
+			offset, err := appendBatch(l, makeBatch("x"))
 			if err != nil {
 				offset = -1
 			}
@@ -332,7 +339,7 @@ func TestWritersShareDiskSyncs(t *testing.T) {
 	offsets := make(chan int64)
 	for i := 0; i < writers; i++ {
 		go func() {
-			offset, err := l.append(makeBatch("x"), 1)
+			offset, err := appendBatch(l, makeBatch("x"))
 			if err != nil {
 				offset = -1
 			}
@@ -382,7 +389,7 @@ func TestEveryStoredBatchWasCoveredByASync(t *testing.T) {
 		go func() {
 			problem := ""
 			for j := 0; j < batchesEach; j++ {
-				offset, err := l.append(makeBatch("x"), 1)
+				offset, err := appendBatch(l, makeBatch("x"))
 				if err != nil {
 					problem = err.Error()
 					break
@@ -464,7 +471,7 @@ func TestMessagesStayHiddenUntilTheDiskConfirmsThem(t *testing.T) {
 	answered := make(chan string)
 	send := func(value string) {
 		go func() {
-			if _, err := l.append(makeBatch(value), 1); err != nil {
+			if _, err := appendBatch(l, makeBatch(value)); err != nil {
 				t.Errorf("appending %q: %v", value, err)
 			}
 			answered <- value
@@ -532,7 +539,7 @@ func TestAFailedSyncFailsEveryWaitingWriter(t *testing.T) {
 	results := make(chan error)
 	for i := 0; i < writers; i++ {
 		go func() {
-			_, err := l.append(makeBatch("x"), 1)
+			_, err := appendBatch(l, makeBatch("x"))
 			results <- err
 		}()
 	}
@@ -561,13 +568,13 @@ func TestAConfirmedBatchIsReportedStoredEvenIfTheLogBreaksRightAfter(t *testing.
 
 	stored := make(chan error)
 	go func() {
-		_, err := l.append(makeBatch("a"), 1)
+		_, err := appendBatch(l, makeBatch("a"))
 		stored <- err
 	}()
 	<-syncStarted // "a" is written and is waiting for the disk
 
 	l.file.Close() // from now on every write fails
-	if _, err := l.append(makeBatch("b"), 1); err == nil {
+	if _, err := appendBatch(l, makeBatch("b")); err == nil {
 		t.Fatalf("a write to a closed file was reported as stored")
 	}
 
@@ -590,10 +597,10 @@ func TestLogStopsTakingWritesAfterAFailure(t *testing.T) {
 
 	l.file.Close() // from now on every write fails
 
-	if _, err := l.append(makeBatch("b"), 1); err == nil {
+	if _, err := appendBatch(l, makeBatch("b")); err == nil {
 		t.Fatalf("a write to a closed file was reported as stored")
 	}
-	if _, err := l.append(makeBatch("c"), 1); err == nil {
+	if _, err := appendBatch(l, makeBatch("c")); err == nil {
 		t.Errorf("the log took another write after one had failed")
 	}
 
@@ -604,10 +611,281 @@ func TestLogStopsTakingWritesAfterAFailure(t *testing.T) {
 		t.Fatalf("opening the file again: %v", err)
 	}
 	l.file = file
-	if _, err := l.append(makeBatch("d"), 1); err == nil {
+	if _, err := appendBatch(l, makeBatch("d")); err == nil {
 		t.Errorf("the log took a write after an earlier one had failed")
 	}
 	if end := l.end(); end != 1 {
 		t.Errorf("the log ends at offset %d although nothing was stored, want 1", end)
+	}
+}
+
+// ---- batches that are sent twice ----
+
+// storedAt returns a batch as it looks in the file once the broker has given
+// its first message the offset.
+func storedAt(batch []byte, offset int64) []byte {
+	stored := bytes.Clone(batch)
+	binary.BigEndian.PutUint64(stored[0:8], uint64(offset))
+	return stored
+}
+
+// appendAgain appends a batch that the log already holds, and checks that the
+// log answers with the offset of the first copy and writes nothing.
+func appendAgain(t *testing.T, l *partitionLog, batch []byte, wantOffset int64) {
+	t.Helper()
+	sizeBefore := fileSize(t, l.path)
+	offset, err := appendBatch(l, bytes.Clone(batch))
+	if err != nil || offset != wantOffset {
+		t.Errorf("a batch that was sent again got offset %d and error %v, want offset %d like the first copy", offset, err, wantOffset)
+	}
+	if size := fileSize(t, l.path); size != sizeBefore {
+		t.Errorf("the file grew from %d to %d bytes when a batch was sent again", sizeBefore, size)
+	}
+}
+
+func TestABatchSentTwiceIsWrittenOnce(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	plain := makeBatch("x")
+	first := numbered(makeBatch("a", "b"), 7, 0, 0)
+	second := numbered(makeBatch("c"), 7, 0, 2)
+
+	// append changes the batch it is given, so each call gets its own copy.
+	for i, batch := range [][]byte{plain, first, second} {
+		want := []int64{0, 1, 3}[i]
+		if offset, err := appendBatch(l, bytes.Clone(batch)); err != nil || offset != want {
+			t.Fatalf("batch %d got offset %d and error %v, want offset %d", i, offset, err, want)
+		}
+	}
+
+	// The producer got no answers, so it sends both batches again. And again.
+	for i := 0; i < 2; i++ {
+		appendAgain(t, l, first, 1)
+		appendAgain(t, l, second, 3)
+	}
+
+	if end := l.end(); end != 4 {
+		t.Errorf("the log ends at offset %d, want 4", end)
+	}
+	want := append(append(storedAt(plain, 0), storedAt(first, 1)...), storedAt(second, 3)...)
+	got, _, err := l.read(0, 1000000, true)
+	if err != nil {
+		t.Fatalf("reading: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("a consumer was shown %d bytes, want the three batches once each (%d bytes)", len(got), len(want))
+	}
+
+	// A batch without numbers is stored every time it arrives.
+	if offset, err := appendBatch(l, bytes.Clone(plain)); err != nil || offset != 4 {
+		t.Errorf("the plain batch, sent again, got offset %d and error %v; want it stored at offset 4", offset, err)
+	}
+}
+
+func TestTheLogRefusesNumberedBatchesOutOfOrder(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	if _, err := appendBatch(l, numbered(makeBatch("a"), 7, 0, 0)); err != nil {
+		t.Fatalf("appending: %v", err)
+	}
+	if _, err := appendBatch(l, numbered(makeBatch("b"), 8, 1, 0)); err != nil {
+		t.Fatalf("appending: %v", err)
+	}
+	sizeBefore := fileSize(t, l.path)
+
+	refused := []struct {
+		why   string
+		batch []byte
+		want  error
+	}{
+		{"it skips a sequence number", numbered(makeBatch("c"), 7, 0, 2), errOutOfOrderSequence},
+		{"its producer is new here and does not start at 0", numbered(makeBatch("c"), 9, 0, 1), errOutOfOrderSequence},
+		{"its epoch is new and does not start at 0", numbered(makeBatch("c"), 7, 1, 1), errOutOfOrderSequence},
+		{"its epoch is an old one", numbered(makeBatch("c"), 8, 0, 0), errOldProducerEpoch},
+	}
+	for _, c := range refused {
+		if _, err := appendBatch(l, c.batch); err != c.want {
+			t.Errorf("a batch was sent although %s: got error %v, want %q", c.why, err, c.want)
+		}
+	}
+	if size := fileSize(t, l.path); size != sizeBefore {
+		t.Errorf("the file grew from %d to %d bytes although every batch was refused", sizeBefore, size)
+	}
+	if end := l.end(); end != 2 {
+		t.Errorf("the log ends at offset %d, want 2", end)
+	}
+
+	// Refusing a batch is not a failure of the log: the right batch is taken.
+	if offset, err := appendBatch(l, numbered(makeBatch("c"), 7, 0, 1)); err != nil || offset != 2 {
+		t.Errorf("the batch that was next in line got offset %d and error %v, want offset 2", offset, err)
+	}
+}
+
+// What a partition knows about its producers is kept in memory only. After a
+// restart it must know the same again, from reading the file.
+func TestTheLogRemembersItsProducersAfterARestart(t *testing.T) {
+	path := newLogFile(t)
+	l := openLog(t, path)
+	ab := numbered(makeBatch("a", "b"), 7, 0, 0)
+	c := numbered(makeBatch("c"), 8, 3, 0) // another producer, in its epoch 3
+	d := numbered(makeBatch("d"), 7, 0, 2)
+
+	appendMessages(t, l, "x") // offset 0
+	for i, batch := range [][]byte{ab, c, d} {
+		want := []int64{1, 3, 4}[i]
+		if offset, err := appendBatch(l, bytes.Clone(batch)); err != nil || offset != want {
+			t.Fatalf("batch %d got offset %d and error %v, want offset %d", i, offset, err, want)
+		}
+	}
+	l.close()
+
+	reopened := openLog(t, path)
+
+	// Batches from before the restart are recognised.
+	appendAgain(t, reopened, ab, 1)
+	appendAgain(t, reopened, c, 3)
+	appendAgain(t, reopened, d, 4)
+
+	// The numbering goes on where it was.
+	if _, err := appendBatch(reopened, numbered(makeBatch("f"), 7, 0, 4)); err != errOutOfOrderSequence {
+		t.Errorf("producer 7 skipped a sequence number after the restart: got error %v, want %q", err, errOutOfOrderSequence)
+	}
+	if _, err := appendBatch(reopened, numbered(makeBatch("f"), 8, 2, 0)); err != errOldProducerEpoch {
+		t.Errorf("producer 8 used an old epoch after the restart: got error %v, want %q", err, errOldProducerEpoch)
+	}
+	if offset, err := appendBatch(reopened, numbered(makeBatch("e"), 7, 0, 3)); err != nil || offset != 5 {
+		t.Errorf("producer 7's next batch got offset %d and error %v, want offset 5", offset, err)
+	}
+	if offset, err := appendBatch(reopened, numbered(makeBatch("g"), 8, 3, 1)); err != nil || offset != 6 {
+		t.Errorf("producer 8's next batch got offset %d and error %v, want offset 6", offset, err)
+	}
+}
+
+// The broker stopped while it was writing a numbered batch, and only a piece
+// of the batch reached the file. Recovery removes the piece. The partition
+// must then not remember the batch: its producer will send it again, and this
+// time it has to be stored.
+func TestABatchCutOffByACrashIsStoredWhenItIsSentAgain(t *testing.T) {
+	path := newLogFile(t)
+	l := openLog(t, path)
+	if _, err := appendBatch(l, numbered(makeBatch("a"), 7, 0, 0)); err != nil {
+		t.Fatalf("appending: %v", err)
+	}
+	sizeOfFirst := l.safeSize
+	second := numbered(makeBatch("b", "c"), 7, 0, 1)
+	if _, err := appendBatch(l, bytes.Clone(second)); err != nil {
+		t.Fatalf("appending: %v", err)
+	}
+	l.close()
+
+	// Leave only the first 30 bytes of the second batch in the file.
+	if err := os.Truncate(path, sizeOfFirst+30); err != nil {
+		t.Fatalf("cutting the file: %v", err)
+	}
+
+	reopened := openLog(t, path)
+	offset, err := appendBatch(reopened, bytes.Clone(second))
+	if err != nil || offset != 1 {
+		t.Fatalf("the batch that was cut off, sent again, got offset %d and error %v; want it stored at offset 1", offset, err)
+	}
+	if end := reopened.end(); end != 3 {
+		t.Errorf("the log ends at offset %d, want 3", end)
+	}
+	if size, want := fileSize(t, reopened.path), sizeOfFirst+int64(len(second)); size != want {
+		t.Errorf("the file is %d bytes long, want %d: both batches, whole", size, want)
+	}
+
+	// Now it is stored, so one more copy is a repeat.
+	appendAgain(t, reopened, second, 1)
+}
+
+// A producer sends a batch, hears nothing, and sends it again while the disk
+// is still busy with the first copy. The second request must not be answered
+// "stored" before the disk has confirmed the first copy: after a power cut
+// the batch could be gone.
+func TestARepeatIsNotConfirmedBeforeTheFirstCopyIsSafe(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	syncStarted := make(chan bool)
+	letSyncFinish := make(chan bool)
+	l.syncWrites = true
+	l.waitForDisk = func() error {
+		syncStarted <- true
+		<-letSyncFinish
+		return nil
+	}
+
+	batch := numbered(makeBatch("a"), 7, 0, 0)
+	answered := make(chan int64)
+	send := func() {
+		go func() {
+			offset, err := appendBatch(l, bytes.Clone(batch))
+			if err != nil {
+				t.Errorf("appending: %v", err)
+				offset = -1
+			}
+			answered <- offset
+		}()
+	}
+
+	send()
+	<-syncStarted // the first copy is written, and the disk has not confirmed it
+	send()        // the same batch again
+
+	select {
+	case offset := <-answered:
+		t.Fatalf("a request was answered with offset %d before the disk confirmed the batch", offset)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	letSyncFinish <- true
+	for i := 0; i < 2; i++ {
+		select {
+		case offset := <-answered:
+			if offset != 0 {
+				t.Errorf("a request was answered with offset %d, want 0", offset)
+			}
+		case <-syncStarted:
+			t.Fatalf("the disk was asked to store something a second time: the repeat was written to the file")
+		}
+	}
+	if end := l.end(); end != 1 {
+		t.Errorf("the log ends at offset %d, want 1: the batch is stored once", end)
+	}
+	if size := fileSize(t, l.path); size != int64(len(batch)) {
+		t.Errorf("the file is %d bytes long, want %d: the batch once", size, len(batch))
+	}
+}
+
+// The disk fails while it is storing the first copy of a batch. Nobody may be
+// told "stored": not the request that brought the first copy, and not the one
+// that brought the batch again.
+func TestARepeatFailsWhenTheFirstCopyCouldNotBeMadeSafe(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	syncStarted := make(chan bool)
+	letSyncFail := make(chan bool)
+	l.syncWrites = true
+	l.waitForDisk = func() error {
+		syncStarted <- true
+		<-letSyncFail
+		return errors.New("the disk is gone")
+	}
+
+	batch := numbered(makeBatch("a"), 7, 0, 0)
+	results := make(chan error)
+	send := func() {
+		go func() {
+			_, err := appendBatch(l, bytes.Clone(batch))
+			results <- err
+		}()
+	}
+
+	send()
+	<-syncStarted // the first copy is written, and the disk is busy with it
+	send()        // the same batch again
+	time.Sleep(50 * time.Millisecond)
+	letSyncFail <- true
+
+	for i := 0; i < 2; i++ {
+		if err := <-results; err == nil {
+			t.Errorf("a request was told that the batch is stored although the disk failed")
+		}
 	}
 }

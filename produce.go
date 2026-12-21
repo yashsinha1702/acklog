@@ -128,8 +128,13 @@ func (s *Server) storeBatch(acks int16, topicName string, partition int32, batch
 		return errorCorruptMessage, -1
 	}
 
-	baseOffset, err := t.partitions[partition].append(batch, info.messages)
-	if err != nil {
+	baseOffset, err := t.partitions[partition].append(batch, info)
+	switch {
+	case err == errOutOfOrderSequence:
+		return errorOutOfOrderSequenceNumber, -1
+	case err == errOldProducerEpoch:
+		return errorInvalidProducerEpoch, -1
+	case err != nil:
 		log.Printf("storing a batch for %s partition %d: %v", topicName, partition, err)
 		return errorKafkaStorage, -1
 	}

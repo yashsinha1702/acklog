@@ -164,8 +164,9 @@ func BenchmarkFetch(b *testing.B) {
 	server := benchServer(b, false)
 	batch := benchBatch()
 	partition := mustGetPartition(b, server)
+	info := infoOf(batch)
 	for i := 0; i < 20000; i++ {
-		if _, err := partition.append(append([]byte(nil), batch...), benchMessagesPerBatch); err != nil {
+		if _, err := partition.append(append([]byte(nil), batch...), info); err != nil {
 			b.Fatalf("filling the partition: %v", err)
 		}
 	}
