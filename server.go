@@ -28,9 +28,10 @@ type Server struct {
 	host string
 	port int32
 
-	topics  *topicStore
-	offsets *offsetStore // how far each consumer group has read
-	groups  *groupStore  // which consumers are in each group
+	topics      *topicStore
+	offsets     *offsetStore // how far each consumer group has read
+	groups      *groupStore  // which consumers are in each group
+	producerIDs *producerIDs // the IDs for producers that number their batches
 
 	// A consumer that has read everything waits for more. Producers announce
 	// new messages here, and the waiting consumers look again.
@@ -49,14 +50,15 @@ type Server struct {
 	serving     sync.WaitGroup // counts the goroutines serving a connection
 }
 
-// newServer makes a server around the topics and the committed offsets that
-// are stored on disk. It is not listening yet.
-func newServer(topics *topicStore, offsets *offsetStore) *Server {
+// newServer makes a server around what is stored on disk: the topics, the
+// committed offsets and the count of producer IDs. It is not listening yet.
+func newServer(topics *topicStore, offsets *offsetStore, ids *producerIDs) *Server {
 	closing := make(chan struct{})
 	return &Server{
 		topics:       topics,
 		offsets:      offsets,
 		groups:       newGroupStore(closing),
+		producerIDs:  ids,
 		newMessages:  newSignal(),
 		maxFetchWait: time.Minute,
 		connections:  make(map[net.Conn]bool),
@@ -83,6 +85,13 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) 
 		return nil, fmt.Errorf("opening the committed offsets: %w", err)
 	}
 
+	ids, err := openProducerIDs(filepath.Join(dataDir, producerIDsFileName))
+	if err != nil {
+		topics.close()
+		offsets.close()
+		return nil, fmt.Errorf("opening the producer IDs: %w", err)
+	}
+
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		topics.close()
@@ -98,7 +107,7 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) 
 		host = "localhost"
 	}
 
-	server := newServer(topics, offsets)
+	server := newServer(topics, offsets, ids)
 	server.listener = listener
 	server.host = host
 	server.port = int32(listeningOn.Port)
@@ -309,6 +318,8 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 		return s.handleSyncGroup(header, r)
 	case apiKeyCreateTopics:
 		return s.handleCreateTopics(header, r)
+	case apiKeyInitProducerId:
+		return s.handleInitProducerId(header, r)
 	default:
 		return nil, fmt.Errorf("api key %d is in the supported list but has no handler", header.apiKey)
 	}

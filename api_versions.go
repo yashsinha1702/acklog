@@ -47,6 +47,9 @@ var supportedAPIs = []supportedAPI{
 	apiVersionsRange,
 	// CreateTopics versions 2 to 4 all have the same format.
 	{apiKey: apiKeyCreateTopics, minVersion: 2, maxVersion: 4},
+	// InitProducerId versions 0 and 1 have the same format. Version 2 is the
+	// first in the flexible format.
+	{apiKey: apiKeyInitProducerId, minVersion: 0, maxVersion: 1},
 }
 
 // isSupported reports whether we handle this version of this operation.

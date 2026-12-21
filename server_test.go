@@ -47,8 +47,12 @@ func newTestServer(t testing.TB) *Server {
 		t.Fatalf("opening the committed offsets: %v", err)
 	}
 	t.Cleanup(offsets.close)
+	ids, err := openProducerIDs(filepath.Join(dataDir, producerIDsFileName))
+	if err != nil {
+		t.Fatalf("opening the producer IDs: %v", err)
+	}
 
-	server := newServer(topics, offsets)
+	server := newServer(topics, offsets, ids)
 	server.host = "127.0.0.1"
 	server.port = 9092
 	return server
@@ -220,6 +224,11 @@ func FuzzHandleRequest(f *testing.F) {
 	f.Add(leaveGroupRequest(2, "m1"))
 	f.Add(offsetCommitRequest(4, "billing", -1, "", "hi", 0, 3, "note"))
 	f.Add(offsetFetchRequest(4, "billing", "hi", 0, 1))
+
+	// A producer asks for its ID, and sends a batch that carries one.
+	f.Add(initProducerIDRequest(1, false, ""))
+	f.Add(initProducerIDRequest(0, true, "payments"))
+	f.Add(produceRequest(7, -1, "hi", 0, numbered(makeBatch("a", "b"), 0, 0, 0)))
 
 	server := newTestServer(f)
 	server.maxFetchWait = 0 // a random request must not make the test sit and wait for messages
