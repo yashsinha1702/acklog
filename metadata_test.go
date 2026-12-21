@@ -227,6 +227,67 @@ func TestMetadataGivesTheListeningAddress(t *testing.T) {
 	}
 }
 
+// With an advertised address, that is where clients are sent: in the list of
+// brokers, and when a consumer group asks for its coordinator.
+func TestClientsAreToldTheAdvertisedAddress(t *testing.T) {
+	server := newTestServer(t) // it says it is at 127.0.0.1:9092
+	if err := server.Advertise("broker.example.com:19092"); err != nil {
+		t.Fatalf("advertising an address: %v", err)
+	}
+
+	response, err := server.handleRequest(metadataRequest(6, nil))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if decoded := decodeMetadata(t, 6, response); decoded.host != "broker.example.com" || decoded.port != 19092 {
+		t.Errorf("Metadata says the broker is at %s:%d, want broker.example.com:19092", decoded.host, decoded.port)
+	}
+
+	findCoordinator := newRequest(apiKeyFindCoordinator, 2, 7)
+	findCoordinator.string("billing")
+	findCoordinator.buf = append(findCoordinator.buf, 0) // for a consumer group
+	response, err = server.handleRequest(findCoordinator.buf)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	r := &reader{buf: response}
+	r.int32()  // correlation ID
+	r.int32()  // throttle time
+	r.int16()  // error code
+	r.string() // error message
+	r.int32()  // the coordinator's node ID
+	if host, port := r.string(), r.int32(); host != "broker.example.com" || port != 19092 {
+		t.Errorf("FindCoordinator says the coordinator is at %s:%d, want broker.example.com:19092", host, port)
+	}
+
+	// An IPv6 address is written in square brackets, and handed out without.
+	if err := server.Advertise("[::1]:9093"); err != nil || server.host != "::1" || server.port != 9093 {
+		t.Errorf("advertising [::1]:9093: got host %q, port %d and error %v", server.host, server.port, err)
+	}
+}
+
+func TestAdvertiseRefusesWhatIsNotAnAddress(t *testing.T) {
+	server := newTestServer(t) // it says it is at 127.0.0.1:9092
+
+	for _, address := range []string{
+		"",
+		"broker.example.com",
+		":9092",
+		"broker.example.com:",
+		"broker.example.com:kafka",
+		"broker.example.com:0",
+		"broker.example.com:-1",
+		"broker.example.com:65536",
+	} {
+		if err := server.Advertise(address); err == nil {
+			t.Errorf("%q was accepted as an address", address)
+		}
+	}
+	if server.host != "127.0.0.1" || server.port != 9092 {
+		t.Errorf("after only refused addresses the broker says it is at %s:%d, want 127.0.0.1:9092", server.host, server.port)
+	}
+}
+
 // A version we did not list in ApiVersions is a client mistake. We close the
 // connection, as Kafka does.
 func TestUnsupportedMetadataVersionClosesConnection(t *testing.T) {

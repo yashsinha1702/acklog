@@ -11,11 +11,18 @@ func main() {
 	dataDir := flag.String("data", "data", "folder where topics and messages are stored")
 	syncWrites := flag.Bool("fsync", true, "wait for the disk to confirm each write before answering; slower, but survives a power cut")
 	groupDelay := flag.Duration("group-delay", 3*time.Second, "how long a new consumer group waits for more consumers to join before it shares out the partitions")
+	advertised := flag.String("advertise", "", "address that clients are told to connect to, when it is not the one in -addr: for a broker in a container or behind a proxy")
 	flag.Parse()
 
 	server, err := Listen(*address, *dataDir, *syncWrites, *groupDelay)
 	if err != nil {
 		log.Fatalf("could not start: %v", err)
+	}
+	if *advertised != "" {
+		if err := server.Advertise(*advertised); err != nil {
+			log.Fatalf("could not use -advertise: %v", err)
+		}
+		log.Printf("telling clients to connect to %s", *advertised)
 	}
 	log.Printf("listening on %s, with %d topics loaded from the folder %q", server.Addr(), len(server.topics.all()), *dataDir)
 

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -126,6 +127,29 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) 
 // Addr returns the address the server is listening on, like "127.0.0.1:9092".
 func (s *Server) Addr() string {
 	return s.listener.Addr().String()
+}
+
+// Advertise sets the address that clients are told to use, like
+// "broker.example.com:9092". It is needed when clients cannot reach the broker
+// at the address it listens on, for example because the broker runs in a
+// container or because the clients have to go through a proxy.
+//
+// Call it before Serve.
+func (s *Server) Advertise(address string) error {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if host == "" {
+		return fmt.Errorf("the address %q has no host", address)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("the address %q has no port number between 1 and 65535", address)
+	}
+
+	s.host, s.port = host, int32(port)
+	return nil
 }
 
 // Close stops the server. It takes no new connections, shuts the open ones,
