@@ -11,12 +11,13 @@ on its own, and delivered again if that consumer fails.
 
 ## Where it is now
 
-**Stage 1, step 5.** A client can connect, create topics, send messages and
+**Stage 1, step 6.** A client can connect, create topics, send messages and
 read them back. Topics and messages are stored on disk and are still there
-after a restart. Producers that send at the same moment share the wait for
-the disk, and there are benchmarks that show what that is worth.
+after a restart. Consumers can work as a group: the broker shares a topic's
+partitions out between them, shares them out again when a consumer joins or
+goes away, and remembers how far the group has read.
 
-It answers six requests:
+It answers thirteen requests:
 
 | Request | Versions | What the client uses it for |
 |---|---|---|
@@ -26,24 +27,30 @@ It answers six requests:
 | `Produce` | 3 to 7 | to send messages |
 | `Fetch` | 4 to 6 | to read messages |
 | `ListOffsets` | 2 to 3 | to ask where a partition starts and ends |
+| `FindCoordinator` | 1 to 2 | to ask which broker looks after a consumer group |
+| `JoinGroup` | 2 to 4 | to become a member of a group, and to take part in a rebalance |
+| `SyncGroup` | 1 to 2 | to get its share of the partitions |
+| `Heartbeat` | 1 to 2 | to tell the broker it is still there |
+| `LeaveGroup` | 1 to 2 | to leave a group |
+| `OffsetCommit` | 3 to 4 | to store how far the group has read |
+| `OffsetFetch` | 3 to 4 | to ask how far the group has read |
 
-Real clients, used without changes (checked 20 Dec 2026):
+Real clients, used without changes (checked 21 Dec 2026):
 
-| Client | Version | Topics | Send messages | Read messages |
-|---|---|---|---|---|
-| kafkajs (Node.js) | 2.2.4 | yes | yes | not yet |
-| kafka-python | 3.0.13 | yes | yes, with `enable_idempotence=False` | yes, a partition at a time |
-| librdkafka (C), through `confluent-kafka` for Python | 2.16.0 | yes | yes | yes, a partition at a time |
+| Client | Version | Topics | Send messages | Read messages | Read as a group |
+|---|---|---|---|---|---|
+| kafkajs (Node.js) | 2.2.4 | yes | yes | only as a group | yes |
+| kafka-python | 3.0.13 | yes | yes, with `enable_idempotence=False` | yes | yes |
+| librdkafka (C), through `confluent-kafka` for Python | 2.16.0 | yes | yes | yes | yes |
 
 Messages sent by one client are read correctly by the others, including
-compressed ones.
+compressed ones. A librdkafka consumer and a kafka-python consumer can be
+members of the same group. A kafkajs consumer cannot join them: it has its
+own name for the way partitions are shared out, so it is turned away, as it
+would be by Kafka.
 
-Why the gaps:
+The gap that is left:
 
-- **Consumer groups are missing.** In a group, the broker shares a topic's
-  partitions out between the consumers and remembers how far each has read.
-  kafkajs's consumer always uses a group, so it cannot read yet. The other
-  two can also read a partition directly, and that works.
 - **Spotting a batch that was sent twice is missing.** kafka-python asks for
   this by default (an "idempotent producer"). The broker cannot do it yet,
   and says so instead of pretending.
@@ -56,9 +63,26 @@ Not supported yet. These are refused with an error, not quietly ignored:
 - more than 1000 partitions in one topic
 - transactions, and messages in the formats older than record batches
 - finding the first message written after a point in time
+- consumers that keep their place in a group across restarts (static
+  members), and Kafka's newer group protocol (KIP-848)
+- listing, describing and deleting groups
 
-Also, a topic is never created just because a client asked about it. Kafka
-can be set up to do that; here the client is told the topic is unknown.
+Where it behaves differently from Kafka:
+
+- A topic is never created just because a client asked about it. Kafka can
+  be set up to do that; here the client is told the topic is unknown.
+- A new group waits 3 seconds for more consumers before it shares out the
+  partitions for the first time, as Kafka does. Kafka starts that wait again
+  whenever another consumer arrives during it; here it is counted once, from
+  the first consumer. `-group-delay` sets the time. With a delay of 0 a
+  kafka-python 3.0.13 consumer sometimes hangs when it starts (in 6 of 30
+  runs of `groups_kafka_python.py`): it joins twice in quick succession and
+  stops waiting for the second answer, which the broker did send. With the
+  default it joins once, and 30 of 30 runs passed.
+- Committed offsets are kept for good. Kafka forgets them a week after the
+  last member of a group has gone.
+- Any session timeout up to 30 minutes is accepted. Kafka refuses one under
+  6 seconds unless it is set up otherwise.
 
 ## How messages are stored
 
@@ -69,7 +93,11 @@ data/
   orders/
     0.log
     1.log
+  ~offsets
 ```
+
+(`~offsets` holds what consumer groups have committed; see "How consumer
+groups work" below.)
 
 A producer sends messages packed into a *record batch*. The broker checks the
 batch's checksum, writes the next free offset into its header and adds the
@@ -115,6 +143,59 @@ A consumer that has read everything asks again and is not answered straight
 away. The broker holds the request until a producer sends something, or until
 the time limit the consumer gave runs out. So a new message reaches a waiting
 consumer at once, and an idle consumer does not keep the broker busy.
+
+## How consumer groups work
+
+A consumer group is a set of consumers that share the work of reading a
+topic: each partition is read by exactly one of them. The broker's part:
+
+- **It keeps the list of members.** A consumer joins, and from then on tells
+  the broker every few seconds that it is still there. One that stays quiet
+  for longer than its session timeout is removed.
+- **When the list changes, the partitions are shared out again.** That is a
+  rebalance. The broker does not decide who gets what. It asks every member
+  to join again, picks one of them as the leader and tells it who is in the
+  group. The leader works out the shares, and the broker hands each member
+  its own.
+- **Every rebalance gets a number, the generation.** A request that carries
+  an old generation comes from a consumer that missed a rebalance. It is
+  refused, and the consumer joins again. That is what stops two consumers
+  from both believing a partition is theirs.
+- **It remembers how far the group has read.** For each of its partitions a
+  consumer commits the offset of the next message it wants. Whoever reads the
+  partition next, after a rebalance or a restart, carries on from there.
+
+A second consumer, B, joining a group that so far was only A:
+
+```
+consumer A                     broker                     consumer B
+    |                             | <------- JoinGroup ------- |   B asks to join
+    | ------- Heartbeat --------> |                            |
+    | <-- "rebalance, join again" |                            |
+    | ------- JoinGroup --------> |                            |
+    | <-- "you lead; members A, B"| -- "generation 2, A leads" |
+    | -- SyncGroup: A 0,1 B 2,3 > | <------- SyncGroup ------- |
+    | <----- "yours: 0, 1" ------ | ----- "yours: 2, 3" -----> |
+```
+
+B's JoinGroup is not answered until A has joined again, and B's SyncGroup is
+not answered until the leader's has arrived.
+
+A group that was empty does not decide its first rebalance straight away. It
+waits 3 seconds (`-group-delay`), because the consumers of one program
+usually start together. Without the wait the first one would be given every
+partition and would have to hand most of them back a moment later.
+
+The list of members is kept in memory only. After a restart of the broker
+the consumers find that it has forgotten them, and they join again by
+themselves. The committed offsets are kept on disk, in `~offsets`, with the
+same care as messages: a commit is confirmed when the disk has it, and a
+half-written entry is cut off at startup.
+
+A message can be read twice. If a consumer reads it and loses the partition
+before it has committed, the next owner reads it again. Kafka's consumer
+groups work the same way; reading each message once, with an acknowledgement
+for every single message, is what share groups are for.
 
 ## How fast it is
 
@@ -197,6 +278,7 @@ npm install
 node connect.mjs      # the handshake; add --debug to see the request and the response
 node topics.mjs       # create a topic and read it back
 node produce.mjs      # send messages and check their offsets
+node groups.mjs       # consumers in a group: join, rebalance, leave, carry on
 node send.mjs <topic> <message>     # send one message
 ```
 
@@ -209,6 +291,8 @@ python topics_librdkafka.py
 python topics_kafka_python.py
 python roundtrip_librdkafka.py       # send messages and read them back
 python roundtrip_kafka_python.py
+python groups_librdkafka.py          # consumers in a group: join, rebalance, leave, carry on
+python groups_kafka_python.py
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
@@ -231,7 +315,7 @@ it.
 
 | File | What it does |
 |---|---|
-| `main.go` | reads the flags (`-addr`, `-data`, `-fsync`) and starts the server |
+| `main.go` | reads the flags (`-addr`, `-data`, `-fsync`, `-group-delay`) and starts the server |
 | `server.go` | accepts connections, reads one request at a time, sends the response |
 | `wire.go` | turns bytes into numbers and strings, and back, the way Kafka defines them |
 | `api_versions.go` | the `ApiVersions` request and its response |
@@ -240,7 +324,12 @@ it.
 | `produce.go` | the `Produce` request: storing the messages a client sends |
 | `fetch.go` | the `Fetch` request: handing messages to a consumer, or waiting for some to arrive |
 | `list_offsets.go` | the `ListOffsets` request: where a partition starts and ends |
-| `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, producers waiting for the disk |
+| `find_coordinator.go` | the `FindCoordinator` request: which broker looks after a group |
+| `join_group.go`, `sync_group.go`, `heartbeat.go`, `leave_group.go` | the four requests a consumer sends as a member of a group |
+| `groups.go` | the rules of consumer groups: who is a member, when to rebalance, who leads |
+| `offset_commit.go`, `offset_fetch.go` | the requests that store and read back how far a group has read |
+| `offsets.go` | the file that keeps the committed offsets |
+| `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, producers waiting for the disk, group members waiting for a rebalance |
 | `topics.go` | the topics the broker keeps, as folders on disk, and the rules for topic names |
 | `log.go` | the file behind one partition: adding batches, sharing the wait for the disk, reading batches back, and checking the file at startup |
 | `batch.go` | the header of a record batch, the unit in which messages arrive |
@@ -275,7 +364,7 @@ Stage 1, a single broker:
 - [x] `Produce`: write messages to a log file on disk
 - [x] `Fetch`: read them back
 - [x] benchmarks, and producers that share the wait for the disk
-- [ ] consumer groups, which most consumers use to share out a topic's partitions
+- [x] consumer groups, which most consumers use to share out a topic's partitions
 - [ ] spotting batches that a producer sent twice (idempotent producers)
 
 After that:
