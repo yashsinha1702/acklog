@@ -11,13 +11,14 @@ on its own, and delivered again if that consumer fails.
 
 ## Where it is now
 
-**Stage 1, step 6.** A client can connect, create topics, send messages and
+**Stage 1 is done.** A client can connect, create topics, send messages and
 read them back. Topics and messages are stored on disk and are still there
 after a restart. Consumers can work as a group: the broker shares a topic's
 partitions out between them, shares them out again when a consumer joins or
-goes away, and remembers how far the group has read.
+goes away, and remembers how far the group has read. And a producer can
+number its batches, so that a batch it has to send twice is stored once.
 
-It answers thirteen requests:
+It answers fourteen requests:
 
 | Request | Versions | What the client uses it for |
 |---|---|---|
@@ -34,26 +35,21 @@ It answers thirteen requests:
 | `LeaveGroup` | 1 to 2 | to leave a group |
 | `OffsetCommit` | 3 to 4 | to store how far the group has read |
 | `OffsetFetch` | 3 to 4 | to ask how far the group has read |
+| `InitProducerId` | 0 to 1 | to get the producer ID it needs for numbering its batches |
 
 Real clients, used without changes (checked 21 Dec 2026):
 
-| Client | Version | Topics | Send messages | Read messages | Read as a group |
-|---|---|---|---|---|---|
-| kafkajs (Node.js) | 2.2.4 | yes | yes | only as a group | yes |
-| kafka-python | 3.0.13 | yes | yes, with `enable_idempotence=False` | yes | yes |
-| librdkafka (C), through `confluent-kafka` for Python | 2.16.0 | yes | yes | yes | yes |
+| Client | Version | Topics | Send messages | Read messages | Read as a group | Sent twice, stored once |
+|---|---|---|---|---|---|---|
+| kafkajs (Node.js) | 2.2.4 | yes | yes | only as a group | yes | yes, with `idempotent: true` |
+| kafka-python | 3.0.13 | yes | yes | yes | yes | yes, by default |
+| librdkafka (C), through `confluent-kafka` for Python | 2.16.0 | yes | yes | yes | yes | yes, with `enable.idempotence` |
 
 Messages sent by one client are read correctly by the others, including
 compressed ones. A librdkafka consumer and a kafka-python consumer can be
 members of the same group. A kafkajs consumer cannot join them: it has its
 own name for the way partitions are shared out, so it is turned away, as it
 would be by Kafka.
-
-The gap that is left:
-
-- **Spotting a batch that was sent twice is missing.** kafka-python asks for
-  this by default (an "idempotent producer"). The broker cannot do it yet,
-  and says so instead of pretending.
 
 Not supported yet. These are refused with an error, not quietly ignored:
 
@@ -83,6 +79,14 @@ Where it behaves differently from Kafka:
   last member of a group has gone.
 - Any session timeout up to 30 minutes is accepted. Kafka refuses one under
   6 seconds unless it is set up otherwise.
+- A producer that numbers its batches must start at sequence number 0 in
+  every partition that has not heard from it. Kafka takes any number from a
+  producer it has no record of, unless the partition never held a message,
+  because the record may just have been deleted with the producer's old
+  messages. Here nothing is deleted, so another number can only mean that
+  batches went missing, and the batch is refused.
+- What a partition remembers about a producer is kept for good. Kafka, unless
+  it is set up otherwise, forgets a producer that has sent nothing for a day.
 
 ## How messages are stored
 
@@ -94,10 +98,12 @@ data/
     0.log
     1.log
   ~offsets
+  ~producer-ids
 ```
 
 (`~offsets` holds what consumer groups have committed; see "How consumer
-groups work" below.)
+groups work" below. `~producer-ids` is a count; see "How a batch that is sent
+twice is stored once".)
 
 A producer sends messages packed into a *record batch*. The broker checks the
 batch's checksum, writes the next free offset into its header and adds the
@@ -131,6 +137,73 @@ of them at once. A producer is answered when a sync that began after its
 batch was written has finished. The busier a partition is, the more batches
 each sync covers. Databases do the same with their logs and call it *group
 commit*.
+
+## How a batch that is sent twice is stored once
+
+A producer waits for the broker to answer "stored". If the answer gets lost,
+because the connection broke or the broker restarted, the producer cannot
+know whether its batch arrived, so it sends the batch again. A broker that
+stores whatever arrives would then hold those messages twice.
+
+So a producer can number its batches (Kafka calls it an *idempotent
+producer*):
+
+- It asks the broker for a **producer ID**, a number that no other producer
+  has or ever had.
+- For each partition it counts the messages it sends. Its first batch starts
+  at **sequence number** 0. If that batch holds 3 messages, the next one
+  starts at 3.
+- The producer ID and the sequence number are in the header of every batch.
+
+Each partition remembers the last 5 batches of every producer. Clients that
+number their batches have at most 5 requests on the way at a time, so a
+batch that is sent again is always one of those. A batch that arrives is
+then one of three things:
+
+```
+producer 7                                    broker
+    | ---- batch: sequence numbers 0 to 2 ----> |   new: stored at offset 10
+    | <----------- "stored at 10" ------------- |
+    | ---- batch: sequence numbers 3 to 4 ----> |   new: stored at offset 13
+    |           (lost) <-- "stored at 13" ----- |
+    | ---- batch: sequence numbers 3 to 4 ----> |   seen before: nothing is written
+    | <----------- "stored at 13" ------------- |
+    | ---- batch: sequence numbers 7 to 8 ----> |   5 and 6 are missing: refused
+```
+
+- **It starts where the producer's last batch ended.** It is stored.
+- **It has the numbers of a batch that is remembered.** It was sent twice.
+  Nothing is written, and the producer gets the answer that the first copy
+  got. The answer waits, like any other, until the disk has confirmed that
+  first copy.
+- **Anything else.** A batch got lost on the way, or batches arrived in the
+  wrong order. It is refused, and the producer sorts it out.
+
+A producer that can no longer tell which of its batches arrived starts again
+from sequence number 0. Some clients ask for a new producer ID for that.
+Others keep their ID and raise their *epoch*, a counter that starts at 0 and
+is also in every batch. A partition that has seen the new epoch refuses
+batches from the old one.
+
+What a partition remembers has no file of its own. The numbers are part of
+the batches, so at startup the broker reads them back from the log. A batch
+that arrived before a crash is still recognised after it.
+
+Producer IDs are counted up from 0, and the count must not start again after
+a restart. It is kept in `~producer-ids`. To save writes, the broker reserves
+a thousand IDs at a time, and after a restart it skips the ones it had
+reserved but not handed out.
+
+The checks for this (`compat/retry_*`) put a proxy between the client and
+the broker that throws away one in three of the broker's answers. With
+numbered batches, 300 of 300 messages are stored once, with each of the
+three clients. Without them, the same losses leave 450 to 750 messages in
+the partition.
+
+Numbering does not cover everything. It is per producer ID: a producer
+program that is restarted gets a new ID, and what it then sends again is
+stored again. Carrying an ID across restarts is part of transactions, which
+are not supported.
 
 ## How messages are read
 
@@ -298,6 +371,25 @@ python read_log.py ../data/<topic>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
 ```
 
+To see what happens when answers get lost, start the broker so that it sends
+its clients through a proxy. Each check starts the proxy itself, lets it
+throw away one in three of the broker's answers, and looks at what is stored:
+
+```
+go run . -advertise 127.0.0.1:9093      # tell clients to connect to the proxy's address
+python retry_librdkafka.py
+python retry_kafka_python.py
+node retry.mjs
+```
+
+`retry.mjs` runs the proxy with the command `python3`; set the environment
+variable `PYTHON` to use another one.
+
+`-advertise` is also what a broker in a container needs, where the address
+it listens on is not the one its clients can reach. While the broker runs
+with it, the other checks only reach the broker when something is listening
+at that address; `python lossy_proxy.py` will do.
+
 To watch a message travel from one client to another, use three terminals:
 the broker in the first, then
 
@@ -315,7 +407,7 @@ it.
 
 | File | What it does |
 |---|---|
-| `main.go` | reads the flags (`-addr`, `-data`, `-fsync`, `-group-delay`) and starts the server |
+| `main.go` | reads the flags (`-addr`, `-advertise`, `-data`, `-fsync`, `-group-delay`) and starts the server |
 | `server.go` | accepts connections, reads one request at a time, sends the response |
 | `wire.go` | turns bytes into numbers and strings, and back, the way Kafka defines them |
 | `api_versions.go` | the `ApiVersions` request and its response |
@@ -333,6 +425,9 @@ it.
 | `topics.go` | the topics the broker keeps, as folders on disk, and the rules for topic names |
 | `log.go` | the file behind one partition: adding batches, sharing the wait for the disk, reading batches back, and checking the file at startup |
 | `batch.go` | the header of a record batch, the unit in which messages arrive |
+| `producers.go` | what a partition remembers about each producer, to tell a batch that is sent twice from a new one |
+| `init_producer_id.go` | the `InitProducerId` request: a producer asks for its ID |
+| `producer_ids.go` | the count of producer IDs, kept in a file so that no ID is handed out twice |
 | `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
 | `bench_test.go` | the benchmarks: how fast sending and reading are |
@@ -365,7 +460,7 @@ Stage 1, a single broker:
 - [x] `Fetch`: read them back
 - [x] benchmarks, and producers that share the wait for the disk
 - [x] consumer groups, which most consumers use to share out a topic's partitions
-- [ ] spotting batches that a producer sent twice (idempotent producers)
+- [x] spotting batches that a producer sent twice (idempotent producers)
 
 After that:
 
