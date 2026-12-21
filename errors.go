@@ -8,14 +8,23 @@ const (
 	errorOffsetOutOfRange            int16 = 1  // a consumer asked for an offset the partition does not hold
 	errorCorruptMessage              int16 = 2  // a batch of messages is damaged or malformed
 	errorUnknownTopicOrPartition     int16 = 3  // the topic does not exist
+	errorOffsetMetadataTooLarge      int16 = 12 // the note attached to a committed offset is too long
 	errorInvalidTopic                int16 = 17 // the topic name is not allowed
 	errorInvalidRequiredAcks         int16 = 21 // "acks" in a produce request is not 0, 1 or -1
+	errorIllegalGeneration           int16 = 22 // the group has rebalanced since this member last joined
+	errorInconsistentGroupProtocol   int16 = 23 // the member cannot work with the others in its group
+	errorInvalidGroupID              int16 = 24 // the group name is empty
+	errorUnknownMemberID             int16 = 25 // the group has no member with that ID
+	errorInvalidSessionTimeout       int16 = 26
+	errorRebalanceInProgress         int16 = 27 // the group is sharing out its partitions again; join again
 	errorUnsupportedVersion          int16 = 35 // we do not speak that version of the operation
 	errorTopicAlreadyExists          int16 = 36
 	errorInvalidPartitions           int16 = 37 // a bad number of partitions
 	errorInvalidReplicationFactor    int16 = 38 // more copies asked for than there are brokers
 	errorInvalidReplicaAssignment    int16 = 39
 	errorInvalidConfig               int16 = 40
+	errorInvalidRequest              int16 = 42 // the request asks for something the broker cannot do
 	errorUnsupportedForMessageFormat int16 = 43 // the messages are in a format the broker does not store
 	errorKafkaStorage                int16 = 56 // the broker could not read or write its disk
+	errorMemberIDRequired            int16 = 79 // not a failure: "here is your member ID, now join with it"
 )
