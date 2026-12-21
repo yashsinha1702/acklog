@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -27,7 +28,9 @@ type Server struct {
 	host string
 	port int32
 
-	topics *topicStore
+	topics  *topicStore
+	offsets *offsetStore // how far each consumer group has read
+	groups  *groupStore  // which consumers are in each group
 
 	// A consumer that has read everything waits for more. Producers announce
 	// new messages here, and the waiting consumers look again.
@@ -46,14 +49,18 @@ type Server struct {
 	serving     sync.WaitGroup // counts the goroutines serving a connection
 }
 
-// newServer makes a server around a set of topics. It is not listening yet.
-func newServer(topics *topicStore) *Server {
+// newServer makes a server around the topics and the committed offsets that
+// are stored on disk. It is not listening yet.
+func newServer(topics *topicStore, offsets *offsetStore) *Server {
+	closing := make(chan struct{})
 	return &Server{
 		topics:       topics,
+		offsets:      offsets,
+		groups:       newGroupStore(closing),
 		newMessages:  newSignal(),
 		maxFetchWait: time.Minute,
 		connections:  make(map[net.Conn]bool),
-		closing:      make(chan struct{}),
+		closing:      closing,
 	}
 }
 
@@ -67,10 +74,16 @@ func Listen(address, dataDir string, syncWrites bool) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening the data folder: %w", err)
 	}
+	offsets, err := openOffsetStore(filepath.Join(dataDir, offsetsFileName), syncWrites)
+	if err != nil {
+		topics.close()
+		return nil, fmt.Errorf("opening the committed offsets: %w", err)
+	}
 
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		topics.close()
+		offsets.close()
 		return nil, err
 	}
 
@@ -82,7 +95,7 @@ func Listen(address, dataDir string, syncWrites bool) (*Server, error) {
 		host = "localhost"
 	}
 
-	server := newServer(topics)
+	server := newServer(topics, offsets)
 	server.listener = listener
 	server.host = host
 	server.port = int32(listeningOn.Port)
@@ -110,6 +123,7 @@ func (s *Server) Close() error {
 
 	s.serving.Wait()
 	s.topics.close()
+	s.offsets.close()
 	return err
 }
 
@@ -265,6 +279,12 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 		return s.handleListOffsets(header, r)
 	case apiKeyMetadata:
 		return s.handleMetadata(header, r)
+	case apiKeyOffsetCommit:
+		return s.handleOffsetCommit(header, r)
+	case apiKeyOffsetFetch:
+		return s.handleOffsetFetch(header, r)
+	case apiKeyFindCoordinator:
+		return s.handleFindCoordinator(header, r)
 	case apiKeyCreateTopics:
 		return s.handleCreateTopics(header, r)
 	default:

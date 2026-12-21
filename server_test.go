@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -35,13 +36,19 @@ func startServerIn(t *testing.T, dataDir string) *Server {
 // a folder that is deleted when the test ends.
 func newTestServer(t testing.TB) *Server {
 	t.Helper()
-	topics, err := openTopicStore(t.TempDir(), false)
+	dataDir := t.TempDir()
+	topics, err := openTopicStore(dataDir, false)
 	if err != nil {
 		t.Fatalf("opening the topic store: %v", err)
 	}
 	t.Cleanup(topics.close)
+	offsets, err := openOffsetStore(filepath.Join(dataDir, offsetsFileName), false)
+	if err != nil {
+		t.Fatalf("opening the committed offsets: %v", err)
+	}
+	t.Cleanup(offsets.close)
 
-	server := newServer(topics)
+	server := newServer(topics, offsets)
 	server.host = "127.0.0.1"
 	server.port = 9092
 	return server
@@ -199,6 +206,14 @@ func FuzzHandleRequest(f *testing.F) {
 	// A Fetch request and a ListOffsets request for the same partition.
 	f.Add(fetchRequest(6, "hi", 0, 0, 0, 1))
 	f.Add(listOffsetsRequest(3, "hi", 0, latestOffset))
+
+	// The requests of consumer groups.
+	findCoordinator := newRequest(apiKeyFindCoordinator, 2, 5)
+	findCoordinator.string("billing")
+	findCoordinator.buf = append(findCoordinator.buf, 0)
+	f.Add(findCoordinator.buf)
+	f.Add(offsetCommitRequest(4, "billing", -1, "", "hi", 0, 3, "note"))
+	f.Add(offsetFetchRequest(4, "billing", "hi", 0, 1))
 
 	server := newTestServer(f)
 	server.maxFetchWait = 0 // a random request must not make the test sit and wait for messages
