@@ -77,9 +77,7 @@ def until(condition, what):
 
 def send(count):
     """Puts `count` messages into every partition."""
-    # kafka-python normally asks the broker to spot batches that were sent
-    # twice. The broker cannot do that yet, so it is switched off here.
-    producer = KafkaProducer(bootstrap_servers=address, client_id="compat-check", enable_idempotence=False)
+    producer = KafkaProducer(bootstrap_servers=address, client_id="compat-check")
     for partition in range(partitions):
         for _ in range(count):
             producer.send(topic, value=b"x", partition=partition)
