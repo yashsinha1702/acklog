@@ -74,6 +74,16 @@ func setChecksum(batch []byte) {
 	binary.BigEndian.PutUint32(batch[17:21], crc32.Checksum(batch[21:], crc32c))
 }
 
+// numbered writes a producer's ID, epoch and first sequence number into a
+// batch, the way a producer that numbers its batches does.
+func numbered(batch []byte, producerID int64, epoch int16, firstSequence int32) []byte {
+	binary.BigEndian.PutUint64(batch[43:51], uint64(producerID))
+	binary.BigEndian.PutUint16(batch[51:53], uint16(epoch))
+	binary.BigEndian.PutUint32(batch[53:57], uint32(firstSequence))
+	setChecksum(batch)
+	return batch
+}
+
 // The helper above must build what a real client builds, or the other tests
 // would only be checking our own idea of the format.
 func TestMakeBatchMatchesARealClient(t *testing.T) {
@@ -90,6 +100,28 @@ func TestCheckBatchAcceptsARealBatch(t *testing.T) {
 	}
 	if info.baseOffset != 0 || info.messages != 2 {
 		t.Errorf("got %+v, want base offset 0 and 2 messages", info)
+	}
+	if info.numbered() {
+		t.Errorf("got %+v: the batch has no producer ID, so it is not numbered", info)
+	}
+}
+
+func TestCheckBatchReadsTheProducersNumbers(t *testing.T) {
+	info, err := checkBatch(numbered(makeBatch("a", "b", "c"), 4000000000, 7, 123456))
+	if err != nil {
+		t.Fatalf("a numbered batch was refused: %v", err)
+	}
+	if !info.numbered() || info.producerID != 4000000000 || info.producerEpoch != 7 || info.firstSequence != 123456 {
+		t.Errorf("got %+v, want producer 4000000000, epoch 7, first sequence 123456", info)
+	}
+	if info.messages != 3 {
+		t.Errorf("got %d messages, want 3", info.messages)
+	}
+
+	// The very first batch of the very first producer is all zeroes.
+	info, err = checkBatch(numbered(makeBatch("a"), 0, 0, 0))
+	if err != nil || !info.numbered() {
+		t.Errorf("producer 0, epoch 0, sequence 0: got %+v and error %v, want a numbered batch", info, err)
 	}
 }
 
@@ -124,6 +156,8 @@ func TestCheckBatchRefusesBadBatches(t *testing.T) {
 		})},
 		{"part of a transaction", change(func(b []byte) { b[22] |= batchIsTransactional; setChecksum(b) })},
 		{"a control batch", change(func(b []byte) { b[22] |= batchIsControl; setChecksum(b) })},
+		{"a producer ID without an epoch", numbered(bytes.Clone(realBatch), 5, -1, 0)},
+		{"a producer ID without a sequence number", numbered(bytes.Clone(realBatch), 5, 0, -1)},
 	}
 
 	for _, c := range cases {

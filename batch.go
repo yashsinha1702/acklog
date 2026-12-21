@@ -15,8 +15,8 @@ package main
 //	bytes 27-34  timestamp of the first message
 //	bytes 35-42  timestamp of the newest message
 //	bytes 43-50  producer ID       \
-//	bytes 51-52  producer epoch     > for spotting a batch that was sent twice;
-//	bytes 53-56  first sequence    /  not used yet
+//	bytes 51-52  producer epoch     > for spotting a batch that was sent twice,
+//	bytes 53-56  first sequence    /  see producers.go
 //	bytes 57-60  number of messages
 //	bytes 61-    the messages themselves, possibly compressed
 //
@@ -56,6 +56,18 @@ var errOldBatchFormat = errors.New("the messages are in a format from before rec
 type batchInfo struct {
 	baseOffset int64
 	messages   int64 // how many messages, and so how many offsets, it holds
+
+	// These three are set by producers that number their batches, see
+	// producers.go. Other producers write -1 in each of them.
+	producerID    int64
+	producerEpoch int16
+	firstSequence int32 // the sequence number of the batch's first message
+}
+
+// numbered reports whether the batch comes from a producer that numbers its
+// batches.
+func (info batchInfo) numbered() bool {
+	return info.producerID >= 0
 }
 
 // checkBatch makes sure that b is exactly one complete, undamaged record batch
@@ -77,9 +89,9 @@ func checkBatch(b []byte) (batchInfo, error) {
 	lastOffsetDelta := r.int32()
 	r.int64() // timestamp of the first message
 	r.int64() // timestamp of the newest message
-	r.int64() // producer ID
-	r.int16() // producer epoch
-	r.int32() // first sequence
+	info.producerID = r.int64()
+	info.producerEpoch = r.int16()
+	info.firstSequence = r.int32()
 	count := r.int32()
 
 	// The magic byte is in the same place in every format, so it is checked
@@ -101,6 +113,10 @@ func checkBatch(b []byte) (batchInfo, error) {
 	}
 	if attributes&(batchIsTransactional|batchIsControl) != 0 {
 		return info, errors.New("the batch belongs to a transaction, and transactions are not supported")
+	}
+	if info.numbered() && (info.producerEpoch < 0 || info.firstSequence < 0) {
+		return info, fmt.Errorf("the batch is from producer %d, but its epoch is %d and its first sequence number is %d",
+			info.producerID, info.producerEpoch, info.firstSequence)
 	}
 
 	info.messages = int64(count)
