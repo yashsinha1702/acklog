@@ -2,8 +2,10 @@
 /acklog
 /acklog.exe
 
-# packages installed for the client check in compat/
+# packages installed for the client checks in compat/, and what Python leaves
+# behind when one check uses another file
 node_modules/
+__pycache__/
 
 # where the broker keeps topics and messages when started with "go run ."
 /data/
