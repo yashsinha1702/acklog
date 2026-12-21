@@ -596,6 +596,17 @@ func TestLogStopsTakingWritesAfterAFailure(t *testing.T) {
 	if _, err := l.append(makeBatch("c"), 1); err == nil {
 		t.Errorf("the log took another write after one had failed")
 	}
+
+	// Even when the disk works again, the log stays shut until a restart:
+	// after a failed write nobody knows what the end of the file looks like.
+	file, err := os.OpenFile(l.path, os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("opening the file again: %v", err)
+	}
+	l.file = file
+	if _, err := l.append(makeBatch("d"), 1); err == nil {
+		t.Errorf("the log took a write after an earlier one had failed")
+	}
 	if end := l.end(); end != 1 {
 		t.Errorf("the log ends at offset %d although nothing was stored, want 1", end)
 	}
