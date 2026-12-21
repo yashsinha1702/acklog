@@ -212,12 +212,22 @@ func FuzzHandleRequest(f *testing.F) {
 	findCoordinator.string("billing")
 	findCoordinator.buf = append(findCoordinator.buf, 0)
 	f.Add(findCoordinator.buf)
+	f.Add(joinGroupRequest(4, ""))
+	f.Add(joinGroupRequest(3, ""))
+	f.Add(joinGroupRequest(4, "m1"))
+	f.Add(syncGroupRequest(2, 1, "m1", memberAssignment{memberID: "m1", assignment: []byte{9, 8}}))
+	f.Add(heartbeatRequest(2, 1, "m1"))
+	f.Add(leaveGroupRequest(2, "m1"))
 	f.Add(offsetCommitRequest(4, "billing", -1, "", "hi", 0, 3, "note"))
 	f.Add(offsetFetchRequest(4, "billing", "hi", 0, 1))
 
 	server := newTestServer(f)
 	server.maxFetchWait = 0 // a random request must not make the test sit and wait for messages
 	f.Fuzz(func(t *testing.T, request []byte) {
+		// A request to join a group can be held back until the group's other
+		// members have joined too. Here nobody else is going to, so every
+		// request gets groups of its own, where there is nobody to wait for.
+		server.groups = newGroupStore(server.closing)
 		server.handleRequest(request)
 	})
 }

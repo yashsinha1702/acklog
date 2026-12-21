@@ -34,11 +34,16 @@ var supportedAPIs = []supportedAPI{
 	// Metadata versions 4 to 6 share one request format, and their responses
 	// differ in a single field.
 	{apiKey: apiKeyMetadata, minVersion: 4, maxVersion: 6},
-	// Three of the requests of consumer groups. For each we speak the
-	// versions that share one format.
+	// The seven requests of consumer groups. For each we speak the versions
+	// that share one format: later versions add things we do not have, like
+	// members that keep their place across restarts.
 	{apiKey: apiKeyOffsetCommit, minVersion: 3, maxVersion: 4},
 	{apiKey: apiKeyOffsetFetch, minVersion: 3, maxVersion: 4},
 	{apiKey: apiKeyFindCoordinator, minVersion: 1, maxVersion: 2},
+	{apiKey: apiKeyJoinGroup, minVersion: 2, maxVersion: 4},
+	{apiKey: apiKeyHeartbeat, minVersion: 1, maxVersion: 2},
+	{apiKey: apiKeyLeaveGroup, minVersion: 1, maxVersion: 2},
+	{apiKey: apiKeySyncGroup, minVersion: 1, maxVersion: 2},
 	apiVersionsRange,
 	// CreateTopics versions 2 to 4 all have the same format.
 	{apiKey: apiKeyCreateTopics, minVersion: 2, maxVersion: 4},

@@ -99,6 +99,14 @@ func Listen(address, dataDir string, syncWrites bool) (*Server, error) {
 	server.listener = listener
 	server.host = host
 	server.port = int32(listeningOn.Port)
+
+	// One more goroutine watches the clock for the consumer groups. Close
+	// waits for it like it waits for the connections.
+	server.serving.Add(1)
+	go func() {
+		defer server.serving.Done()
+		server.groups.run()
+	}()
 	return server, nil
 }
 
@@ -285,6 +293,14 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 		return s.handleOffsetFetch(header, r)
 	case apiKeyFindCoordinator:
 		return s.handleFindCoordinator(header, r)
+	case apiKeyJoinGroup:
+		return s.handleJoinGroup(header, r)
+	case apiKeyHeartbeat:
+		return s.handleHeartbeat(header, r)
+	case apiKeyLeaveGroup:
+		return s.handleLeaveGroup(header, r)
+	case apiKeySyncGroup:
+		return s.handleSyncGroup(header, r)
 	case apiKeyCreateTopics:
 		return s.handleCreateTopics(header, r)
 	default:
