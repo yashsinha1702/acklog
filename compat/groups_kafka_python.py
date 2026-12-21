@@ -10,6 +10,7 @@ import time
 
 from kafka import KafkaAdminClient, KafkaConsumer, KafkaProducer, TopicPartition
 from kafka.admin import NewTopic
+from kafka.errors import KafkaError
 
 address = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:9092"
 topic = f"compat-groups-kafka-python-{int(time.time() * 1000)}"  # a new name on every run
@@ -54,7 +55,10 @@ class Member(threading.Thread):
                 self.read.extend((record.partition, record.offset) for record in records)
             self.assigned = sorted(p.partition for p in consumer.assignment())
             if self.read:
-                consumer.commit()
+                try:
+                    consumer.commit()
+                except KafkaError:
+                    pass  # the group is rebalancing just now; the next round commits
         self.committed = {p: consumer.committed(TopicPartition(topic, p)) for p in range(partitions)}
         consumer.close()  # leaves the group
 
