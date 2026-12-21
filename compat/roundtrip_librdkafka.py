@@ -38,8 +38,9 @@ try:
     check(reports == [0, 1, 2, 3, 4], "5 messages sent, with offsets 0 to 4")
 
     # Read the partition directly, from its first message. librdkafka wants a
-    # group name even though no group is used here. (Consumer groups, where
-    # the broker shares partitions out between consumers, come later.)
+    # group name even though no group is used here. (For consumers in a group,
+    # where the broker shares the partitions out between them, see
+    # groups_librdkafka.py.)
     consumer = Consumer({"bootstrap.servers": address, "client.id": "compat-check",
                          "group.id": "not-used", "enable.auto.commit": False})
     low, high = consumer.get_watermark_offsets(TopicPartition(topic, 0), timeout=10)

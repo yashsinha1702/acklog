@@ -34,8 +34,9 @@ try:
     check([future.get(timeout=10).offset for future in futures] == [0, 1, 2, 3, 4], "5 messages sent, with offsets 0 to 4")
     producer.close()
 
-    # Read the partition directly, from its first message. (Consumer groups,
-    # where the broker shares partitions out between consumers, come later.)
+    # Read the partition directly, from its first message. (For consumers in
+    # a group, where the broker shares the partitions out between them, see
+    # groups_kafka_python.py.)
     partition = TopicPartition(topic, 0)
     consumer = KafkaConsumer(bootstrap_servers=address, client_id="compat-check", group_id=None)
     consumer.assign([partition])
