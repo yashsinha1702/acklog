@@ -27,6 +27,28 @@ var realBatch = []byte{
 	22, 0, 2, 2, 1, 10, 'w', 'o', 'r', 'l', 'd', 0, // message 1
 }
 
+// realNumberedBatch is a batch from librdkafka (2.16.0) with
+// "enable.idempotence" switched on, as this broker stored it at offset 3. It
+// holds the same two messages as realBatch, sent by producer 1000 in its epoch
+// 0, and they have the sequence numbers 3 and 4.
+var realNumberedBatch = []byte{
+	0, 0, 0, 0, 0, 0, 0, 3, // base offset 3
+	0, 0, 0, 73, // 73 bytes follow
+	0, 0, 0, 0, // partition leader epoch
+	2,                // magic
+	169, 57, 213, 33, // checksum
+	0, 0, // attributes: not compressed
+	0, 0, 0, 1, // last offset delta: 1, so 2 messages
+	0, 0, 1, 139, 207, 229, 104, 0, // timestamp of the first message
+	0, 0, 1, 139, 207, 229, 104, 1, // timestamp of the newest message
+	0, 0, 0, 0, 0, 0, 3, 232, // producer ID 1000
+	0, 0, // producer epoch 0
+	0, 0, 0, 3, // first sequence 3
+	0, 0, 0, 2, // 2 messages
+	22, 0, 0, 0, 1, 10, 'h', 'e', 'l', 'l', 'o', 0, // message 0
+	22, 0, 2, 2, 1, 10, 'w', 'o', 'r', 'l', 'd', 0, // message 1
+}
+
 // makeBatch builds a record batch the way a producer does: base offset 0, and
 // one message per value.
 func makeBatch(values ...string) []byte {
@@ -103,6 +125,15 @@ func TestMakeBatchMatchesARealClient(t *testing.T) {
 	}
 }
 
+// The same goes for the numbers of a producer that numbers its batches.
+func TestNumberedMatchesARealClient(t *testing.T) {
+	got := numbered(makeBatch("hello", "world"), 1000, 0, 3)
+	binary.BigEndian.PutUint64(got[0:8], 3) // the real batch was stored at offset 3
+	if !bytes.Equal(got, realNumberedBatch) {
+		t.Errorf("got  %v\nwant %v", got, realNumberedBatch)
+	}
+}
+
 func TestCheckBatchAcceptsARealBatch(t *testing.T) {
 	info, err := checkBatch(realBatch)
 	if err != nil {
@@ -117,7 +148,18 @@ func TestCheckBatchAcceptsARealBatch(t *testing.T) {
 }
 
 func TestCheckBatchReadsTheProducersNumbers(t *testing.T) {
-	info, err := checkBatch(numbered(makeBatch("a", "b", "c"), 4000000000, 7, 123456))
+	info, err := checkBatch(realNumberedBatch)
+	if err != nil {
+		t.Fatalf("a numbered batch from a real client was refused: %v", err)
+	}
+	if !info.numbered() || info.producerID != 1000 || info.producerEpoch != 0 || info.firstSequence != 3 || info.lastSequence() != 4 {
+		t.Errorf("got %+v, want producer 1000, epoch 0, sequence numbers 3 to 4", info)
+	}
+	if info.baseOffset != 3 || info.messages != 2 {
+		t.Errorf("got %+v, want base offset 3 and 2 messages", info)
+	}
+
+	info, err = checkBatch(numbered(makeBatch("a", "b", "c"), 4000000000, 7, 123456))
 	if err != nil {
 		t.Fatalf("a numbered batch was refused: %v", err)
 	}
