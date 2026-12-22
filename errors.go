@@ -28,6 +28,7 @@ const (
 	errorOutOfOrderSequenceNumber    int16 = 45  // a numbered batch does not follow the last one from its producer
 	errorInvalidProducerEpoch        int16 = 47  // a numbered batch is from an epoch its producer has left
 	errorKafkaStorage                int16 = 56  // the broker could not read or write its disk
+	errorGroupIDNotFound             int16 = 69  // there is no group of that name and kind
 	errorMemberIDRequired            int16 = 79  // not a failure: "here is your member ID, now join with it"
 	errorGroupMaxSizeReached         int16 = 81  // the group has as many members as it can have
 	errorUnknownTopicID              int16 = 100 // no topic has this ID

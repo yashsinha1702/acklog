@@ -212,6 +212,12 @@ func (s *groupStore) join(req joinRequest) (joinAnswer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.shareGroups[req.group] != nil {
+		// The name is in use by a share group. A group is one or the other:
+		// the two kinds of members could not work together.
+		return refuse(errorInconsistentGroupProtocol)
+	}
+
 	g := s.groups[req.group]
 	if g == nil {
 		if req.memberID != "" {
@@ -658,6 +664,12 @@ func (s *groupStore) leave(groupName, memberID string) int16 {
 func (s *groupStore) mayCommit(groupName, memberID string, generation int32) int16 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.shareGroups[groupName] != nil {
+		// The name is in use by a share group, and a share group does not
+		// keep its place with committed offsets.
+		return errorGroupIDNotFound
+	}
 
 	g := s.groups[groupName]
 

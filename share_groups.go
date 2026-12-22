@@ -163,6 +163,11 @@ func (s *groupStore) shareHeartbeat(req shareHeartbeat) shareHeartbeatAnswer {
 		return shareRefusal(errorUnknownMemberID, "the group has no such member (any more); join again")
 
 	case m == nil:
+		if classic := s.groups[req.group]; classic != nil && len(classic.members)+len(classic.promised) > 0 {
+			// A group is either a share group or a consumer group. Its
+			// members could not work together.
+			return shareRefusal(errorGroupIDNotFound, fmt.Sprintf("the group %q is in use as a consumer group, so it cannot be a share group", req.group))
+		}
 		if g == nil {
 			g = &shareGroup{members: make(map[string]*shareMember)}
 			s.shareGroups[req.group] = g

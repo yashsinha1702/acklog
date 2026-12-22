@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -484,7 +485,7 @@ func TestARefusedHeartbeatDoesNotKeepAMemberIn(t *testing.T) {
 	}
 }
 
-// ---- how many ----
+// ---- how many, and of which kind ----
 
 func TestAShareGroupTakesNoMoreThan200Members(t *testing.T) {
 	sg := newTestShareGroups(t)
@@ -505,4 +506,69 @@ func TestAShareGroupTakesNoMoreThan200Members(t *testing.T) {
 	// When one leaves, there is room for one more.
 	sg.leaveShare("member-8")
 	expectBeat(t, "member 201, trying again", sg.joinShare("member-201", "orders"), 202, allOf(orders))
+}
+
+// A group is either a consumer group or a share group. While it has members
+// of one kind, a consumer of the other kind is turned away.
+func TestAGroupIsAShareGroupOrAConsumerGroup(t *testing.T) {
+	sg := newTestShareGroups(t)
+	sg.addTopic("orders", 3)
+
+	// "billing" is a consumer group with one member.
+	consumers := sg.stableGroup(1)
+	joinBilling := shareHeartbeat{group: "billing", memberID: "ana", epoch: joinEpoch, topics: []string{"orders"}, topicsSent: true}
+
+	refused := sg.shareHeartbeat(joinBilling)
+	expectRefusal(t, "joining a consumer group as a share consumer", refused, errorGroupIDNotFound)
+	if !strings.Contains(refused.errorMessage, "billing") || !strings.Contains(refused.errorMessage, "consumer group") {
+		t.Errorf("the refusal %q does not say that billing is a consumer group", refused.errorMessage)
+	}
+	if len(sg.shareGroups) != 0 {
+		t.Errorf("the refused share consumer left a share group behind")
+	}
+
+	// "workers" is a share group with one member.
+	sg.joinShare("ben", "orders")
+	joinWorkers := joinRequestFor("")
+	joinWorkers.group = "workers"
+
+	answer, err := sg.join(joinWorkers)
+	if err != nil || answer.errorCode != errorInconsistentGroupProtocol {
+		t.Errorf("joining a share group as an ordinary consumer gave error code %d and error %v, want code %d", answer.errorCode, err, errorInconsistentGroupProtocol)
+	}
+
+	// A program that only stores offsets under a group's name, without
+	// joining, is turned away from a share group too. (A generation of -1 is
+	// how such a program is told apart.)
+	if errorCode := sg.mayCommit("workers", "", -1); errorCode != errorGroupIDNotFound {
+		t.Errorf("storing offsets under the name of a share group gave error code %d, want %d", errorCode, errorGroupIDNotFound)
+	}
+	if errorCode := sg.mayCommit("nobody-uses-this-name", "", -1); errorCode != errorNone {
+		t.Errorf("storing offsets under an unused name gave error code %d, want none", errorCode)
+	}
+
+	// Once the members have gone, the name is free for the other kind.
+	if errorCode := sg.leave("billing", consumers[0]); errorCode != errorNone {
+		t.Fatalf("the consumer could not leave: error code %d", errorCode)
+	}
+	if answer := sg.shareHeartbeat(joinBilling); answer.errorCode != errorNone {
+		t.Errorf("billing has no consumers left, and a share consumer was still refused: %d (%s)", answer.errorCode, answer.errorMessage)
+	}
+
+	sg.leaveShare("ben")
+	if answer, err := sg.join(joinWorkers); err != nil || answer.errorCode != errorMemberIDRequired {
+		t.Errorf("workers has no share consumers left, and an ordinary consumer got error code %d and error %v", answer.errorCode, err)
+	}
+}
+
+// An ordinary consumer joins in two steps. Between them it is not a member
+// yet, but the group is already being used as a consumer group.
+func TestAConsumerThatIsHalfwayInKeepsShareConsumersOut(t *testing.T) {
+	sg := newTestShareGroups(t)
+	sg.addTopic("orders", 3)
+	sg.getID() // the first step: the consumer has an ID for "billing" and has not joined with it
+
+	answer := sg.shareHeartbeat(shareHeartbeat{group: "billing", memberID: "ana", epoch: joinEpoch, topics: []string{"orders"}, topicsSent: true})
+
+	expectRefusal(t, "a share consumer", answer, errorGroupIDNotFound)
 }
