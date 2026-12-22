@@ -296,13 +296,10 @@ func (l *partitionLog) read(offset int64, maxBytes int, atLeastOne bool) ([]byte
 		return nil, nextOffset, err
 	}
 
-	// Bytes that are in the file never change, so they can be read without
-	// holding the lock while a producer is adding to the end.
-	batches := make([]byte, end-start)
-	if _, err := l.file.ReadAt(batches, start); err != nil {
-		return nil, nextOffset, err
-	}
-	return batches, nextOffset, nil
+	// The reading itself is done without holding the lock, so that a producer
+	// can add to the end of the file in the meantime.
+	batches, err := l.readBytes(start, end)
+	return batches, nextOffset, err
 }
 
 // find works out which part of the file read should return: the bytes from
@@ -339,6 +336,56 @@ func (l *partitionLog) find(offset int64, maxBytes int, atLeastOne bool) (start,
 		end = endOfBatch
 	}
 	return start, end, l.safeOffset, nil
+}
+
+// span finds the batches that hold the messages from offset first to offset
+// last: where they start in the file, and where they end. Share groups use
+// it, because they hand out messages by offset and not by position in the
+// file (see share_fetch.go).
+//
+// If the batches are more than maxBytes, span stops after the last batch that
+// fits. With atLeastOne it never stops before the first batch, however big
+// that is. covered is the offset of the last message in the batches it found.
+// When it found none, start and end are the same.
+//
+// Like read, it only looks at messages that are safely stored.
+func (l *partitionLog) span(first, last int64, maxBytes int, atLeastOne bool) (start, end, covered int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if first < 0 || first >= l.safeOffset || last < first {
+		return 0, 0, first - 1
+	}
+	safe := l.batches[:l.safeBatches]
+
+	// The batch that holds an offset is the last one that starts at or
+	// before it.
+	i := sort.Search(len(safe), func(i int) bool { return safe[i].baseOffset > first }) - 1
+	start = safe[i].position
+	end, covered = start, first-1
+
+	for ; i < len(safe) && safe[i].baseOffset <= last; i++ {
+		endOfBatch, nextOffset := l.safeSize, l.safeOffset
+		if i+1 < len(safe) {
+			endOfBatch, nextOffset = safe[i+1].position, safe[i+1].baseOffset
+		}
+		fits := endOfBatch-start <= int64(maxBytes)
+		if !fits && !(end == start && atLeastOne) {
+			break
+		}
+		end, covered = endOfBatch, nextOffset-1
+	}
+	return start, end, covered
+}
+
+// readBytes returns the piece of the file from start up to end. Bytes that
+// are in the file never change, so this needs no lock.
+func (l *partitionLog) readBytes(start, end int64) ([]byte, error) {
+	piece := make([]byte, end-start)
+	if _, err := l.file.ReadAt(piece, start); err != nil {
+		return nil, err
+	}
+	return piece, nil
 }
 
 // end returns the offset after the last message that is safely stored. It is

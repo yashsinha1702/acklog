@@ -230,6 +230,90 @@ func TestReadAtTheEndAndBeyond(t *testing.T) {
 
 // The list of where batches start lives in memory. It has to be built again
 // when the file is opened.
+// ---- finding the batches that hold a run of offsets ----
+
+// Three batches with 3, 2 and 1 messages hold the offsets 0-2, 3-4 and 5.
+func TestSpanFindsTheBatchesThatHoldARunOfOffsets(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	first, second, third := threeBatches(t, l)
+	a, b, c := int64(len(first)), int64(len(second)), int64(len(third))
+	everything := 1 << 20 // a byte limit that is never reached here
+
+	cases := []struct {
+		what                string
+		first, last         int64
+		start, end, covered int64
+	}{
+		{"all of the first batch", 0, 2, 0, a, 2},
+		{"one message in the first batch", 1, 1, 0, a, 2},
+		{"from the first batch into the second", 2, 3, 0, a + b, 4},
+		{"the end of the second batch", 4, 4, a, a + b, 4},
+		{"the last message", 5, 5, a + b, a + b + c, 5},
+		{"everything", 0, 5, 0, a + b + c, 5},
+		{"more than there is", 3, 99, a, a + b + c, 5},
+	}
+	for _, c := range cases {
+		start, end, covered := l.span(c.first, c.last, everything, false)
+		if start != c.start || end != c.end || covered != c.covered {
+			t.Errorf("%s (offsets %d to %d): got bytes %d to %d, covering up to offset %d; want %d to %d, up to %d",
+				c.what, c.first, c.last, start, end, covered, c.start, c.end, c.covered)
+		}
+	}
+
+	// What span points at is what the file holds there.
+	start, end, _ := l.span(3, 5, everything, false)
+	piece, err := l.readBytes(start, end)
+	if err != nil {
+		t.Fatalf("reading: %v", err)
+	}
+	if want := append(storedAt(second, 3), storedAt(third, 5)...); !bytes.Equal(piece, want) {
+		t.Errorf("the bytes of offsets 3 to 5 are not the second and third batch")
+	}
+}
+
+func TestSpanStopsAtTheByteLimit(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	first, second, _ := threeBatches(t, l)
+	a, b := int64(len(first)), int64(len(second))
+
+	// Room for the first two batches and not for the third.
+	if start, end, covered := l.span(0, 5, int(a+b), false); start != 0 || end != a+b || covered != 4 {
+		t.Errorf("with room for two batches: got bytes %d to %d, up to offset %d; want 0 to %d, up to 4", start, end, covered, a+b)
+	}
+	// One byte short of the second batch.
+	if start, end, covered := l.span(0, 5, int(a+b)-1, false); start != 0 || end != a || covered != 2 {
+		t.Errorf("one byte short of two batches: got bytes %d to %d, up to offset %d; want 0 to %d, up to 2", start, end, covered, a)
+	}
+
+	// Room for less than the first batch: nothing, unless the caller says
+	// that one batch has to come back whatever its size.
+	if start, end, covered := l.span(0, 5, int(a)-1, false); start != end || covered != -1 {
+		t.Errorf("no room for the first batch: got bytes %d to %d, up to offset %d; want nothing", start, end, covered)
+	}
+	if start, end, covered := l.span(0, 5, int(a)-1, true); start != 0 || end != a || covered != 2 {
+		t.Errorf("no room, but at least one batch asked for: got bytes %d to %d, up to offset %d; want 0 to %d, up to 2", start, end, covered, a)
+	}
+	if start, end, covered := l.span(3, 5, 0, true); start != a || end != a+b || covered != 4 {
+		t.Errorf("at least one batch from offset 3: got bytes %d to %d, up to offset %d; want %d to %d, up to 4", start, end, covered, a, a+b)
+	}
+}
+
+func TestSpanOfOffsetsTheLogDoesNotHold(t *testing.T) {
+	l := openLog(t, newLogFile(t))
+	threeBatches(t, l)
+
+	for _, c := range [][2]int64{{6, 6}, {7, 9}, {-1, 3}, {4, 3}} {
+		if start, end, covered := l.span(c[0], c[1], 1<<20, true); start != end || covered != c[0]-1 {
+			t.Errorf("offsets %d to %d: got bytes %d to %d, up to offset %d; want nothing", c[0], c[1], start, end, covered)
+		}
+	}
+
+	empty := openLog(t, newLogFile(t))
+	if start, end, covered := empty.span(0, 0, 1<<20, true); start != end || covered != -1 {
+		t.Errorf("an empty log: got bytes %d to %d, up to offset %d; want nothing", start, end, covered)
+	}
+}
+
 func TestReadAfterReopening(t *testing.T) {
 	path := newLogFile(t)
 	l := openLog(t, path)
@@ -496,6 +580,16 @@ func TestMessagesStayHiddenUntilTheDiskConfirmsThem(t *testing.T) {
 	if end := l.end(); end != 1 {
 		t.Errorf("with three batches unconfirmed, the log ended at offset %d, want 1", end)
 	}
+	// A share group asks by offset, and is not shown them either.
+	if start, end, covered := l.span(0, 3, everything, true); start != 0 || end != int64(len(a)) || covered != 0 {
+		t.Errorf("with three batches unconfirmed, offsets 0 to 3 are bytes %d to %d, up to offset %d; want only the first batch", start, end, covered)
+	}
+	if start, end, covered := l.span(0, 2, everything, true); start != 0 || end != int64(len(a)) || covered != 0 {
+		t.Errorf("with three batches unconfirmed, offsets 0 to 2 are bytes %d to %d, up to offset %d; want only the first batch", start, end, covered)
+	}
+	if start, end, covered := l.span(1, 3, everything, true); start != end || covered != 0 {
+		t.Errorf("with three batches unconfirmed, offsets 1 to 3 are bytes %d to %d, up to offset %d; want nothing", start, end, covered)
+	}
 	select {
 	case value := <-answered:
 		t.Fatalf("the producer of %q was answered before the disk confirmed its batch", value)
@@ -510,6 +604,9 @@ func TestMessagesStayHiddenUntilTheDiskConfirmsThem(t *testing.T) {
 		t.Fatalf("the producer of %q was answered first, want b", value)
 	}
 	<-syncStarted
+	if start, end, covered := l.span(0, 3, everything, true); start != 0 || end != int64(len(a)+len(b)) || covered != 1 {
+		t.Errorf("with two batches unconfirmed, offsets 0 to 3 are bytes %d to %d, up to offset %d; want the first two batches", start, end, covered)
+	}
 	if got := shown(everything); !bytes.Equal(got, append(a, b...)) {
 		t.Errorf("with two batches unconfirmed, a consumer was shown %d bytes, want the first two batches", len(got))
 	}
