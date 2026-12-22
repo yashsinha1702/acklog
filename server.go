@@ -291,6 +291,20 @@ type requestHeader struct {
 	apiVersion    int16  // which version of that operation's format it used
 	correlationID int32  // a number the client chose; we repeat it in the response
 	clientID      string // the name the client program gave itself
+
+	// flexible says that the request is in the flexible format (see wire.go).
+	// It is not sent: it follows from the operation and its version.
+	flexible bool
+}
+
+// newResponse starts the response to a request. Every response begins with the
+// correlation ID of its request, so that the client can match the answer to
+// its question. In the flexible format, tagged fields follow.
+func newResponse(header requestHeader) *writer {
+	w := &writer{flexible: header.flexible}
+	w.int32(header.correlationID)
+	w.noTaggedFields()
+	return w
 }
 
 // handleRequest takes the bytes of one request and returns the bytes of its
@@ -302,7 +316,15 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 	header.apiKey = r.int16()
 	header.apiVersion = r.int16()
 	header.correlationID = r.int32()
-	header.clientID = r.string()
+	header.clientID = r.string() // in the old format, whatever the version
+
+	// In the flexible format the header ends with tagged fields, and the rest
+	// of the request is read the flexible way.
+	if isFlexible(header.apiKey, header.apiVersion) {
+		header.flexible = true
+		r.flexible = true
+		r.skipTaggedFields()
+	}
 	if r.err != nil {
 		return nil, fmt.Errorf("reading request header: %w", r.err)
 	}

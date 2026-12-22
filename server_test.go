@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"net"
@@ -239,4 +240,25 @@ func FuzzHandleRequest(f *testing.F) {
 		server.groups = newGroupStore(server.closing)
 		server.handleRequest(request)
 	})
+}
+
+// ---- the start of a response ----
+
+func TestNewResponse(t *testing.T) {
+	old := newResponse(requestHeader{correlationID: 7})
+	old.string("hi")
+	if want := []byte{0, 0, 0, 7, 0, 2, 'h', 'i'}; !bytes.Equal(old.buf, want) {
+		t.Errorf("old format: got %v, want %v", old.buf, want)
+	}
+
+	flexible := newResponse(requestHeader{correlationID: 7, flexible: true})
+	flexible.string("hi")
+	want := []byte{
+		0, 0, 0, 7, // correlation ID
+		0,           // the header's tagged fields: none
+		3, 'h', 'i', // and what follows is written the flexible way
+	}
+	if !bytes.Equal(flexible.buf, want) {
+		t.Errorf("flexible format: got %v, want %v", flexible.buf, want)
+	}
 }
