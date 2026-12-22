@@ -366,6 +366,8 @@ func (s *Server) handleRequest(request []byte) ([]byte, error) {
 		return s.handleCreateTopics(header, r)
 	case apiKeyInitProducerId:
 		return s.handleInitProducerId(header, r)
+	case apiKeyShareGroupHeartbeat:
+		return s.handleShareGroupHeartbeat(header, r)
 	default:
 		return nil, fmt.Errorf("api key %d is in the supported list but has no handler", header.apiKey)
 	}

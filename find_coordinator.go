@@ -8,8 +8,8 @@ package main
 
 const apiKeyFindCoordinator = 10
 
-// A client says what it wants a coordinator for. 0 is a consumer group; 1
-// would be a transaction.
+// A client says what it wants a coordinator for. 0 is a group, whether a
+// consumer group or a share group; 1 would be a transaction.
 const coordinatorForGroup int8 = 0
 
 func (s *Server) handleFindCoordinator(header requestHeader, r *reader) ([]byte, error) {
@@ -23,7 +23,7 @@ func (s *Server) handleFindCoordinator(header requestHeader, r *reader) ([]byte,
 	w.int32(0) // throttle time
 	if wantedFor != coordinatorForGroup {
 		w.int16(errorInvalidRequest)
-		w.nullableString("acklog only has coordinators for consumer groups")
+		w.nullableString("acklog only has coordinators for groups")
 		w.int32(-1)  // no broker
 		w.string("") // no host
 		w.int32(-1)  // no port

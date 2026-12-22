@@ -228,6 +228,10 @@ type writer struct {
 	flexible bool
 }
 
+func (w *writer) int8(value int8) {
+	w.buf = append(w.buf, byte(value))
+}
+
 func (w *writer) int16(value int16) {
 	w.buf = binary.BigEndian.AppendUint16(w.buf, uint16(value))
 }

@@ -244,6 +244,11 @@ func FuzzHandleRequest(f *testing.F) {
 	f.Add(offsetCommitRequest(4, "billing", -1, "", "hi", 0, 3, "note"))
 	f.Add(offsetFetchRequest(4, "billing", "hi", 0, 1))
 
+	// The heartbeats of a share group: joining, staying, leaving.
+	f.Add(shareHeartbeatRequest("workers", "ana", 0, true, "hi"))
+	f.Add(shareHeartbeatRequest("workers", "ana", 1, false))
+	f.Add(shareHeartbeatRequest("workers", "ana", -1, false))
+
 	// A producer asks for its ID, and sends a batch that carries one.
 	f.Add(initProducerIDRequest(1, false, ""))
 	f.Add(initProducerIDRequest(0, true, "payments"))

@@ -54,6 +54,8 @@ var supportedAPIs = []supportedAPI{
 	{apiKey: apiKeyCreateTopics, minVersion: 2, maxVersion: 4, flexibleFrom: 5},
 	// InitProducerId versions 0 and 1 have the same format.
 	{apiKey: apiKeyInitProducerId, minVersion: 0, maxVersion: 1, flexibleFrom: 2},
+	// ShareGroupHeartbeat has one version. It never had the old format.
+	{apiKey: apiKeyShareGroupHeartbeat, minVersion: 1, maxVersion: 1, flexibleFrom: 0},
 }
 
 // findAPI returns what the list above says about an operation.
