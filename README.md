@@ -18,13 +18,19 @@ partitions out between them, shares them out again when a consumer joins or
 goes away, and remembers how far the group has read. And a producer can
 number its batches, so that a batch it has to send twice is stored once.
 
-**Stage 2, share groups, has begun.** Its first step is in: the broker reads
-and writes Kafka's newer request format, every topic has a permanent ID, and
-`Metadata` tells clients those IDs. The requests of share groups exist only
-in the newer format, and they hand out and acknowledge messages by topic ID,
-so they need both. A share consumer cannot read anything yet.
+**Stage 2, share groups, is under way.** Two of its five steps are in:
 
-It answers fourteen requests:
+- The broker reads and writes Kafka's newer request format, every topic has
+  a permanent ID, and `Metadata` tells clients those IDs. The requests of
+  share groups exist only in the newer format, and they hand out and
+  acknowledge messages by topic ID, so they need both.
+- A consumer can join a share group, is told which partitions it may take
+  messages from, stays in with heartbeats and leaves again.
+
+A share consumer cannot read anything yet. Handing out messages is the next
+step.
+
+It answers fifteen requests:
 
 | Request | Versions | What the client uses it for |
 |---|---|---|
@@ -42,6 +48,7 @@ It answers fourteen requests:
 | `OffsetCommit` | 3 to 4 | to store how far the group has read |
 | `OffsetFetch` | 3 to 4 | to ask how far the group has read |
 | `InitProducerId` | 0 to 1 | to get the producer ID it needs for numbering its batches |
+| `ShareGroupHeartbeat` | 1 | to join a share group, to stay in it, and to leave it |
 
 Real clients, used without changes (checked 22 Dec 2026):
 
@@ -60,6 +67,9 @@ would be by Kafka.
 kafka-python and librdkafka pick the newest `Metadata` version by themselves
 and are told every topic's ID. kafkajs stops at version 6, which has no IDs.
 
+Of the three, only librdkafka has a consumer for share groups, as a preview.
+What it can do here so far is under "Not supported yet" below.
+
 Not supported yet. These are refused with an error, not quietly ignored:
 
 - more than one copy of a partition (a replication factor above 1)
@@ -72,11 +82,13 @@ Not supported yet. These are refused with an error, not quietly ignored:
   members), and Kafka's newer group protocol (KIP-848)
 - listing, describing and deleting groups
 
-Share groups are not there yet either, and here nothing is refused: the
-client never gets as far as asking. librdkafka's share consumer (a preview in
-2.16.0) finds the broker, sees that it does not offer `ShareGroupHeartbeat`,
-and keeps waiting. Its program gets no messages and no error. That request is
-the next step.
+Share groups are half there. librdkafka's share consumer (a preview in
+2.16.0) joins its group and is given its partitions. Then it asks for
+messages with `ShareFetch`, without looking whether the broker offers that
+request. The broker does not have it yet and closes the connection, as Kafka
+does with a request it does not know, and the consumer connects again and
+asks again, about once a second. Its program gets no messages and no error.
+`ShareFetch` is the next step.
 
 Where it behaves differently from Kafka:
 
@@ -112,6 +124,20 @@ Where it behaves differently from Kafka:
   in a version that may not use IDs yet, or by neither name nor ID. Kafka
   refuses the whole request. Here that topic gets the error and the other
   topics in the request are answered.
+- In a share group every member is given every partition of its topics.
+  Kafka spreads the partitions over the members, so that each one is read by
+  as few members as it takes to give every member something. A message then
+  waits for the members of its own partition, even while others are free.
+- The members of a share group are forgotten in a restart, like those of a
+  consumer group. A share consumer that comes back is told "unknown member"
+  and joins again. Kafka keeps its groups across restarts, and answers "no
+  such group" for one it does not have; clients give up for good on that
+  answer, so it is not used here.
+- A group's name is taken by one kind of group only while it has members of
+  that kind. In Kafka it stays taken until the group is deleted.
+- A share group asks for a heartbeat every 5 seconds and removes a member
+  after more than 45 seconds of silence. Those are Kafka's settings out of
+  the box; here they cannot be changed.
 
 ## How messages are stored
 
@@ -320,6 +346,55 @@ before it has committed, the next owner reads it again. Kafka's consumer
 groups work the same way; reading each message once, with an acknowledgement
 for every single message, is what share groups are for.
 
+## How share groups work
+
+A share group is Kafka's queue. In a consumer group every partition belongs
+to one member, who reads it from front to back. In a share group nobody owns
+a partition: the broker hands each message to one member, keeps it locked for
+that member until the member says it is done, and hands it to another member
+if that never happens. So a share group can have more members than its topics
+have partitions, and a slow member holds up only the messages it has taken.
+
+What exists so far is the first part: who is in the group. A consumer does
+all of it with one request, `ShareGroupHeartbeat`, which it sends every 5
+seconds:
+
+```
+consumer A                                   broker
+    | -- "let me in; my topic is jobs" ------> |   A is new: the group's epoch goes to 1
+    | <-- "epoch 1; take jobs 0, 1 and 2" ---- |
+    | -- "still here, at epoch 1" -----------> |   nothing has changed
+    | <-- "epoch 1" -------------------------- |
+    |                                          |   B joins: the epoch goes to 2
+    | -- "still here, at epoch 1" -----------> |
+    | <-- "epoch 2" -------------------------- |   A is moved on; its partitions are the same
+    | -- "I am leaving" ---------------------> |   the epoch goes to 3
+```
+
+- **The broker decides who gets which partitions**, and the rule is as
+  simple as it can be: every member gets every partition of the topics it
+  asked for. That is what makes the group a queue: any member that is free
+  can take the next message, whichever partition it is in. (In a consumer
+  group one of the members works out the shares.)
+- **The group has an epoch**, a count of how often something about it has
+  changed: a member joined or went away, or a member's topics or partitions
+  changed. A member sends the epoch it knows with every heartbeat, and the
+  answer brings it up to date.
+- **A member that has lost track joins again.** If it sends an epoch that is
+  neither its current one nor the one before, it is turned away and starts
+  from scratch. The one before is accepted because the answer that carried
+  the newer one may have got lost.
+- **A topic can be asked for before it exists.** The member gets nothing for
+  it, and its first heartbeat after the topic was created brings the
+  partitions.
+- **A member that stays silent for more than 45 seconds is removed.** A
+  group that nobody is left in is forgotten.
+- **A group is either a share group or a consumer group.** While it has
+  members of one kind, a consumer of the other kind is turned away.
+
+The partitions come as topic IDs, so the consumer's next question is
+`Metadata` by ID: "what is the topic with this ID called?"
+
 ## How fast it is
 
 Measured on 20 Dec 2026 on a small cloud machine: 2 CPU cores, shared by the
@@ -416,6 +491,7 @@ python roundtrip_librdkafka.py       # send messages and read them back
 python roundtrip_kafka_python.py
 python groups_librdkafka.py          # consumers in a group: join, rebalance, leave, carry on
 python groups_kafka_python.py
+python share_join_librdkafka.py      # a share consumer gets into a share group and out again
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
@@ -469,6 +545,8 @@ it.
 | `find_coordinator.go` | the `FindCoordinator` request: which broker looks after a group |
 | `join_group.go`, `sync_group.go`, `heartbeat.go`, `leave_group.go` | the four requests a consumer sends as a member of a group |
 | `groups.go` | the rules of consumer groups: who is a member, when to rebalance, who leads |
+| `share_group_heartbeat.go` | the `ShareGroupHeartbeat` request: the one request a consumer sends as a member of a share group |
+| `share_groups.go` | the rules of share groups: who is a member, which partitions a member gets, epochs |
 | `offset_commit.go`, `offset_fetch.go` | the requests that store and read back how far a group has read |
 | `offsets.go` | the file that keeps the committed offsets |
 | `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, producers waiting for the disk, group members waiting for a rebalance |
@@ -519,7 +597,7 @@ Stage 2, share groups (KIP-932):
 
 - [x] the newer request format, a permanent ID for every topic, and
       `Metadata` with those IDs
-- [ ] `ShareGroupHeartbeat`: consumers join a share group and are given
+- [x] `ShareGroupHeartbeat`: consumers join a share group and are given
       partitions
 - [ ] `ShareFetch`: messages are handed out, each one locked for a consumer
 - [ ] `ShareAcknowledge`: a consumer accepts, releases or rejects each message
