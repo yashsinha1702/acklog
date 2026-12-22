@@ -23,10 +23,11 @@ const (
 	errorInvalidReplicationFactor    int16 = 38 // more copies asked for than there are brokers
 	errorInvalidReplicaAssignment    int16 = 39
 	errorInvalidConfig               int16 = 40
-	errorInvalidRequest              int16 = 42 // the request asks for something the broker cannot do
-	errorUnsupportedForMessageFormat int16 = 43 // the messages are in a format the broker does not store
-	errorOutOfOrderSequenceNumber    int16 = 45 // a numbered batch does not follow the last one from its producer
-	errorInvalidProducerEpoch        int16 = 47 // a numbered batch is from an epoch its producer has left
-	errorKafkaStorage                int16 = 56 // the broker could not read or write its disk
-	errorMemberIDRequired            int16 = 79 // not a failure: "here is your member ID, now join with it"
+	errorInvalidRequest              int16 = 42  // the request asks for something the broker cannot do
+	errorUnsupportedForMessageFormat int16 = 43  // the messages are in a format the broker does not store
+	errorOutOfOrderSequenceNumber    int16 = 45  // a numbered batch does not follow the last one from its producer
+	errorInvalidProducerEpoch        int16 = 47  // a numbered batch is from an epoch its producer has left
+	errorKafkaStorage                int16 = 56  // the broker could not read or write its disk
+	errorMemberIDRequired            int16 = 79  // not a failure: "here is your member ID, now join with it"
+	errorUnknownTopicID              int16 = 100 // no topic has this ID
 )

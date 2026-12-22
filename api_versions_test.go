@@ -165,6 +165,10 @@ func TestIsFlexible(t *testing.T) {
 		{apiKeyApiVersions, 4, true},
 		{apiKeyApiVersions, 5, false}, // would be flexible, but we do not handle it
 		{apiKeyProduce, 7, false},
+		{apiKeyMetadata, 8, false},
+		{apiKeyMetadata, 9, true},
+		{apiKeyMetadata, 13, true},
+		{apiKeyMetadata, 14, false}, // there is no such version yet
 		{apiKeyFindCoordinator, 2, false},
 		{apiKeyFindCoordinator, 3, false}, // would be flexible, but we do not handle it
 		{999, 0, false},                   // no such operation

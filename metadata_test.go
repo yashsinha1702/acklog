@@ -9,19 +9,52 @@ import (
 
 // ---- helpers ----
 
-// metadataRequest builds a Metadata request. Passing nil for the names asks
-// for all topics; passing an empty list asks for none.
+// metadataRequest builds a Metadata request for topics by name, in the format
+// of the given version. Passing nil for the names asks for all topics;
+// passing an empty list asks for none.
 func metadataRequest(version int16, names []string) []byte {
-	w := newRequest(apiKeyMetadata, version, 7)
 	if names == nil {
-		w.arrayLength(-1)
+		return metadataRequestFor(version, nil)
+	}
+	wanted := []wantedTopic{}
+	for _, name := range names {
+		wanted = append(wanted, wantedTopic{name: name})
+	}
+	return metadataRequestFor(version, wanted)
+}
+
+// metadataRequestFor builds a Metadata request for topics by name or by ID.
+// Passing nil asks for all topics.
+func metadataRequestFor(version int16, wanted []wantedTopic) []byte {
+	w := newRequestFor(apiKeyMetadata, version, 7)
+	if wanted == nil {
+		if w.flexible {
+			w.uvarint(0) // no array
+		} else {
+			w.arrayLength(-1)
+		}
 	} else {
-		w.arrayLength(len(names))
-		for _, name := range names {
-			w.string(name)
+		w.arrayLength(len(wanted))
+		for _, want := range wanted {
+			if version >= 10 {
+				w.uuid(want.id)
+			}
+			if version >= 10 {
+				w.nullableString(want.name) // from version 10 on, the name may be left out
+			} else {
+				w.string(want.name)
+			}
+			w.noTaggedFields()
 		}
 	}
 	w.bool(true) // allow auto topic creation
+	if version >= 8 && version <= 10 {
+		w.bool(false) // include what the client may do with the cluster
+	}
+	if version >= 8 {
+		w.bool(false) // include what the client may do with each topic
+	}
+	w.noTaggedFields()
 	return w.buf
 }
 
@@ -31,6 +64,7 @@ type decodedMetadata struct {
 	port       int32
 	controller int32
 	topics     []decodedTopic
+	errorCode  int16 // for the request as a whole; only from version 13 on
 }
 
 type decodedTopic struct {
@@ -43,11 +77,23 @@ type decodedTopic struct {
 // not have exactly the shape that this version of the response should have.
 func decodeMetadata(t *testing.T, version int16, response []byte) decodedMetadata {
 	t.Helper()
+	decoded, _ := decodeMetadataWithIDs(t, version, response)
+	return decoded
+}
+
+// decodeMetadataWithIDs also returns the ID of each topic, in the order of the
+// response. Before version 10 there are none, and every ID comes back as
+// noTopicID.
+func decodeMetadataWithIDs(t *testing.T, version int16, response []byte) (decodedMetadata, []topicID) {
+	t.Helper()
 	r := &reader{buf: response}
 	var decoded decodedMetadata
+	var ids []topicID
 
 	r.int32() // correlation ID
-	r.int32() // throttle time
+	r.flexible = version >= 9
+	r.skipTaggedFields() // the end of the response header
+	r.int32()            // throttle time
 
 	brokers := r.arrayLength()
 	for i := 0; i < brokers; i++ {
@@ -55,6 +101,7 @@ func decodeMetadata(t *testing.T, version int16, response []byte) decodedMetadat
 		decoded.host = r.string()
 		decoded.port = r.int32()
 		r.string() // rack
+		r.skipTaggedFields()
 	}
 	r.string() // cluster ID
 	decoded.controller = r.int32()
@@ -62,14 +109,23 @@ func decodeMetadata(t *testing.T, version int16, response []byte) decodedMetadat
 	topics := r.arrayLength()
 	for i := 0; i < topics; i++ {
 		var topic decodedTopic
+		var id topicID
 		topic.errorCode = r.int16()
 		topic.name = r.string()
+		if version >= 10 {
+			id = r.uuid()
+		}
 		r.bool() // is internal
 		topic.partitions = r.arrayLength()
 		for j := 0; j < topic.partitions; j++ {
-			r.int16()                            // error code
-			r.int32()                            // partition index
-			r.int32()                            // leader
+			r.int16() // error code
+			r.int32() // partition index
+			r.int32() // leader
+			if version >= 7 {
+				if epoch := r.int32(); epoch != -1 {
+					t.Errorf("version %d: partition %d of %q has leader epoch %d, want -1 for \"not known\"", version, j, topic.name, epoch)
+				}
+			}
 			for lists := 0; lists < 2; lists++ { // replicas, then in-sync replicas
 				for k, n := 0, r.arrayLength(); k < n; k++ {
 					r.int32()
@@ -80,9 +136,26 @@ func decodeMetadata(t *testing.T, version int16, response []byte) decodedMetadat
 					r.int32()
 				}
 			}
+			r.skipTaggedFields()
 		}
+		if version >= 8 {
+			if operations := r.int32(); operations != -2147483648 {
+				t.Errorf("version %d: topic %q reports the allowed operations %d, want the number for \"not reported\"", version, topic.name, operations)
+			}
+		}
+		r.skipTaggedFields()
 		decoded.topics = append(decoded.topics, topic)
+		ids = append(ids, id)
 	}
+	if version >= 8 && version <= 10 {
+		if operations := r.int32(); operations != -2147483648 {
+			t.Errorf("version %d: the cluster reports the allowed operations %d, want the number for \"not reported\"", version, operations)
+		}
+	}
+	if version >= 13 {
+		decoded.errorCode = r.int16()
+	}
+	r.skipTaggedFields()
 
 	if r.err != nil {
 		t.Fatalf("version %d response is too short: %v", version, r.err)
@@ -90,7 +163,7 @@ func decodeMetadata(t *testing.T, version int16, response []byte) decodedMetadat
 	if len(r.buf) != 0 {
 		t.Fatalf("version %d response has %d bytes left over", version, len(r.buf))
 	}
-	return decoded
+	return decoded, ids
 }
 
 // ---- the response format, byte by byte ----
@@ -149,6 +222,174 @@ func TestMetadataResponseBytes(t *testing.T) {
 	}
 }
 
+// Version 8 is still in the old format, with the fields that versions 7 and 8
+// added.
+func TestMetadataVersion8ResponseBytes(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("orders", 1, false)
+
+	got, err := server.handleRequest([]byte{
+		0, 3, // api key: Metadata
+		0, 8, // api version 8
+		0, 0, 0, 7, // correlation ID
+		0, 4, 't', 'e', 's', 't', // client ID
+		0, 0, 0, 1, // topics: 1
+		0, 6, 'o', 'r', 'd', 'e', 'r', 's', // ...by name
+		1, // allow auto topic creation: yes
+		1, // say what I may do with the cluster: yes
+		1, // say what I may do with each topic: yes
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []byte{
+		0, 0, 0, 7, // correlation ID
+		0, 0, 0, 0, // throttle time: 0 ms
+
+		0, 0, 0, 1, // 1 broker
+		0, 0, 0, 1, // ...node ID 1
+		0, 9, '1', '2', '7', '.', '0', '.', '0', '.', '1', // ...host
+		0, 0, 0x23, 0x84, // ...port 9092
+		0xff, 0xff, // ...rack: not set
+
+		0, 6, 'a', 'c', 'k', 'l', 'o', 'g', // cluster ID
+		0, 0, 0, 1, // controller: node 1
+
+		0, 0, 0, 1, // 1 topic
+		0, 0, // ...no error
+		0, 6, 'o', 'r', 'd', 'e', 'r', 's', // ...name
+		0,          // ...not an internal topic
+		0, 0, 0, 1, // ...1 partition
+
+		0, 0, // partition: no error
+		0, 0, 0, 0, // ...number 0
+		0, 0, 0, 1, // ...leader: node 1
+		0xff, 0xff, 0xff, 0xff, // ...leader epoch: not known (new in version 7)
+		0, 0, 0, 1, 0, 0, 0, 1, // ...replicas: 1 item, node 1
+		0, 0, 0, 1, 0, 0, 0, 1, // ...in-sync replicas: 1 item, node 1
+		0, 0, 0, 0, // ...offline replicas: none
+
+		0x80, 0, 0, 0, // what the client may do with the topic: not reported (new in version 8)
+		0x80, 0, 0, 0, // what the client may do with the cluster: not reported (new in version 8)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("got  %v\nwant %v", got, want)
+	}
+}
+
+// Version 12 is in the flexible format and carries the topic's ID.
+func TestMetadataVersion12ResponseBytes(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("orders", 2, false)
+	orders, _ := server.topics.get("orders")
+
+	got, err := server.handleRequest([]byte{
+		0, 3, // api key: Metadata
+		0, 12, // api version 12
+		0, 0, 0, 7, // correlation ID
+		0, 4, 't', 'e', 's', 't', // client ID (in the old style, as always)
+		0, // header: no tagged fields
+
+		2,                                              // topics: 1 (stored as 1 + 1)
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // ...no ID: this one is asked for by name
+		7, 'o', 'r', 'd', 'e', 'r', 's', // ...name (6 + 1 bytes)
+		0, // ...no tagged fields
+		1, // allow auto topic creation: yes
+		0, // say what I may do with each topic: no
+		0, // request: no tagged fields
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []byte{
+		0, 0, 0, 7, // correlation ID
+		0,          // header: no tagged fields
+		0, 0, 0, 0, // throttle time: 0 ms
+
+		2,          // 1 broker
+		0, 0, 0, 1, // ...node ID 1
+		10, '1', '2', '7', '.', '0', '.', '0', '.', '1', // ...host
+		0, 0, 0x23, 0x84, // ...port 9092
+		0, // ...rack: not set
+		0, // ...no tagged fields
+
+		7, 'a', 'c', 'k', 'l', 'o', 'g', // cluster ID
+		0, 0, 0, 1, // controller: node 1
+
+		2,    // 1 topic
+		0, 0, // ...no error
+		7, 'o', 'r', 'd', 'e', 'r', 's', // ...name
+	}
+	want = append(want, orders.id[:]...) // ...its ID (new in version 10)
+	want = append(want,
+		0, // ...not an internal topic
+		3, // ...2 partitions
+
+		0, 0, // partition: no error
+		0, 0, 0, 0, // ...number 0
+		0, 0, 0, 1, // ...leader: node 1
+		0xff, 0xff, 0xff, 0xff, // ...leader epoch: not known
+		2, 0, 0, 0, 1, // ...replicas: 1 item, node 1
+		2, 0, 0, 0, 1, // ...in-sync replicas: 1 item, node 1
+		1, // ...offline replicas: none
+		0, // ...no tagged fields
+
+		0, 0, // partition: no error
+		0, 0, 0, 1, // ...number 1
+		0, 0, 0, 1, // ...leader: node 1
+		0xff, 0xff, 0xff, 0xff, // ...leader epoch: not known
+		2, 0, 0, 0, 1, // ...replicas: 1 item, node 1
+		2, 0, 0, 0, 1, // ...in-sync replicas: 1 item, node 1
+		1, // ...offline replicas: none
+		0, // ...no tagged fields
+
+		0x80, 0, 0, 0, // what the client may do with the topic: not reported
+		0, // topic: no tagged fields
+		0, // response: no tagged fields
+	)
+	if !bytes.Equal(got, want) {
+		t.Errorf("got  %v\nwant %v", got, want)
+	}
+}
+
+// A topic that was not found by its ID has no name. From version 12 on a
+// response can say "no name". Before that it can only give an empty one.
+func TestMetadataWritesATopicWithoutAName(t *testing.T) {
+	id := topicID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+
+	w := &writer{flexible: true}
+	writeTopicMetadata(w, 12, topicAnswer{errorCode: errorUnknownTopicID, id: id})
+	want := []byte{
+		0, 100, // error: no topic has this ID
+		0,                                                     // name: none
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, // the ID that was asked for
+		0,             // not an internal topic
+		1,             // no partitions
+		0x80, 0, 0, 0, // what the client may do with the topic: not reported
+		0, // no tagged fields
+	}
+	if !bytes.Equal(w.buf, want) {
+		t.Errorf("version 12:\ngot  %v\nwant %v", w.buf, want)
+	}
+
+	w = &writer{flexible: true}
+	writeTopicMetadata(w, 11, topicAnswer{errorCode: errorInvalidRequest, id: id})
+	want = []byte{
+		0, 42, // error: the request makes no sense
+		1,                                                     // name: empty (stored as 0 + 1)
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, // the ID that was sent
+		0,             // not an internal topic
+		1,             // no partitions
+		0x80, 0, 0, 0, // what the client may do with the topic: not reported
+		0, // no tagged fields
+	}
+	if !bytes.Equal(w.buf, want) {
+		t.Errorf("version 11:\ngot  %v\nwant %v", w.buf, want)
+	}
+}
+
 // ---- which topics come back ----
 
 func TestMetadataForAllTopics(t *testing.T) {
@@ -156,20 +397,32 @@ func TestMetadataForAllTopics(t *testing.T) {
 	server.topics.create("payments", 1, false)
 	server.topics.create("orders", 3, false)
 
+	orders, _ := server.topics.get("orders")
+	payments, _ := server.topics.get("payments")
+
 	// Every version we support must give the same answer.
-	for version := int16(4); version <= 6; version++ {
+	for version := int16(4); version <= 13; version++ {
 		response, err := server.handleRequest(metadataRequest(version, nil))
 		if err != nil {
 			t.Fatalf("version %d: unexpected error: %v", version, err)
 		}
-		decoded := decodeMetadata(t, version, response)
+		decoded, ids := decodeMetadataWithIDs(t, version, response)
 
-		if decoded.host != "127.0.0.1" || decoded.port != 9092 || decoded.controller != nodeID {
-			t.Errorf("version %d: broker is %s:%d, controller %d", version, decoded.host, decoded.port, decoded.controller)
+		if decoded.host != "127.0.0.1" || decoded.port != 9092 || decoded.controller != nodeID || decoded.errorCode != errorNone {
+			t.Errorf("version %d: broker is %s:%d, controller %d, error %d", version, decoded.host, decoded.port, decoded.controller, decoded.errorCode)
 		}
 		want := []decodedTopic{{errorNone, "orders", 3}, {errorNone, "payments", 1}}
 		if len(decoded.topics) != 2 || decoded.topics[0] != want[0] || decoded.topics[1] != want[1] {
-			t.Errorf("version %d: got topics %+v, want %+v", version, decoded.topics, want)
+			t.Fatalf("version %d: got topics %+v, want %+v", version, decoded.topics, want)
+		}
+
+		// From version 10 on, each topic comes with its ID.
+		wantIDs := []topicID{noTopicID, noTopicID}
+		if version >= 10 {
+			wantIDs = []topicID{orders.id, payments.id}
+		}
+		if ids[0] != wantIDs[0] || ids[1] != wantIDs[1] {
+			t.Errorf("version %d: got the topic IDs %v, want %v", version, ids, wantIDs)
 		}
 	}
 }
@@ -178,19 +431,25 @@ func TestMetadataForNamedTopics(t *testing.T) {
 	server := newTestServer(t)
 	server.topics.create("orders", 3, false)
 	server.topics.create("payments", 1, false)
+	orders, _ := server.topics.get("orders")
 
-	response, err := server.handleRequest(metadataRequest(6, []string{"orders", "missing"}))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	decoded := decodeMetadata(t, 6, response)
+	for version := int16(4); version <= 13; version++ {
+		response, err := server.handleRequest(metadataRequest(version, []string{"orders", "missing"}))
+		if err != nil {
+			t.Fatalf("version %d: unexpected error: %v", version, err)
+		}
+		decoded, ids := decodeMetadataWithIDs(t, version, response)
 
-	want := []decodedTopic{
-		{errorNone, "orders", 3},
-		{errorUnknownTopicOrPartition, "missing", 0},
-	}
-	if len(decoded.topics) != 2 || decoded.topics[0] != want[0] || decoded.topics[1] != want[1] {
-		t.Errorf("got topics %+v, want %+v", decoded.topics, want)
+		want := []decodedTopic{
+			{errorNone, "orders", 3},
+			{errorUnknownTopicOrPartition, "missing", 0},
+		}
+		if len(decoded.topics) != 2 || decoded.topics[0] != want[0] || decoded.topics[1] != want[1] {
+			t.Fatalf("version %d: got topics %+v, want %+v", version, decoded.topics, want)
+		}
+		if version >= 10 && (ids[0] != orders.id || ids[1] != noTopicID) {
+			t.Errorf("version %d: got the topic IDs %v, want the ID of orders and none for the missing topic", version, ids)
+		}
 	}
 }
 
@@ -199,14 +458,157 @@ func TestMetadataForNoTopics(t *testing.T) {
 	server := newTestServer(t)
 	server.topics.create("orders", 3, false)
 
-	response, err := server.handleRequest(metadataRequest(6, []string{}))
+	for version := int16(4); version <= 13; version++ {
+		response, err := server.handleRequest(metadataRequest(version, []string{}))
+		if err != nil {
+			t.Fatalf("version %d: unexpected error: %v", version, err)
+		}
+		decoded := decodeMetadata(t, version, response)
+
+		if len(decoded.topics) != 0 {
+			t.Errorf("version %d: got topics %+v, want none", version, decoded.topics)
+		}
+		if decoded.host != "127.0.0.1" || decoded.port != 9092 {
+			t.Errorf("version %d: the broker is %s:%d, want 127.0.0.1:9092", version, decoded.host, decoded.port)
+		}
+	}
+}
+
+// ---- asking for a topic by its ID ----
+
+func TestMetadataForTopicsByID(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("orders", 3, false)
+	server.topics.create("payments", 1, false)
+	orders, _ := server.topics.get("orders")
+	payments, _ := server.topics.get("payments")
+	nobodys := newTopicID()
+
+	for _, version := range []int16{12, 13} {
+		// The second topic is asked for by an ID that no topic has. The name
+		// that comes with it does not help: only the ID counts.
+		wanted := []wantedTopic{{id: payments.id}, {id: nobodys, name: "orders"}, {id: orders.id}}
+		response, err := server.handleRequest(metadataRequestFor(version, wanted))
+		if err != nil {
+			t.Fatalf("version %d: unexpected error: %v", version, err)
+		}
+		decoded, ids := decodeMetadataWithIDs(t, version, response)
+
+		want := []decodedTopic{
+			{errorNone, "payments", 1},
+			{errorUnknownTopicID, "", 0}, // no name can be given, not even the one that was sent
+			{errorNone, "orders", 3},
+		}
+		if len(decoded.topics) != 3 || decoded.topics[0] != want[0] || decoded.topics[1] != want[1] || decoded.topics[2] != want[2] {
+			t.Fatalf("version %d: got topics %+v, want %+v", version, decoded.topics, want)
+		}
+		if ids[0] != payments.id || ids[1] != nobodys || ids[2] != orders.id {
+			t.Errorf("version %d: got the topic IDs %v, want the three that were asked for", version, ids)
+		}
+		if decoded.errorCode != errorNone {
+			t.Errorf("version %d: the request as a whole got error %d, want none", version, decoded.errorCode)
+		}
+	}
+}
+
+// Kafka's rule: when a request names any topic by ID, only the IDs count. A
+// topic named without an ID is left out of the answer.
+func TestMetadataByIDLeavesOutTopicsWithoutOne(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("orders", 3, false)
+	server.topics.create("payments", 1, false)
+	payments, _ := server.topics.get("payments")
+
+	// The first topic is asked for by name, the second by ID. The third has
+	// both: its ID decides, even though the name is another topic's.
+	wanted := []wantedTopic{{name: "orders"}, {id: payments.id}, {id: payments.id, name: "orders"}}
+	response, err := server.handleRequest(metadataRequestFor(12, wanted))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	decoded := decodeMetadata(t, 6, response)
+	decoded, ids := decodeMetadataWithIDs(t, 12, response)
 
-	if len(decoded.topics) != 0 {
-		t.Errorf("got topics %+v, want none", decoded.topics)
+	want := decodedTopic{errorNone, "payments", 1}
+	if len(decoded.topics) != 2 || decoded.topics[0] != want || decoded.topics[1] != want {
+		t.Fatalf("got topics %+v, want payments twice", decoded.topics)
+	}
+	if ids[0] != payments.id || ids[1] != payments.id {
+		t.Errorf("got the topic IDs %v, want the ID of payments twice", ids)
+	}
+}
+
+// Versions 10 and 11 have room for a topic's ID in the request but may not use
+// it. And a topic that comes with neither a name nor an ID cannot be found.
+func TestMetadataRefusesTopicsItCannotIdentify(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("orders", 3, false)
+	orders, _ := server.topics.get("orders")
+
+	cases := []struct {
+		version int16
+		wanted  wantedTopic
+	}{
+		{10, wantedTopic{id: orders.id}},
+		{11, wantedTopic{id: orders.id}},
+		{11, wantedTopic{id: orders.id, name: "orders"}},
+		{10, wantedTopic{}},
+		{11, wantedTopic{}},
+		{12, wantedTopic{}},
+		{13, wantedTopic{}},
+	}
+	for _, c := range cases {
+		// A topic that is fine is asked for in the same request. It is answered as usual.
+		response, err := server.handleRequest(metadataRequestFor(c.version, []wantedTopic{c.wanted, {name: "orders"}}))
+		if err != nil {
+			t.Fatalf("version %d: unexpected error: %v", c.version, err)
+		}
+		decoded, ids := decodeMetadataWithIDs(t, c.version, response)
+
+		if len(decoded.topics) != 2 {
+			t.Fatalf("version %d, asking for %+v: got %d topics, want 2", c.version, c.wanted, len(decoded.topics))
+		}
+		if refused := (decodedTopic{errorInvalidRequest, c.wanted.name, 0}); decoded.topics[0] != refused || ids[0] != c.wanted.id {
+			t.Errorf("version %d, asking for %+v: got %+v with ID %v, want error %d with the name and ID that were sent",
+				c.version, c.wanted, decoded.topics[0], ids[0], errorInvalidRequest)
+		}
+		if fine := (decodedTopic{errorNone, "orders", 3}); decoded.topics[1] != fine || ids[1] != orders.id {
+			t.Errorf("version %d: the topic that was asked for properly came back as %+v", c.version, decoded.topics[1])
+		}
+	}
+
+	// Before version 10 a name cannot be left out, only be empty. No topic has
+	// an empty name.
+	response, err := server.handleRequest(metadataRequest(9, []string{""}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if decoded := decodeMetadata(t, 9, response); len(decoded.topics) != 1 || decoded.topics[0] != (decodedTopic{errorUnknownTopicOrPartition, "", 0}) {
+		t.Errorf("version 9, asking for the empty name: got %+v, want an unknown topic", decoded.topics)
+	}
+}
+
+// ---- requests that are cut off ----
+
+func TestMetadataRequestThatIsCutOff(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("orders", 3, false)
+	orders, _ := server.topics.get("orders")
+
+	for _, version := range []int16{4, 8, 9, 10, 12, 13} {
+		whole := metadataRequestFor(version, []wantedTopic{{name: "orders"}, {name: "payments"}})
+		if version >= 12 {
+			whole = metadataRequestFor(version, []wantedTopic{{id: orders.id}, {id: newTopicID()}})
+		}
+		if _, err := server.handleRequest(whole); err != nil {
+			t.Fatalf("version %d: the whole request was refused: %v", version, err)
+		}
+
+		headerLength := 14 // api key, version, correlation ID and the client ID "test"
+		for cut := len(whole) - 1; cut >= headerLength; cut-- {
+			if _, err := server.handleRequest(whole[:cut]); err == nil {
+				t.Errorf("version %d: a request cut off after %d of %d bytes was answered", version, cut, len(whole))
+			}
+		}
 	}
 }
 
@@ -218,12 +620,15 @@ func TestMetadataGivesTheListeningAddress(t *testing.T) {
 	address := startServer(t)
 	conn := connect(t, address)
 
-	send(t, conn, metadataRequest(6, nil))
-	decoded := decodeMetadata(t, 6, receive(t, conn))
+	// Once in the old format and once in the flexible one, on one connection.
+	for _, version := range []int16{6, 13} {
+		send(t, conn, metadataRequest(version, nil))
+		decoded := decodeMetadata(t, version, receive(t, conn))
 
-	advertised := net.JoinHostPort(decoded.host, strconv.Itoa(int(decoded.port)))
-	if advertised != address {
-		t.Errorf("response says the broker is at %s, but it listens on %s", advertised, address)
+		advertised := net.JoinHostPort(decoded.host, strconv.Itoa(int(decoded.port)))
+		if advertised != address {
+			t.Errorf("version %d: the response says the broker is at %s, but it listens on %s", version, advertised, address)
+		}
 	}
 }
 
@@ -291,8 +696,10 @@ func TestAdvertiseRefusesWhatIsNotAnAddress(t *testing.T) {
 // A version we did not list in ApiVersions is a client mistake. We close the
 // connection, as Kafka does.
 func TestUnsupportedMetadataVersionClosesConnection(t *testing.T) {
-	conn := connect(t, startServer(t))
+	for _, version := range []int16{3, 14} { // one too old, one that does not exist yet
+		conn := connect(t, startServer(t))
 
-	send(t, conn, metadataRequest(9, nil))
-	expectClosed(t, conn)
+		send(t, conn, metadataRequest(version, nil))
+		expectClosed(t, conn)
+	}
 }

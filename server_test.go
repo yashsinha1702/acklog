@@ -70,6 +70,18 @@ func newRequest(apiKey, version int16, correlationID int32) *writer {
 	return w
 }
 
+// newRequestFor does the same in whichever format the version of the request
+// uses. In the flexible format the header ends with tagged fields, and the
+// fields that the test adds are written the flexible way.
+func newRequestFor(apiKey, version int16, correlationID int32) *writer {
+	w := newRequest(apiKey, version, correlationID)
+	if isFlexible(apiKey, version) {
+		w.flexible = true
+		w.noTaggedFields()
+	}
+	return w
+}
+
 // connect opens a TCP connection to the server, the way a client would.
 func connect(t *testing.T, address string) net.Conn {
 	t.Helper()
@@ -190,6 +202,12 @@ func FuzzHandleRequest(f *testing.F) {
 	// A Metadata request for all topics, and one for a topic by name.
 	f.Add([]byte{0, 3, 0, 6, 0, 0, 0, 1, 0, 4, 't', 'e', 's', 't', 0xff, 0xff, 0xff, 0xff, 1})
 	f.Add([]byte{0, 3, 0, 4, 0, 0, 0, 2, 0, 4, 't', 'e', 's', 't', 0, 0, 0, 1, 0, 2, 'h', 'i', 0})
+
+	// The same in the flexible format: for all topics, for a topic by name,
+	// and for topics by ID.
+	f.Add(metadataRequest(13, nil))
+	f.Add(metadataRequest(9, []string{"hi"}))
+	f.Add(metadataRequestFor(12, []wantedTopic{{id: topicID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}, {name: "hi"}}))
 
 	// A CreateTopics request for a topic "hi" with 1 partition.
 	f.Add([]byte{0, 19, 0, 4, 0, 0, 0, 3, 0, 4, 't', 'e', 's', 't', 0, 0, 0, 1, 0, 2, 'h', 'i',

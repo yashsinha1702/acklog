@@ -36,9 +36,9 @@ var supportedAPIs = []supportedAPI{
 	{apiKey: apiKeyFetch, minVersion: 4, maxVersion: 6, flexibleFrom: 12},
 	// ListOffsets versions 2 and 3 have the same format.
 	{apiKey: apiKeyListOffsets, minVersion: 2, maxVersion: 3, flexibleFrom: 6},
-	// Metadata versions 4 to 6 share one request format, and their responses
-	// differ in a single field.
-	{apiKey: apiKeyMetadata, minVersion: 4, maxVersion: 6, flexibleFrom: 9},
+	// Metadata version 4 is the oldest that Kafka itself still accepts, and
+	// 13 is the newest there is. From version 10 on it carries topic IDs.
+	{apiKey: apiKeyMetadata, minVersion: 4, maxVersion: 13, flexibleFrom: 9},
 	// The seven requests of consumer groups. For each we speak the versions
 	// that share one format: later versions add things we do not have, like
 	// members that keep their place across restarts.
