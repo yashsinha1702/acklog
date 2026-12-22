@@ -255,7 +255,7 @@ func FuzzHandleRequest(f *testing.F) {
 		// A request to join a group can be held back until the group's other
 		// members have joined too. Here nobody else is going to, so every
 		// request gets groups of its own, where there is nobody to wait for.
-		server.groups = newGroupStore(server.closing)
+		server.groups = newGroupStore(server.closing, server.topics.get)
 		server.handleRequest(request)
 	})
 }

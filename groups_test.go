@@ -22,7 +22,9 @@ func newTestGroups(t *testing.T) *testGroups {
 	tg := &testGroups{t: t, clock: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	closing := make(chan struct{})
 	t.Cleanup(func() { close(closing) }) // ends the requests that are still waiting when the test is over
-	tg.groupStore = newGroupStore(closing)
+	// Consumer groups do not look up topics, so the store is given none.
+	noTopics := func(string) (*topic, bool) { return nil, false }
+	tg.groupStore = newGroupStore(closing, noTopics)
 	tg.groupStore.now = func() time.Time { return tg.clock }
 	members := 0
 	tg.groupStore.newMemberID = func(string) string {

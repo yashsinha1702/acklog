@@ -58,7 +58,7 @@ func newServer(topics *topicStore, offsets *offsetStore, ids *producerIDs) *Serv
 	return &Server{
 		topics:       topics,
 		offsets:      offsets,
-		groups:       newGroupStore(closing),
+		groups:       newGroupStore(closing, topics.get),
 		producerIDs:  ids,
 		newMessages:  newSignal(),
 		maxFetchWait: time.Minute,

@@ -29,5 +29,7 @@ const (
 	errorInvalidProducerEpoch        int16 = 47  // a numbered batch is from an epoch its producer has left
 	errorKafkaStorage                int16 = 56  // the broker could not read or write its disk
 	errorMemberIDRequired            int16 = 79  // not a failure: "here is your member ID, now join with it"
+	errorGroupMaxSizeReached         int16 = 81  // the group has as many members as it can have
 	errorUnknownTopicID              int16 = 100 // no topic has this ID
+	errorFencedMemberEpoch           int16 = 110 // the member of a share group missed a change; it has to join again
 )

@@ -47,7 +47,8 @@ const (
 // The longest a member may go without a heartbeat. Kafka's limit is the same.
 const maxSessionTimeout = 30 * time.Minute
 
-// groupStore keeps the consumer groups.
+// groupStore keeps the groups: the consumer groups, which this file is about,
+// and the share groups (see share_groups.go).
 type groupStore struct {
 	closing <-chan struct{}  // closed when the server stops, to end any waiting
 	now     func() time.Time // the clock; tests replace it
@@ -59,10 +60,15 @@ type groupStore struct {
 	// newMemberID makes up a name for a new member; tests replace it.
 	newMemberID func(clientID string) string
 
+	// findTopic looks up a topic by name. Share groups need it to work out
+	// the partitions of the topics that a member asks for.
+	findTopic func(name string) (*topic, bool)
+
 	// One mutex guards every group. What happens under it is quick: all the
 	// waiting is done with the mutex released.
-	mu     sync.Mutex
-	groups map[string]*group
+	mu          sync.Mutex
+	groups      map[string]*group
+	shareGroups map[string]*shareGroup // only the share groups that have members
 }
 
 type group struct {
@@ -120,12 +126,14 @@ type memberProtocol struct {
 	metadata []byte
 }
 
-func newGroupStore(closing <-chan struct{}) *groupStore {
+func newGroupStore(closing <-chan struct{}, findTopic func(name string) (*topic, bool)) *groupStore {
 	return &groupStore{
 		closing:     closing,
 		now:         time.Now,
 		newMemberID: randomMemberID,
+		findTopic:   findTopic,
 		groups:      make(map[string]*group),
+		shareGroups: make(map[string]*shareGroup),
 	}
 }
 
@@ -726,4 +734,6 @@ func (s *groupStore) tick() {
 		}
 		s.finishJoiningIfEveryoneIsIn(g)
 	}
+
+	s.removeQuietShareMembers(now)
 }
