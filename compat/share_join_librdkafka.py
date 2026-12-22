@@ -2,11 +2,13 @@
 The client is librdkafka's share consumer, through the confluent-kafka
 package.
 
-The broker cannot hand out messages to a share group yet, so nothing the
-consumer reads can show that it is in the group. What shows it is how the
-broker treats an ordinary consumer that wants to use the same group. A group
-is either a share group or a consumer group: while it has members of one
-kind, a consumer of the other kind is turned away.
+What shows that the consumer is in the group is how the broker treats an
+ordinary consumer that wants to use the same group. A group is either a share
+group or a consumer group: while it has members of one kind, a consumer of
+the other kind is turned away.
+
+What a share consumer gets out of being in the group, the messages, is
+checked by share_queue_librdkafka.py.
 
     python share_join_librdkafka.py                   uses 127.0.0.1:9092
     python share_join_librdkafka.py 127.0.0.1:9093    another address
@@ -47,11 +49,15 @@ try:
     admin = AdminClient({"bootstrap.servers": address})
     admin.create_topics([NewTopic(topic, num_partitions=3, replication_factor=1)])[topic].result(timeout=10)
 
-    # The share consumer asks for a topic that does not exist. With partitions
-    # to read it would ask the broker for messages, the broker would not
-    # understand, and the consumer could not close in an orderly way.
-    share = ShareConsumer({"bootstrap.servers": address, "group.id": group})
-    share.subscribe([topic + "-not-created"])
+    # librdkafka logs that its share consumer is a preview, that it cannot
+    # hand in acknowledgements when it closes, and that it was turned away.
+    # None of that is news here, so the logger keeps it off the screen.
+    quiet = logging.getLogger("share consumer")
+    quiet.addHandler(logging.NullHandler())
+    quiet.propagate = False
+
+    share = ShareConsumer({"bootstrap.servers": address, "group.id": group, "logger": quiet})
+    share.subscribe([topic])
     for _ in range(4):
         share.poll(0.5)  # gives the consumer the time to join
 
@@ -68,13 +74,9 @@ try:
     check(len(assigned) == 3, "the share consumer has left: the ordinary consumer gets in, and is given the 3 partitions")
 
     # And the other way round. Being turned away ends a share consumer for
-    # good, so it shows up as an exception. The client also logs it as a
-    # fatal error; the logger keeps that line off the screen.
-    quiet = logging.getLogger("turned away")
-    quiet.addHandler(logging.NullHandler())
-    quiet.propagate = False
+    # good, so it shows up as an exception.
     share = ShareConsumer({"bootstrap.servers": address, "group.id": group, "logger": quiet})
-    share.subscribe([topic + "-not-created"])
+    share.subscribe([topic])
     refused_with = None
     try:
         for _ in range(20):
