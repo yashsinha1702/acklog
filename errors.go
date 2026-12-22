@@ -33,4 +33,5 @@ const (
 	errorGroupMaxSizeReached         int16 = 81  // the group has as many members as it can have
 	errorUnknownTopicID              int16 = 100 // no topic has this ID
 	errorFencedMemberEpoch           int16 = 110 // the member of a share group missed a change; it has to join again
+	errorInvalidRecordState          int16 = 121 // a message was acknowledged that is not locked for that member
 )
