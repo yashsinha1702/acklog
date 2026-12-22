@@ -587,6 +587,73 @@ func TestMetadataRefusesTopicsItCannotIdentify(t *testing.T) {
 	}
 }
 
+// ---- what real clients send ----
+
+// These request bodies were recorded from librdkafka 2.16.0 and kafka-python
+// 3.0.13 while they talked to this broker.
+func TestMetadataRequestsOfRealClients(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("ids-a", 2, false)
+	server.topics.create("ids-b", 2, false)
+
+	// Asking for the topic "ids-a" by name: one topic, with no ID, the name,
+	// and no tagged fields. Then "create it if it is missing": no, "say what I
+	// may do with it": yes, and no tagged fields. Both clients send the same.
+	byName := []byte{2}
+	byName = append(byName, make([]byte, 16)...)
+	byName = append(byName, 6, 'i', 'd', 's', '-', 'a', 0)
+	byName = append(byName, 0, 1, 0)
+
+	cases := []struct {
+		client  string
+		version byte
+		body    []byte
+		want    []string // the topics in the answer
+	}{
+		{"librdkafka, brokers only", 13, []byte{1, 0, 0, 0}, nil},
+		{"kafka-python, brokers only", 13, []byte{1, 1, 0, 0}, nil},
+		{"kafka-python, all topics", 13, []byte{0, 0, 1, 0}, []string{"ids-a", "ids-b"}},
+		{"both clients, one topic by name", 13, byName, []string{"ids-a"}},
+
+		// "Describe the cluster" is sent in version 10, the last one that can
+		// ask what the client may do with the cluster. It asks for no topics.
+		{"librdkafka, describing the cluster", 10, []byte{1, 0, 1, 0, 0}, nil},
+
+		// For "all topics" librdkafka sends four zero bytes where the format has
+		// one. Kafka reads the first as "all topics" and the next three as the
+		// fields that follow, and does not look at the bytes that are left
+		// over: the real fields. A broker that refused left-over bytes would
+		// lose this client.
+		{"librdkafka, all topics", 13, []byte{0, 0, 0, 0, 1, 0, 0}, []string{"ids-a", "ids-b"}},
+	}
+	for _, c := range cases {
+		// The header: Metadata, the version, correlation ID 7, the client ID
+		// "compat-check", and no tagged fields.
+		request := []byte{0, 3, 0, c.version, 0, 0, 0, 7, 0, 12}
+		request = append(request, "compat-check"...)
+		request = append(request, 0)
+		request = append(request, c.body...)
+
+		response, err := server.handleRequest(request)
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", c.client, err)
+			continue
+		}
+		decoded, ids := decodeMetadataWithIDs(t, int16(c.version), response)
+
+		if len(decoded.topics) != len(c.want) {
+			t.Errorf("%s: got the topics %+v, want %v", c.client, decoded.topics, c.want)
+			continue
+		}
+		for i, name := range c.want {
+			topic, _ := server.topics.get(name)
+			if decoded.topics[i] != (decodedTopic{errorNone, name, 2}) || ids[i] != topic.id {
+				t.Errorf("%s: topic %d came back as %+v with ID %v, want %s with its ID", c.client, i, decoded.topics[i], ids[i], name)
+			}
+		}
+	}
+}
+
 // ---- requests that are cut off ----
 
 func TestMetadataRequestThatIsCutOff(t *testing.T) {
