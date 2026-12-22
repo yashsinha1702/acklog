@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,6 +33,7 @@ type Server struct {
 	topics      *topicStore
 	offsets     *offsetStore // how far each consumer group has read
 	groups      *groupStore  // which consumers are in each group
+	shares      *shareStore  // which messages each share group has handed out
 	producerIDs *producerIDs // the IDs for producers that number their batches
 
 	// A consumer that has read everything waits for more. Producers announce
@@ -49,6 +51,10 @@ type Server struct {
 	closed      bool
 	closing     chan struct{}  // closed when Close is called, to end any waiting
 	serving     sync.WaitGroup // counts the goroutines serving a connection
+
+	// Every connection gets a number, which is one more than the number of
+	// the connection before it.
+	lastConnection atomic.Uint64
 }
 
 // newServer makes a server around what is stored on disk: the topics, the
@@ -59,6 +65,7 @@ func newServer(topics *topicStore, offsets *offsetStore, ids *producerIDs) *Serv
 		topics:       topics,
 		offsets:      offsets,
 		groups:       newGroupStore(closing, topics.get),
+		shares:       newShareStore(),
 		producerIDs:  ids,
 		newMessages:  newSignal(),
 		maxFetchWait: time.Minute,
@@ -226,6 +233,12 @@ func (s *Server) forget(conn net.Conn) {
 func (s *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
 
+	// Share sessions end with the connection they were opened on (see
+	// share_sessions.go). So the connection gets a number to know it by, and
+	// the share store is told when it is over.
+	connection := connectionID(s.lastConnection.Add(1))
+	defer s.shares.connectionClosed(connection)
+
 	for {
 		request, err := readFrame(conn)
 		if err == io.EOF || errors.Is(err, net.ErrClosed) {
@@ -236,7 +249,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 			return
 		}
 
-		response, err := s.handleRequest(request)
+		response, err := s.handleRequestOn(connection, request)
 		if err != nil {
 			// We could not make sense of the request. Like Kafka itself, we
 			// close the connection instead of guessing.
@@ -307,9 +320,10 @@ func newResponse(header requestHeader) *writer {
 	return w
 }
 
-// handleRequest takes the bytes of one request and returns the bytes of its
-// response. The response is nil when the client asked for no answer.
-func (s *Server) handleRequest(request []byte) ([]byte, error) {
+// handleRequestOn takes the bytes of one request, and the connection it came
+// in on, and returns the bytes of its response. The response is nil when the
+// client asked for no answer.
+func (s *Server) handleRequestOn(connection connectionID, request []byte) ([]byte, error) {
 	r := &reader{buf: request}
 
 	var header requestHeader

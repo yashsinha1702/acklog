@@ -59,6 +59,17 @@ func newTestServer(t testing.TB) *Server {
 	return server
 }
 
+// handleRequest hands the server a request that did not come in on a
+// connection, which is how most tests do it. Only share sessions care which
+// connection a request is from.
+func (s *Server) handleRequest(request []byte) ([]byte, error) {
+	return s.handleRequestOn(noConnection, request)
+}
+
+// The connection that requests in tests are from when they are from none.
+// The server numbers its real connections from 1.
+const noConnection connectionID = 0
+
 // newRequest starts the bytes of a request with the header that every request
 // has. The test then adds the fields of the request itself.
 func newRequest(apiKey, version int16, correlationID int32) *writer {
