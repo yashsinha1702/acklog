@@ -80,9 +80,10 @@ func handleApiVersions(header requestHeader, r *reader) ([]byte, error) {
 	if version >= 3 {
 		// Flexible versions carry a few more fields. We do not use them yet,
 		// but reading them checks that the request is well formed.
+		r.flexible = true
 		r.skipTaggedFields() // the end of the request header
-		r.compactString()    // the client library's name, e.g. "apache-kafka-java"
-		r.compactString()    // the client library's version
+		r.string()           // the client library's name, e.g. "apache-kafka-java"
+		r.string()           // the client library's version
 		r.skipTaggedFields() // the end of the request
 		if r.err != nil {
 			return nil, r.err
@@ -95,8 +96,7 @@ func handleApiVersions(header requestHeader, r *reader) ([]byte, error) {
 // encodeApiVersionsResponse builds the bytes of an ApiVersions response in the
 // format of the given version.
 func encodeApiVersionsResponse(correlationID int32, version int16, errorCode int16, apis []supportedAPI) []byte {
-	flexible := version >= 3
-	var w writer
+	w := writer{flexible: version >= 3}
 
 	// Response header: only the correlation ID. Other flexible responses also
 	// carry tagged fields here, but ApiVersions never does, so that a client
@@ -105,20 +105,12 @@ func encodeApiVersionsResponse(correlationID int32, version int16, errorCode int
 
 	w.int16(errorCode)
 
-	// The list of APIs. Old format: a 4-byte count. Flexible format: a varint
-	// holding the count plus one.
-	if flexible {
-		w.uvarint(uint64(len(apis)) + 1)
-	} else {
-		w.int32(int32(len(apis)))
-	}
+	w.arrayLength(len(apis))
 	for _, api := range apis {
 		w.int16(api.apiKey)
 		w.int16(api.minVersion)
 		w.int16(api.maxVersion)
-		if flexible {
-			w.noTaggedFields()
-		}
+		w.noTaggedFields()
 	}
 
 	// Throttle time (added in version 1): how long the broker delayed this
@@ -126,9 +118,7 @@ func encodeApiVersionsResponse(correlationID int32, version int16, errorCode int
 	if version >= 1 {
 		w.int32(0)
 	}
-	if flexible {
-		w.noTaggedFields()
-	}
+	w.noTaggedFields()
 
 	return w.buf
 }
