@@ -1233,6 +1233,147 @@ func TestShareFetchStepsOverTaggedFields(t *testing.T) {
 	}
 }
 
+// The requests in this test were recorded from librdkafka 2.16.0. Two share
+// consumers of one group read a topic with three partitions, one after the
+// other; the first one took at most 8 messages per poll. Only the topic ID
+// and the correlation ID are the test's own. The answers that the test
+// expects are what the broker answered at the time.
+func TestShareFetchRequestsOfARealClient(t *testing.T) {
+	server, orders := serverWithOrders(t, 4, 4, 4) // partition 0: offsets 0-11
+	for partition := int32(1); partition <= 2; partition++ {
+		for i := 0; i < 3; i++ {
+			produceTo(t, server, "orders", partition, 3) // offsets 0-8
+		}
+	}
+	server.maxFetchWait = 50 * time.Millisecond // the client asks for 500 ms
+
+	// Every request starts the same way: ShareFetch, version 1, correlation
+	// ID 7, the client ID "rdkafka", no tagged fields. Then the group, and
+	// the member ID that the client made up.
+	header := []byte{0, 78, 0, 1, 0, 0, 0, 7, 0, 7, 'r', 'd', 'k', 'a', 'f', 'k', 'a', 0}
+	group := append([]byte{18}, "share-read-6900f4"...)
+	firstMember := append([]byte{23}, "bw5EM0lhRvWFBu+qir4blg"...)
+	secondMember := append([]byte{23}, "csjixnj7QGa4fnQu0EmA0g"...)
+
+	// After the session epoch: wait at most 500 ms, for at least 1 byte, at
+	// most 52,428,800 bytes, and then the most messages and the batch size,
+	// which are 8 for the first consumer and 500 for the second.
+	limits := []byte{0, 0, 1, 244, 0, 0, 0, 1, 3, 32, 0, 0}
+	eight := []byte{0, 0, 0, 8, 0, 0, 0, 8}
+	fiveHundred := []byte{0, 0, 1, 244, 0, 0, 1, 244}
+
+	// The opening request names the three partitions of one topic, none of
+	// them with acknowledgements. No forgotten topics, no tagged fields.
+	threePartitions := []byte{4, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 2, 1, 0, 0, 1, 0}
+
+	// A later request names one partition, and says that the offsets 0 to 7
+	// of it are processed (one acknowledgement, of type 1).
+	accepting0to7 := func(partition byte) []byte {
+		return []byte{2, 0, 0, 0, partition, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 2, 1, 0, 0, 0, 1, 0}
+	}
+
+	ask := func(connection connectionID, parts ...[]byte) decodedShareFetch {
+		t.Helper()
+		response, err := server.handleRequestOn(connection, slices.Concat(parts...))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		answer := decodeShareFetch(t, response)
+		if answer.errorCode != errorNone {
+			t.Fatalf("refused with error %d (%s)", answer.errorCode, answer.errorMessage)
+		}
+		for _, p := range answer.partitions {
+			if p.errorCode != errorNone || p.ackErrorCode != errorNone {
+				t.Errorf("partition %d: error %d, acknowledgement error %d", p.index, p.errorCode, p.ackErrorCode)
+			}
+		}
+		return answer
+	}
+	// order lists the partitions of an answer in the order they come in.
+	order := func(answer decodedShareFetch) (indexes []int32) {
+		for _, p := range answer.partitions {
+			indexes = append(indexes, p.index)
+		}
+		return indexes
+	}
+
+	// The first consumer opens its session and is handed 8 messages.
+	answer := ask(1, header, group, firstMember, []byte{0, 0, 0, 0}, limits, eight, []byte{2}, orders.id[:], threePartitions)
+	expectLocked(t, answer, orders, 0, lockedRange{first: 0, last: 7, deliveries: 1})
+	if got := order(answer); !slices.Equal(got, []int32{0}) {
+		t.Errorf("the answer is about the partitions %v, want only 0", got)
+	}
+
+	// With every poll it acknowledges the 8 it had and is handed 8 more,
+	// from the next partition.
+	answer = ask(1, header, group, firstMember, []byte{0, 0, 0, 1}, limits, eight, []byte{2}, orders.id[:], accepting0to7(0))
+	expectLocked(t, answer, orders, 1, lockedRange{first: 0, last: 7, deliveries: 1})
+	if got := order(answer); !slices.Equal(got, []int32{0, 1}) {
+		t.Errorf("the answer is about the partitions %v, want 0 and then 1", got)
+	}
+	answer = ask(1, header, group, firstMember, []byte{0, 0, 0, 2}, limits, eight, []byte{2}, orders.id[:], accepting0to7(1))
+	expectLocked(t, answer, orders, 2, lockedRange{first: 0, last: 7, deliveries: 1})
+
+	// The fourth answer has the 6 messages that are left.
+	answer = ask(1, header, group, firstMember, []byte{0, 0, 0, 3}, limits, eight, []byte{2}, orders.id[:], accepting0to7(2))
+	expectLocked(t, answer, orders, 2, lockedRange{first: 8, last: 8, deliveries: 1})
+	expectLocked(t, answer, orders, 0, lockedRange{first: 8, last: 11, deliveries: 1})
+	expectLocked(t, answer, orders, 1, lockedRange{first: 8, last: 8, deliveries: 1})
+	if got := order(answer); !slices.Equal(got, []int32{2, 0, 1}) {
+		t.Errorf("the answer is about the partitions %v, want 2, 0 and 1", got)
+	}
+
+	// The first consumer closes without acknowledging them, and its
+	// connection ends. The second consumer is handed the same 6 messages.
+	server.shares.connectionClosed(1)
+	answer = ask(2, header, group, secondMember, []byte{0, 0, 0, 0}, limits, fiveHundred, []byte{2}, orders.id[:], threePartitions)
+	expectLocked(t, answer, orders, 0, lockedRange{first: 8, last: 11, deliveries: 2})
+	expectLocked(t, answer, orders, 1, lockedRange{first: 8, last: 8, deliveries: 2})
+	expectLocked(t, answer, orders, 2, lockedRange{first: 8, last: 8, deliveries: 2})
+
+	// It acknowledges all of them in one request: offset 8 of partition 2,
+	// offset 8 of partition 1, and offsets 8 to 11 of partition 0.
+	answer = ask(2, header, group, secondMember, []byte{0, 0, 0, 1}, limits, fiveHundred, []byte{2}, orders.id[:], []byte{
+		4,          // partitions: 3
+		0, 0, 0, 2, // ...partition 2
+		2,                      // ...acknowledgements: 1
+		0, 0, 0, 0, 0, 0, 0, 8, // ......from offset 8
+		0, 0, 0, 0, 0, 0, 0, 8, // ......to offset 8
+		2, 1, // ......one type for all of them: 1, "processed"
+		0,          // ......no tagged fields
+		0,          // ...no tagged fields
+		0, 0, 0, 1, // ...partition 1
+		2,
+		0, 0, 0, 0, 0, 0, 0, 8,
+		0, 0, 0, 0, 0, 0, 0, 8,
+		2, 1,
+		0,
+		0,
+		0, 0, 0, 0, // ...partition 0
+		2,
+		0, 0, 0, 0, 0, 0, 0, 8,
+		0, 0, 0, 0, 0, 0, 0, 11,
+		2, 1,
+		0,
+		0,
+		0, // no tagged fields
+		1, // forgotten topics: 0
+		0, // no tagged fields
+	})
+	if got := order(answer); !slices.Equal(got, []int32{2, 1, 0}) {
+		t.Errorf("the answer is about the partitions %v, want 2, 1 and 0", got)
+	}
+
+	// Every message of the topic is done.
+	server.shares.mu.Lock()
+	defer server.shares.mu.Unlock()
+	for partition, want := range []string{"12|", "9|", "9|"} {
+		if got := picture(server.shares.partitionFor("share-read-6900f4", topicPartition{orders, int32(partition)})); got != want {
+			t.Errorf("partition %d ends as %q, want %q", partition, got, want)
+		}
+	}
+}
+
 // A request that is cut off anywhere is refused, and never half carried out.
 func TestShareFetchRequestsThatAreCutOff(t *testing.T) {
 	server, orders := serverWithOrders(t, 3)
