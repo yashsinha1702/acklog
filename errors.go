@@ -34,4 +34,6 @@ const (
 	errorUnknownTopicID              int16 = 100 // no topic has this ID
 	errorFencedMemberEpoch           int16 = 110 // the member of a share group missed a change; it has to join again
 	errorInvalidRecordState          int16 = 121 // a message was acknowledged that is not locked for that member
+	errorShareSessionNotFound        int16 = 122 // the member has no share session
+	errorInvalidShareSessionEpoch    int16 = 123 // a request is not the one that the share session expects next
 )

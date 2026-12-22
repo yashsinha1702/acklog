@@ -1,0 +1,340 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"sync"
+	"time"
+)
+
+// A consumer in a share group asks for messages again and again, with a
+// ShareFetch request (share_fetch.go). To save it from listing its partitions
+// every time, its first request opens a share session: "these are my
+// partitions". The broker remembers them, and later requests only say what
+// has changed.
+//
+// The requests of a session are numbered. That number is the session's
+// epoch: 0 for the request that opens the session, then 1, 2, 3 and so on.
+// The broker only takes the number it expects next, so a request that went
+// missing or arrived twice does not go unnoticed. Epoch -1 closes the
+// session.
+//
+// A session belongs to the connection it was opened on. When the connection
+// ends, the session ends with it, and whatever was locked for its member is
+// free again at once. So the messages of a consumer that crashed do not wait
+// for their locks to run out: the broker sees the connection drop. The locks
+// are for a consumer that is still connected but stuck.
+//
+// This file has the sessions, and the store that holds them together with
+// the state of the shared partitions (share_partitions.go). All of it is kept
+// in memory only.
+
+// connectionID tells the connections to the broker apart. The server numbers
+// them from 1.
+type connectionID uint64
+
+// Two epochs of a share session have a meaning of their own.
+const (
+	openSessionEpoch  int32 = 0  // "open a session for me"
+	closeSessionEpoch int32 = -1 // "this is my last request"
+)
+
+// topicPartition names one partition of a topic.
+type topicPartition struct {
+	topic *topic
+	index int32
+}
+
+func (at topicPartition) log() *partitionLog {
+	return at.topic.partitions[at.index]
+}
+
+// shareSession is the share session of one member of a share group.
+type shareSession struct {
+	connection connectionID     // the connection it was opened on
+	epoch      int32            // the number that the next request has to carry
+	partitions []topicPartition // where the member takes messages from
+}
+
+// add puts partitions into the session. Those that it has already are left
+// where they are.
+func (session *shareSession) add(partitions []topicPartition) {
+	if len(partitions) == 0 {
+		return
+	}
+	has := make(map[topicPartition]bool)
+	for _, at := range session.partitions {
+		has[at] = true
+	}
+	for _, at := range partitions {
+		if !has[at] {
+			has[at] = true
+			session.partitions = append(session.partitions, at)
+		}
+	}
+}
+
+// forget takes partitions out of the session.
+func (session *shareSession) forget(partitions []topicPartition) {
+	if len(partitions) == 0 {
+		return
+	}
+	gone := make(map[topicPartition]bool)
+	for _, at := range partitions {
+		gone[at] = true
+	}
+	session.partitions = slices.DeleteFunc(session.partitions, func(at topicPartition) bool {
+		return gone[at]
+	})
+}
+
+// A member has one share session in each of its groups.
+type sessionKey struct {
+	group, member string
+}
+
+// Every share group has a state of its own for each partition it takes
+// messages from.
+type sharedPartitionKey struct {
+	group string
+	topic topicID
+	index int32
+}
+
+// shareStore keeps what the broker knows about handing out messages to share
+// groups: the share sessions, and the state of every shared partition.
+type shareStore struct {
+	mu         sync.Mutex
+	sessions   map[sessionKey]*shareSession
+	partitions map[sharedPartitionKey]*sharedPartition
+
+	// A consumer that found nothing to take waits here. It is woken up when
+	// a partition that had no message to hand out has one again.
+	freed *signal
+
+	lockTime time.Duration    // how long a message stays locked; shorter in tests
+	now      func() time.Time // the clock; tests put their own in its place
+}
+
+func newShareStore() *shareStore {
+	return &shareStore{
+		sessions:   make(map[sessionKey]*shareSession),
+		partitions: make(map[sharedPartitionKey]*sharedPartition),
+		freed:      newSignal(),
+		lockTime:   shareLockTime,
+		now:        time.Now,
+	}
+}
+
+// enter is where every ShareFetch request starts. It checks the request's
+// epoch against the share session of its member and brings the session up to
+// date: epoch 0 opens a session, and every later request can add partitions
+// to it and take partitions out.
+//
+// It returns the partitions to take messages from, in the order in which to
+// go through them. If the request is refused, it returns an error code and a
+// message for the consumer instead.
+func (st *shareStore) enter(connection connectionID, group, member string, epoch int32,
+	hasAcknowledgements bool, add, forget []topicPartition) ([]topicPartition, int16, string) {
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	key := sessionKey{group, member}
+	session := st.sessions[key]
+	switch {
+	case epoch == openSessionEpoch:
+		if hasAcknowledgements {
+			return nil, errorInvalidRequest, "the request that opens a share session cannot acknowledge anything"
+		}
+		// If the member still had a session, this one takes its place. What
+		// is locked for the member stays locked: it may be working on those
+		// messages, and can acknowledge them in the new session.
+		session = &shareSession{connection: connection}
+		st.sessions[key] = session
+		session.add(add)
+
+	case session == nil:
+		return nil, errorShareSessionNotFound, "the member has no share session (any more); open one with epoch 0"
+
+	case epoch == closeSessionEpoch:
+		// Nothing is handed out to a request that closes its session. The
+		// session itself is ended by leave, once the request's
+		// acknowledgements have been taken in.
+		return nil, errorNone, ""
+
+	case epoch != session.epoch:
+		return nil, errorInvalidShareSessionEpoch,
+			fmt.Sprintf("the share session expects epoch %d next, and the request has %d", session.epoch, epoch)
+
+	default:
+		session.add(add)
+		session.forget(forget)
+	}
+
+	session.epoch = nextSessionEpoch(epoch)
+	return inTurn(session.partitions, epoch), errorNone, ""
+}
+
+// nextSessionEpoch returns the number that follows an epoch. After the
+// largest number there is, the count starts again at 1, because 0 means
+// "open a session".
+func nextSessionEpoch(epoch int32) int32 {
+	if epoch == math.MaxInt32 {
+		return 1
+	}
+	return epoch + 1
+}
+
+// inTurn returns the partitions of a session in the order in which a request
+// goes through them. The first one has the best chance: once the consumer's
+// limits are reached, the partitions after it give nothing. So every request
+// starts one partition further on than the request before it.
+func inTurn(partitions []topicPartition, epoch int32) []topicPartition {
+	if len(partitions) == 0 {
+		return nil
+	}
+	first := int(epoch) % len(partitions)
+	return slices.Concat(partitions[first:], partitions[:first])
+}
+
+// leave ends the share session of a member.
+func (st *shareStore) leave(group, member string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	st.endSession(sessionKey{group, member})
+}
+
+// connectionClosed ends the share sessions that were opened on a connection.
+func (st *shareStore) connectionClosed(connection connectionID) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	for key, session := range st.sessions {
+		if session.connection == connection {
+			st.endSession(key)
+		}
+	}
+}
+
+// endSession ends a share session. What is still locked for its member in
+// the partitions of the session is given back.
+func (st *shareStore) endSession(key sessionKey) {
+	session := st.sessions[key]
+	if session == nil {
+		return
+	}
+	delete(st.sessions, key)
+
+	for _, at := range session.partitions {
+		p := st.partitionFor(key.group, at)
+		logEnd := at.log().end()
+		hadFree := p.hasFree(logEnd)
+
+		p.unlockAll(key.member)
+		st.wakeIfFreed(p, logEnd, hadFree)
+	}
+}
+
+// partitionFor returns the state of a partition for a share group. The first
+// time it is asked for, there is none yet, and it is made: nothing handed
+// out, starting with the first message in the log.
+func (st *shareStore) partitionFor(group string, at topicPartition) *sharedPartition {
+	key := sharedPartitionKey{group, at.topic.id, at.index}
+	p := st.partitions[key]
+	if p == nil {
+		p = &sharedPartition{name: fmt.Sprintf("share group %q, topic %q partition %d", group, at.topic.name, at.index)}
+		st.partitions[key] = p
+	}
+	return p
+}
+
+// wakeIfFreed wakes the consumers that are waiting, if a partition that had
+// no message to hand out has one now.
+//
+// Looking at the change from "none" to "some" is enough. While a partition
+// has a free message, no consumer is waiting for one from it: it would have
+// taken that message.
+func (st *shareStore) wakeIfFreed(p *sharedPartition, logEnd int64, hadFree bool) {
+	if !hadFree && p.hasFree(logEnd) {
+		st.freed.announce()
+	}
+}
+
+// acknowledge takes in what a member says about messages of one partition
+// that it was handed. It returns an error code if they were not taken.
+func (st *shareStore) acknowledge(group, member string, at topicPartition, acks []acknowledgement) int16 {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	p := st.partitionFor(group, at)
+	logEnd := at.log().end()
+	hadFree := p.hasFree(logEnd)
+
+	// A lock that has run out is not there any more, even if nobody has
+	// looked at the partition since.
+	p.unlockExpired(st.now())
+	errorCode := p.acknowledge(member, acks)
+
+	st.wakeIfFreed(p, logEnd, hadFree)
+	return errorCode
+}
+
+// handedOut is what a member was handed from one partition.
+type handedOut struct {
+	at         topicPartition
+	start, end int64         // where the record batches with the messages are in the log file
+	ranges     []lockedRange // which messages in those batches are locked for the member
+}
+
+// handOut locks free messages for a member: at most maxRecords of them, in
+// record batches of at most maxBytes, from the partitions in the order given.
+//
+// If there was nothing to hand out, unlockIn says how long it is until the
+// first lock in these partitions runs out, and with it the next chance of
+// there being something. It is 0 if nothing is locked.
+func (st *shareStore) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) (pieces []handedOut, unlockIn time.Duration) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	now := st.now()
+	var nextUnlock time.Time
+
+	for _, at := range partitions {
+		p := st.partitionFor(group, at)
+		logEnd := at.log().end()
+		hadFree := p.hasFree(logEnd)
+		p.unlockExpired(now)
+
+		if first, last, found := p.freeRun(logEnd, maxRecords); found {
+			// The first batch of an answer is sent even if it is over the
+			// byte limit. After that the limit is strict. Fetch has the
+			// same rule.
+			start, end, covered := at.log().span(first, last, maxBytes, len(pieces) == 0)
+
+			// Only messages whose batches made it into the answer are
+			// locked. A consumer that is promised an offset and does not
+			// find it in the batches takes it for a message that no longer
+			// exists, and says so. The message would be marked done unread.
+			last = min(last, covered)
+			if last >= first {
+				ranges := p.lock(member, first, last, now.Add(st.lockTime))
+				pieces = append(pieces, handedOut{at: at, start: start, end: end, ranges: ranges})
+				maxRecords -= int(last - first + 1)
+				maxBytes -= int(end - start)
+			}
+		}
+
+		st.wakeIfFreed(p, logEnd, hadFree)
+		if when, anyLocked := p.nextUnlock(); anyLocked && (nextUnlock.IsZero() || when.Before(nextUnlock)) {
+			nextUnlock = when
+		}
+	}
+
+	if nextUnlock.IsZero() {
+		return pieces, 0
+	}
+	return pieces, nextUnlock.Sub(now)
+}
