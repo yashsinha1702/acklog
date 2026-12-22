@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 )
 
@@ -346,6 +347,67 @@ func TestShareGroupHeartbeatHasOneVersion(t *testing.T) {
 	}
 	if !isSupported(apiKeyShareGroupHeartbeat, 1) || !isFlexible(apiKeyShareGroupHeartbeat, 1) {
 		t.Errorf("version 1 is not offered in the flexible format")
+	}
+}
+
+// ---- what a real client sends ----
+
+// These requests were recorded from the share consumer of librdkafka 2.16.0.
+// It asked for a topic that did not exist yet, and the topic was created
+// while it waited.
+func TestShareGroupHeartbeatRequestsOfARealClient(t *testing.T) {
+	server := newTestServer(t)
+
+	// Every request starts the same way: ShareGroupHeartbeat, version 1,
+	// correlation ID 7, the client ID "rdkafka", no tagged fields. Then the
+	// group "workers" and the member ID that the client made up.
+	start := []byte{0, 76, 0, 1, 0, 0, 0, 7, 0, 7, 'r', 'd', 'k', 'a', 'f', 'k', 'a', 0}
+	start = append(start, 8, 'w', 'o', 'r', 'k', 'e', 'r', 's')
+	start = append(start, 23)
+	start = append(start, "qpKdW7fXRZu9rhfHFvbjZA"...)
+
+	// After the member epoch a request ends in one of two ways. With the
+	// topic: no rack, one topic, "later-topic", no tagged fields. Or without
+	// topics: no rack, no list, no tagged fields.
+	withTopic := []byte{0, 2, 12, 'l', 'a', 't', 'e', 'r', '-', 't', 'o', 'p', 'i', 'c', 0}
+	withoutTopics := []byte{0, 0, 0}
+
+	ask := func(epoch []byte, rest []byte) decodedShareHeartbeat {
+		t.Helper()
+		request := slices.Concat(start, epoch, rest)
+		response, err := server.handleRequest(request)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return decodeShareHeartbeat(t, response)
+	}
+
+	// It joins. The topic is not there, so it is given nothing.
+	if got := ask([]byte{0, 0, 0, 0}, withTopic); got.errorCode != errorNone || got.memberID != "qpKdW7fXRZu9rhfHFvbjZA" || got.epoch != 1 || !got.assignmentSent || len(got.assignment) != 0 {
+		t.Errorf("joining got %+v, want epoch 1 and an empty list of partitions", got)
+	}
+	// While it has nothing, it sends its topic with every heartbeat.
+	if got := ask([]byte{0, 0, 0, 1}, withTopic); got.errorCode != errorNone || got.epoch != 1 || !got.assignmentSent || len(got.assignment) != 0 {
+		t.Errorf("the second heartbeat got %+v, want epoch 1 and an empty list of partitions", got)
+	}
+
+	server.topics.create("later-topic", 3, false)
+	later, _ := server.topics.get("later-topic")
+
+	if got := ask([]byte{0, 0, 0, 1}, withTopic); got.errorCode != errorNone || got.epoch != 2 ||
+		!sameAssignment(got.assignment, []sharedTopic{{id: later.id, partitions: []int32{0, 1, 2}}}) {
+		t.Errorf("the heartbeat after the topic was created got %+v, want epoch 2 and the topic's 3 partitions", got)
+	}
+	// Now that it has partitions, it stops sending the topic.
+	if got := ask([]byte{0, 0, 0, 2}, withoutTopics); got.errorCode != errorNone || got.epoch != 2 || got.assignmentSent {
+		t.Errorf("the next heartbeat got %+v, want epoch 2 and no partitions", got)
+	}
+	// It leaves when its program closes it.
+	if got := ask([]byte{0xff, 0xff, 0xff, 0xff}, withoutTopics); got.errorCode != errorNone || got.epoch != -1 || got.assignmentSent {
+		t.Errorf("leaving got %+v, want epoch -1", got)
+	}
+	if len(server.groups.shareGroups) != 0 {
+		t.Errorf("the member is still in its group")
 	}
 }
 

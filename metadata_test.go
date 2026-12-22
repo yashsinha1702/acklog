@@ -604,6 +604,16 @@ func TestMetadataRequestsOfRealClients(t *testing.T) {
 	byName = append(byName, 6, 'i', 'd', 's', '-', 'a', 0)
 	byName = append(byName, 0, 1, 0)
 
+	// Asking for the same topic by its ID: one topic, with its ID, no name,
+	// and no tagged fields. Then two times "no", and no tagged fields. This
+	// is what librdkafka's share consumer sends when the broker has told it
+	// which partitions it may read, because the broker names them by ID.
+	idsA, _ := server.topics.get("ids-a")
+	byID := []byte{2}
+	byID = append(byID, idsA.id[:]...)
+	byID = append(byID, 0, 0)
+	byID = append(byID, 0, 0, 0)
+
 	cases := []struct {
 		client  string
 		version byte
@@ -614,6 +624,7 @@ func TestMetadataRequestsOfRealClients(t *testing.T) {
 		{"kafka-python, brokers only", 13, []byte{1, 1, 0, 0}, nil},
 		{"kafka-python, all topics", 13, []byte{0, 0, 1, 0}, []string{"ids-a", "ids-b"}},
 		{"both clients, one topic by name", 13, byName, []string{"ids-a"}},
+		{"librdkafka, one topic by ID", 13, byID, []string{"ids-a"}},
 
 		// "Describe the cluster" is sent in version 10, the last one that can
 		// ask what the client may do with the cluster. It asks for no topics.
