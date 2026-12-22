@@ -16,10 +16,9 @@ import (
 // never happens. So a share group can have more members than its topics have
 // partitions, and a slow member holds up only the messages it has taken.
 //
-// Handing out messages and marking them done come in the next steps. This
-// file is the part that comes first: who is in the group. A consumer does all
-// of it with one request, ShareGroupHeartbeat, which it sends every few
-// seconds:
+// Handing out messages and marking them done is in share_fetch.go. This file
+// is the part that comes first: who is in the group. A consumer does all of
+// it with one request, ShareGroupHeartbeat, which it sends every few seconds:
 //
 //   - The first one says "I want to join, and these are my topics". The
 //     answer says which partitions the member may take messages from.

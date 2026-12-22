@@ -267,11 +267,46 @@ func FuzzHandleRequest(f *testing.F) {
 
 	server := newTestServer(f)
 	server.maxFetchWait = 0 // a random request must not make the test sit and wait for messages
+
+	// A topic with messages for a share group to take. Topic IDs are random,
+	// and a request names its topic by ID. So this topic is given a fixed
+	// one, and the same bytes mean the same request in every run.
+	server.topics.create("shared", 2, false)
+	shared, _ := server.topics.get("shared")
+	delete(server.topics.byID, shared.id)
+	shared.id = topicID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	server.topics.byID[shared.id] = shared
+	for i := 0; i < 3; i++ {
+		if _, err := appendBatch(shared.partitions[0], makeBatch("a", "b", "c")); err != nil {
+			f.Fatalf("appending: %v", err)
+		}
+	}
+
+	// A share consumer asks for messages. Its first request opens a session
+	// and takes 5 messages. Later ones acknowledge them in different ways,
+	// take a partition out of the session, and close the session.
+	takeFive := shareFetchFor("workers", "ana", 0, of(shared, 0), of(shared, 1))
+	takeFive.maxRecords = 5
+	f.Add(takeFive.bytes())
+	f.Add(shareFetchFor("workers", "ana", 1, of(shared, 0, one(0, 4, ackAccept))).bytes())
+	f.Add(shareFetchFor("workers", "ana", 1, of(shared, 0, one(0, 0, ackRelease), one(1, 1, ackReject),
+		acknowledgement{first: 2, last: 4, types: []int8{ackAccept, ackGap, ackRelease}})).bytes())
+	forget := shareFetchFor("workers", "ana", 1, of(shared, 0, one(9, 9, ackAccept)))
+	forget.forgotten = []testSharePartition{of(shared, 1)}
+	f.Add(forget.bytes())
+	f.Add(shareFetchFor("workers", "ana", closeSessionEpoch, of(shared, 0, one(0, 1, ackAccept))).bytes())
+
 	f.Fuzz(func(t *testing.T, request []byte) {
 		// A request to join a group can be held back until the group's other
 		// members have joined too. Here nobody else is going to, so every
 		// request gets groups of its own, where there is nobody to wait for.
 		server.groups = newGroupStore(server.closing, server.topics.get)
+
+		// And every request finds the same share session: one that has just
+		// been opened, with 5 messages handed out.
+		server.shares = newShareStore()
+		server.handleRequest(takeFive.bytes())
+
 		server.handleRequest(request)
 	})
 }
