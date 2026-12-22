@@ -18,12 +18,18 @@ partitions out between them, shares them out again when a consumer joins or
 goes away, and remembers how far the group has read. And a producer can
 number its batches, so that a batch it has to send twice is stored once.
 
+**Stage 2, share groups, has begun.** Its first step is in: the broker reads
+and writes Kafka's newer request format, every topic has a permanent ID, and
+`Metadata` tells clients those IDs. The requests of share groups exist only
+in the newer format, and they hand out and acknowledge messages by topic ID,
+so they need both. A share consumer cannot read anything yet.
+
 It answers fourteen requests:
 
 | Request | Versions | What the client uses it for |
 |---|---|---|
 | `ApiVersions` | 0 to 4 | to ask which requests the broker supports |
-| `Metadata` | 4 to 6 | to ask which brokers and topics exist |
+| `Metadata` | 4 to 13 | to ask which brokers and topics exist, and what ID a topic has |
 | `CreateTopics` | 2 to 4 | to create topics |
 | `Produce` | 3 to 7 | to send messages |
 | `Fetch` | 4 to 6 | to read messages |
@@ -37,7 +43,7 @@ It answers fourteen requests:
 | `OffsetFetch` | 3 to 4 | to ask how far the group has read |
 | `InitProducerId` | 0 to 1 | to get the producer ID it needs for numbering its batches |
 
-Real clients, used without changes (checked 21 Dec 2026):
+Real clients, used without changes (checked 22 Dec 2026):
 
 | Client | Version | Topics | Send messages | Read messages | Read as a group | Sent twice, stored once |
 |---|---|---|---|---|---|---|
@@ -51,6 +57,9 @@ members of the same group. A kafkajs consumer cannot join them: it has its
 own name for the way partitions are shared out, so it is turned away, as it
 would be by Kafka.
 
+kafka-python and librdkafka pick the newest `Metadata` version by themselves
+and are told every topic's ID. kafkajs stops at version 6, which has no IDs.
+
 Not supported yet. These are refused with an error, not quietly ignored:
 
 - more than one copy of a partition (a replication factor above 1)
@@ -62,6 +71,12 @@ Not supported yet. These are refused with an error, not quietly ignored:
 - consumers that keep their place in a group across restarts (static
   members), and Kafka's newer group protocol (KIP-848)
 - listing, describing and deleting groups
+
+Share groups are not there yet either, and here nothing is refused: the
+client never gets as far as asking. librdkafka's share consumer (a preview in
+2.16.0) finds the broker, sees that it does not offer `ShareGroupHeartbeat`,
+and keeps waiting. Its program gets no messages and no error. That request is
+the next step.
 
 Where it behaves differently from Kafka:
 
@@ -87,6 +102,16 @@ Where it behaves differently from Kafka:
   batches went missing, and the batch is refused.
 - What a partition remembers about a producer is kept for good. Kafka, unless
   it is set up otherwise, forgets a producer that has sent nothing for a day.
+- A client that asks what it is allowed to do with a topic or with the
+  cluster is told "not reported". The broker has no such rules. Kafka without
+  such rules answers with every operation there is.
+- The leader epoch of a partition, a count of how often its leader changed,
+  is always given as -1, "not known". With one broker the leader never
+  changes, and clients skip the checks they build on that count.
+- A `Metadata` request can name a topic in a way that makes no sense: by ID
+  in a version that may not use IDs yet, or by neither name nor ID. Kafka
+  refuses the whole request. Here that topic gets the error and the other
+  topics in the request are answered.
 
 ## How messages are stored
 
@@ -95,15 +120,16 @@ A topic is a folder, and each of its partitions is one file:
 ```
 data/
   orders/
+    id
     0.log
     1.log
   ~offsets
   ~producer-ids
 ```
 
-(`~offsets` holds what consumer groups have committed; see "How consumer
-groups work" below. `~producer-ids` is a count; see "How a batch that is sent
-twice is stored once".)
+(`id` holds the topic's ID; see "Topic IDs" below. `~offsets` holds what
+consumer groups have committed; see "How consumer groups work". `~producer-ids`
+is a count; see "How a batch that is sent twice is stored once".)
 
 A producer sends messages packed into a *record batch*. The broker checks the
 batch's checksum, writes the next free offset into its header and adds the
@@ -127,6 +153,30 @@ What the broker promises:
   once, so that everything left in the file is safe before anyone reads it.
 - **A crash cannot leave half a topic behind.** A new topic's folder is built
   under a temporary name and renamed when it is complete.
+
+### Topic IDs
+
+A name is not enough to tell topics apart for good: in Kafka a topic can be
+deleted and another one created under the same name. So every topic gets an
+ID when it is created, 16 random bytes that no other topic has. Kafka's newer
+requests say which topic they mean by its ID. Among them are the requests
+that hand out and acknowledge the messages of a share group.
+
+The ID is kept in the file `id` in the topic's folder, as the 22 characters
+that Kafka prints for it, like `U0y8XYjNSeSI0zgHnZabaA`. A topic has the same
+ID after a restart. From `Metadata` version 10 on a client is told the ID of
+each topic, and from version 12 on it can ask for a topic by its ID.
+
+- A topic from before there were IDs gets one when the broker starts, and
+  the broker logs which.
+- If the `id` file holds something else than an ID, or cannot be read, the
+  broker does not start. A new ID would quietly turn the topic into another
+  one for every client that knows the old ID, so that is left to a person:
+  deleting the file gives the topic a new ID.
+- Two topics with the same ID, as after copying a topic's folder, stop the
+  broker too.
+
+librdkafka prints the same ID with `/` where Kafka prints `_`.
 
 ### Sharing the wait for the disk
 
@@ -360,7 +410,7 @@ With Python:
 ```
 cd compat
 pip install -r requirements.txt
-python topics_librdkafka.py
+python topics_librdkafka.py          # create a topic and read it back, with its ID
 python topics_kafka_python.py
 python roundtrip_librdkafka.py       # send messages and read them back
 python roundtrip_kafka_python.py
@@ -409,9 +459,9 @@ it.
 |---|---|
 | `main.go` | reads the flags (`-addr`, `-advertise`, `-data`, `-fsync`, `-group-delay`) and starts the server |
 | `server.go` | accepts connections, reads one request at a time, sends the response |
-| `wire.go` | turns bytes into numbers and strings, and back, the way Kafka defines them |
+| `wire.go` | turns bytes into numbers and strings, and back, in both of Kafka's formats, the old one and the newer "flexible" one |
 | `api_versions.go` | the `ApiVersions` request and its response |
-| `metadata.go` | the `Metadata` request: which brokers and topics exist |
+| `metadata.go` | the `Metadata` request: which brokers and topics exist, and the topics' IDs |
 | `create_topics.go` | the `CreateTopics` request |
 | `produce.go` | the `Produce` request: storing the messages a client sends |
 | `fetch.go` | the `Fetch` request: handing messages to a consumer, or waiting for some to arrive |
@@ -423,6 +473,7 @@ it.
 | `offsets.go` | the file that keeps the committed offsets |
 | `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, producers waiting for the disk, group members waiting for a rebalance |
 | `topics.go` | the topics the broker keeps, as folders on disk, and the rules for topic names |
+| `topic_id.go` | the permanent ID of a topic: making one up, and writing it as text |
 | `log.go` | the file behind one partition: adding batches, sharing the wait for the disk, reading batches back, and checking the file at startup |
 | `batch.go` | the header of a record batch, the unit in which messages arrive |
 | `producers.go` | what a partition remembers about each producer, to tell a batch that is sent twice from a new one |
@@ -443,7 +494,9 @@ The broker uses only Go's standard library.
    `readFrame` reads those 4 bytes, then exactly that many more.
 3. `handleRequest` reads the header that every request starts with: which
    operation (the "api key"), which version of it, a correlation ID, and the
-   client's name.
+   client's name. The api key and the version also say which of Kafka's two
+   formats the rest is in: the old one, or the newer and more compact one
+   that Kafka calls flexible. The top of `wire.go` shows both side by side.
 4. The api key picks the handler, for example `handleMetadata`. The handler
    reads the rest of the request and builds the response, starting with the
    same correlation ID, so the client can match the answer to its question.
@@ -462,9 +515,18 @@ Stage 1, a single broker:
 - [x] consumer groups, which most consumers use to share out a topic's partitions
 - [x] spotting batches that a producer sent twice (idempotent producers)
 
+Stage 2, share groups (KIP-932):
+
+- [x] the newer request format, a permanent ID for every topic, and
+      `Metadata` with those IDs
+- [ ] `ShareGroupHeartbeat`: consumers join a share group and are given
+      partitions
+- [ ] `ShareFetch`: messages are handed out, each one locked for a consumer
+- [ ] `ShareAcknowledge`: a consumer accepts, releases or rejects each message
+- [ ] the locks and delivery counts are kept on disk
+
 After that:
 
-2. share groups (KIP-932)
 3. several brokers, kept in sync with Raft
 4. a verification stage that reports what was tested and what was not
 5. running it like a real service: metrics, dashboards, load tests
