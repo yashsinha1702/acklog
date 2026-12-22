@@ -54,8 +54,7 @@ func (s *Server) handleCreateTopics(header requestHeader, r *reader) ([]byte, er
 		return nil, r.err
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.int32(0) // throttle time
 	w.arrayLength(len(requested))
 	for _, t := range requested {

@@ -31,8 +31,7 @@ func (s *Server) handleMetadata(header requestHeader, r *reader) ([]byte, error)
 		return nil, r.err
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.int32(0) // throttle time: we never slow clients down
 
 	// The brokers in the cluster. There is one: us.
@@ -49,7 +48,7 @@ func (s *Server) handleMetadata(header requestHeader, r *reader) ([]byte, error)
 		topics := s.topics.all()
 		w.arrayLength(len(topics))
 		for _, t := range topics {
-			writeTopicMetadata(&w, header.apiVersion, t)
+			writeTopicMetadata(w, header.apiVersion, t)
 		}
 	} else {
 		w.arrayLength(len(names))
@@ -62,7 +61,7 @@ func (s *Server) handleMetadata(header requestHeader, r *reader) ([]byte, error)
 				w.arrayLength(0) // no partitions
 				continue
 			}
-			writeTopicMetadata(&w, header.apiVersion, t)
+			writeTopicMetadata(w, header.apiVersion, t)
 		}
 	}
 

@@ -14,8 +14,7 @@ func (s *Server) handleLeaveGroup(header requestHeader, r *reader) ([]byte, erro
 		return nil, r.err
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.int32(0) // throttle time
 	w.int16(s.groups.leave(group, memberID))
 	return w.buf, nil

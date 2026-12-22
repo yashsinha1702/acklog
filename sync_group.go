@@ -26,8 +26,7 @@ func (s *Server) handleSyncGroup(header requestHeader, r *reader) ([]byte, error
 		return nil, err
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.int32(0) // throttle time
 	w.int16(errorCode)
 	w.bytes(assignment) // this member's share, in the format the members agreed on

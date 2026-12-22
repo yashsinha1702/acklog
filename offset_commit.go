@@ -80,8 +80,7 @@ func (s *Server) handleOffsetCommit(header requestHeader, r *reader) ([]byte, er
 		}
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.int32(0) // throttle time
 	w.arrayLength(len(topics))
 	for _, t := range topics {

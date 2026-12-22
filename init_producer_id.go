@@ -35,8 +35,7 @@ func (s *Server) handleInitProducerId(header requestHeader, r *reader) ([]byte, 
 		producerID, epoch = id, 0
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.int32(0) // throttle time
 	w.int16(errorCode)
 	w.int64(producerID)

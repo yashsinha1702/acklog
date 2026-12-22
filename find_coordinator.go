@@ -19,8 +19,7 @@ func (s *Server) handleFindCoordinator(header requestHeader, r *reader) ([]byte,
 		return nil, r.err
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.int32(0) // throttle time
 	if wantedFor != coordinatorForGroup {
 		w.int16(errorInvalidRequest)

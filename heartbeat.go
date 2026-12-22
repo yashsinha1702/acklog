@@ -16,8 +16,7 @@ func (s *Server) handleHeartbeat(header requestHeader, r *reader) ([]byte, error
 		return nil, r.err
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.int32(0) // throttle time
 	w.int16(s.groups.heartbeat(group, memberID, generation))
 	return w.buf, nil

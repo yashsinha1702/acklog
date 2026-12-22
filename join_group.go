@@ -28,8 +28,7 @@ func (s *Server) handleJoinGroup(header requestHeader, r *reader) ([]byte, error
 		return nil, err
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.int32(0) // throttle time
 	w.int16(answer.errorCode)
 	w.int32(answer.generation)

@@ -81,8 +81,7 @@ func (s *Server) handleProduce(header requestHeader, r *reader) ([]byte, error) 
 		return nil, nil
 	}
 
-	var w writer
-	w.int32(header.correlationID)
+	w := newResponse(header)
 	w.arrayLength(len(topics))
 	for _, t := range topics {
 		w.string(t.name)
