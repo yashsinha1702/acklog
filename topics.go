@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -26,6 +27,7 @@ const (
 // from 0, so that several consumers can work through it side by side.
 type topic struct {
 	name       string
+	id         topicID // see topic_id.go
 	partitions []*partitionLog
 }
 
@@ -36,13 +38,15 @@ func (t *topic) close() {
 }
 
 // topicStore keeps the topics, in memory and on disk. On disk a topic is a
-// folder with one log file per partition:
+// folder with a file for its ID and one log file per partition:
 //
 //	data/
 //	  orders/
+//	    id
 //	    0.log
 //	    1.log
 //	  payments/
+//	    id
 //	    0.log
 //
 // Every connection runs in its own goroutine, so two clients can try to create
@@ -54,6 +58,7 @@ type topicStore struct {
 
 	mu     sync.Mutex
 	topics map[string]*topic
+	byID   map[topicID]*topic // the same topics, to look one up by its ID
 }
 
 // openTopicStore loads the topics stored in dir. The folder is created if it
@@ -67,7 +72,12 @@ func openTopicStore(dir string, syncWrites bool) (*topicStore, error) {
 		return nil, err
 	}
 
-	s := &topicStore{dir: dir, syncWrites: syncWrites, topics: make(map[string]*topic)}
+	s := &topicStore{
+		dir:        dir,
+		syncWrites: syncWrites,
+		topics:     make(map[string]*topic),
+		byID:       make(map[topicID]*topic),
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasSuffix(name, unfinishedSuffix) {
@@ -88,7 +98,16 @@ func openTopicStore(dir string, syncWrites bool) (*topicStore, error) {
 			s.close()
 			return nil, err
 		}
+		if other, taken := s.byID[t.id]; taken {
+			// Somebody copied a topic's folder. Two topics with one ID would
+			// make every request that names a topic by ID ambiguous.
+			t.close()
+			s.close()
+			return nil, fmt.Errorf("the topics %q and %q have the same ID; delete the file %q in one of the two folders to give that topic a new one",
+				other.name, name, topicIDFile)
+		}
 		s.topics[name] = t
+		s.byID[t.id] = t
 	}
 	return s, nil
 }
@@ -109,12 +128,71 @@ func (s *topicStore) load(name string) (*topic, error) {
 	if partitions == 0 {
 		return nil, fmt.Errorf("the folder of topic %q holds no partition files", name)
 	}
-	return s.openPartitions(name, partitions)
+
+	id, err := s.loadID(name)
+	if err != nil {
+		return nil, err
+	}
+	return s.openPartitions(name, id, partitions)
+}
+
+// loadID reads the ID of a topic from the file in its folder.
+//
+// A topic that was created before topics had IDs has no such file. It is
+// given an ID now, and keeps it from then on.
+func (s *topicStore) loadID(name string) (topicID, error) {
+	folder := filepath.Join(s.dir, name)
+	path := filepath.Join(folder, topicIDFile)
+
+	contents, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		id := newTopicID()
+		if err := s.storeID(folder, id); err != nil {
+			return noTopicID, fmt.Errorf("giving topic %q an ID: %w", name, err)
+		}
+		log.Printf("topic %q had no ID yet and was given %s", name, id)
+		return id, nil
+	}
+	if err != nil {
+		return noTopicID, err
+	}
+
+	id, err := parseTopicID(strings.TrimSpace(string(contents)))
+	if err != nil {
+		// Making up a new ID here would quietly turn the topic into a
+		// different one for every client that knows the old ID. That is for
+		// a person to decide.
+		return noTopicID, fmt.Errorf("%s should hold the ID of topic %q, but it holds %q (%v); delete the file to give the topic a new ID",
+			path, name, contents, err)
+	}
+	return id, nil
+}
+
+// storeID writes a topic's ID into the topic's folder. The ID goes into a new
+// file first, which is then renamed, so the file is never half written.
+func (s *topicStore) storeID(folder string, id topicID) error {
+	path := filepath.Join(folder, topicIDFile)
+	unfinished := path + unfinishedSuffix
+	contents := []byte(id.String() + "\n")
+
+	if !s.syncWrites {
+		if err := os.WriteFile(unfinished, contents, 0o644); err != nil {
+			return err
+		}
+		return os.Rename(unfinished, path)
+	}
+	if err := writeAndSync(unfinished, contents); err != nil {
+		return err
+	}
+	if err := os.Rename(unfinished, path); err != nil {
+		return err
+	}
+	return syncDir(folder)
 }
 
 // openPartitions opens the log files 0.log, 1.log and so on of a topic.
-func (s *topicStore) openPartitions(name string, partitions int) (*topic, error) {
-	t := &topic{name: name}
+func (s *topicStore) openPartitions(name string, id topicID, partitions int) (*topic, error) {
+	t := &topic{name: name, id: id}
 	for i := 0; i < partitions; i++ {
 		partition, err := openPartitionLog(filepath.Join(s.dir, name, partitionFile(i)), s.syncWrites)
 		if err != nil {
@@ -152,11 +230,12 @@ func (s *topicStore) create(name string, partitions int, checkOnly bool) (int16,
 		return errorKafkaStorage, "the broker could not store the topic on its disk"
 	}
 	s.topics[name] = t
+	s.byID[t.id] = t
 	return errorNone, ""
 }
 
-// createOnDisk makes the folder of a new topic, with an empty log file for
-// each partition.
+// createOnDisk makes the folder of a new topic, with its ID and an empty log
+// file for each partition.
 //
 // The folder is built under a temporary name and renamed at the end. A rename
 // happens in one step, so the topic is either there and complete or not there
@@ -165,8 +244,9 @@ func (s *topicStore) create(name string, partitions int, checkOnly bool) (int16,
 func (s *topicStore) createOnDisk(name string, partitions int) (*topic, error) {
 	folder := filepath.Join(s.dir, name)
 	unfinished := folder + unfinishedSuffix
+	id := newTopicID()
 
-	err := s.buildFolder(unfinished, partitions)
+	err := s.buildFolder(unfinished, id, partitions)
 	if err == nil {
 		err = os.Rename(unfinished, folder)
 	}
@@ -178,7 +258,7 @@ func (s *topicStore) createOnDisk(name string, partitions int) (*topic, error) {
 		return nil, err
 	}
 
-	t, err := s.openPartitions(name, partitions)
+	t, err := s.openPartitions(name, id, partitions)
 	if err != nil {
 		os.RemoveAll(folder)
 		return nil, err
@@ -186,8 +266,9 @@ func (s *topicStore) createOnDisk(name string, partitions int) (*topic, error) {
 	return t, nil
 }
 
-// buildFolder creates a folder holding one empty log file per partition.
-func (s *topicStore) buildFolder(folder string, partitions int) error {
+// buildFolder creates a folder holding a topic's ID and one empty log file per
+// partition.
+func (s *topicStore) buildFolder(folder string, id topicID, partitions int) error {
 	if err := os.RemoveAll(folder); err != nil { // left over from an earlier failure
 		return err
 	}
@@ -199,10 +280,7 @@ func (s *topicStore) buildFolder(folder string, partitions int) error {
 			return err
 		}
 	}
-	if s.syncWrites {
-		return syncDir(folder)
-	}
-	return nil
+	return s.storeID(folder, id) // with syncWrites, this also syncs the folder
 }
 
 // syncDir waits until the disk has recorded which files a folder holds.
@@ -228,6 +306,15 @@ func (s *topicStore) get(name string) (*topic, bool) {
 	defer s.mu.Unlock()
 
 	t, found := s.topics[name]
+	return t, found
+}
+
+// getByID looks a topic up by its ID.
+func (s *topicStore) getByID(id topicID) (*topic, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	t, found := s.byID[id]
 	return t, found
 }
 
