@@ -8,8 +8,8 @@ package main
 //   - When it closes. Its last request says what became of the messages it
 //     still has, and closes its share session. Whatever it does not mention
 //     is free again at once, for the other consumers of the group.
-//   - When the program wants to know now that its acknowledgements have
-//     arrived, before it goes on.
+//   - When the program wants to be sure that its acknowledgements are stored,
+//     before it goes on.
 //   - When it has messages in hand that it has not passed on to its program
 //     yet, so there is nothing to ask for.
 //

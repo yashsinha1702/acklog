@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -528,6 +531,303 @@ func TestTheShareJournalIsStartedAgainWhileItIsUsed(t *testing.T) {
 	}
 	if startedAgain < 10 {
 		t.Errorf("the journal was started again %d times, too few for this test to mean much", startedAgain)
+	}
+}
+
+// ---- telling the consumer ----
+
+// blockTheDisk makes every sync of the share journal wait for the test. It
+// says on the first channel that a sync has begun, and ends when something
+// comes in on the second.
+func blockTheDisk(server *Server) (begins, mayFinish chan bool) {
+	begins, mayFinish = make(chan bool), make(chan bool)
+	server.shares.journal.syncWrites = true
+	server.shares.journal.waitForDisk = func(*os.File) error {
+		begins <- true
+		<-mayFinish
+		return nil
+	}
+	return begins, mayFinish
+}
+
+// The promise to a consumer: once it hears that its acknowledgements were
+// taken in, they are on the disk. This goes for both requests.
+func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
+	server, orders := serverWithOrders(t, 6)
+	begins, mayFinish := blockTheDisk(server)
+
+	// Handing out waits for no disk. If it did, this would never return.
+	request := shareFetchFor("workers", "ana", 0, of(orders, 0))
+	request.maxRecords = 4
+	shareFetch(t, server, 1, request)
+
+	answers := make(chan []byte, 1)
+	ask := func(request []byte) {
+		go func() {
+			response, err := server.handleRequestOn(1, request)
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			answers <- response
+		}()
+	}
+	expectNoAnswerYet := func(what string) {
+		t.Helper()
+		select {
+		case <-answers:
+			t.Errorf("%s was answered before the disk had it", what)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	ask(shareAcknowledgeBytes("workers", "ana", 1, of(orders, 0, one(0, 1, ackAccept))))
+	<-begins
+	expectNoAnswerYet("ShareAcknowledge")
+	mayFinish <- true
+	if answer := decodeShareAcknowledge(t, <-answers); answer.errorOf(t, orders, 0) != errorNone {
+		t.Errorf("ShareAcknowledge: %+v", answer)
+	}
+
+	ask(shareFetchFor("workers", "ana", 2, of(orders, 0, one(2, 2, ackAccept))).bytes())
+	<-begins
+	expectNoAnswerYet("ShareFetch")
+	// While Ana waits for the disk, nobody else has to wait for her.
+	expectLocked(t, shareFetch(t, server, 2, shareFetchFor("workers", "bo", 0, of(orders, 0))), orders, 0, lockedRange{first: 4, last: 5, deliveries: 1})
+	mayFinish <- true
+	if p := decodeShareFetch(t, <-answers).partition(orders, 0); p == nil || p.ackErrorCode != errorNone {
+		t.Errorf("ShareFetch: %+v", p)
+	}
+
+	// And closing a session is no different.
+	ask(shareAcknowledgeBytes("workers", "ana", closeSessionEpoch, of(orders, 0, one(3, 3, ackAccept))))
+	<-begins
+	expectNoAnswerYet("the closing request")
+	mayFinish <- true
+	<-answers
+
+	// A request with nothing in it that was taken in has nothing to wait for,
+	// even though the disk does not have Cy's hand-out yet.
+	produceTo(t, server, "orders", 0, 1)
+	expectLocked(t, shareFetch(t, server, 3, shareFetchFor("workers", "cy", 0, of(orders, 0))), orders, 0, lockedRange{first: 6, last: 6, deliveries: 1})
+	if code := shareAcknowledge(t, server, "workers", "cy", 1, of(orders, 0, one(4, 4, ackAccept))).errorOf(t, orders, 0); code != errorInvalidRecordState {
+		t.Errorf("acknowledging a message of somebody else: error %d", code)
+	}
+}
+
+func TestAllPartitionsOfARequestShareOneSync(t *testing.T) {
+	server, orders := serverWithOrders(t, 3)
+	produceTo(t, server, "orders", 1, 3)
+	produceTo(t, server, "orders", 2, 3)
+	syncs := 0
+	server.shares.journal.syncWrites = true
+	server.shares.journal.waitForDisk = func(*os.File) error {
+		syncs++
+		return nil
+	}
+
+	shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0), of(orders, 1), of(orders, 2)))
+	if syncs != 0 {
+		t.Errorf("handing out messages needed %d syncs, want none", syncs)
+	}
+	shareAcknowledge(t, server, "workers", "ana", 1,
+		of(orders, 0, one(0, 2, ackAccept)), of(orders, 1, one(0, 2, ackAccept)), of(orders, 2, one(0, 0, ackAccept)))
+	if syncs != 1 {
+		t.Errorf("acknowledging in three partitions needed %d syncs, want 1", syncs)
+	}
+}
+
+// Thirty consumers each finish a message at the same moment, on a disk that
+// needs 20 ms per sync. Taking turns would take 600 ms.
+func TestConsumersShareSyncs(t *testing.T) {
+	const consumers = 30
+	server, orders := serverWithOrders(t, consumers)
+	var syncs atomic.Int64
+	server.shares.journal.syncWrites = true
+	server.shares.journal.waitForDisk = func(*os.File) error {
+		time.Sleep(20 * time.Millisecond)
+		syncs.Add(1)
+		return nil
+	}
+	for i := range consumers {
+		request := shareFetchFor("workers", fmt.Sprint("consumer ", i), 0, of(orders, 0))
+		request.maxRecords = 1
+		expectLocked(t, shareFetch(t, server, connectionID(1+i), request), orders, 0, lockedRange{first: int64(i), last: int64(i), deliveries: 1})
+	}
+
+	var all sync.WaitGroup
+	for i := range consumers {
+		all.Add(1)
+		go func() {
+			defer all.Done()
+			request := shareAcknowledgeBytes("workers", fmt.Sprint("consumer ", i), 1, of(orders, 0, one(int64(i), int64(i), ackAccept)))
+			if _, err := server.handleRequest(request); err != nil {
+				t.Errorf("consumer %d: %v", i, err)
+			}
+		}()
+	}
+	all.Wait()
+	if got := stateOf(server, "workers", orders, 0); got != fmt.Sprint(consumers, "|") {
+		t.Errorf("the partition is %q, want everything done", got)
+	}
+	if count := syncs.Load(); count == 0 || count > 10 {
+		t.Errorf("%d consumers needed %d disk syncs, want them to share a few", consumers, count)
+	}
+}
+
+// ---- when the disk fails ----
+
+// If the journal cannot be written, a consumer hears that its messages were
+// not taken in, and no more messages are handed out until the broker is
+// started again. What was stored before is still there then.
+func TestShareGroupsStopWhenTheJournalCannotBeWritten(t *testing.T) {
+	failures := map[string]func(j *journal){
+		"a write fails": func(j *journal) { j.file.Close() },
+		"a sync fails": func(j *journal) {
+			j.syncWrites = true
+			j.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+		},
+	}
+	for what, breakJournal := range failures {
+		t.Run(what, func(t *testing.T) {
+			lines := captureLog(t)
+			server, orders := serverWithOrders(t, 6)
+			produceTo(t, server, "orders", 1, 3)
+			open := shareFetchFor("workers", "ana", 0, of(orders, 0))
+			open.maxRecords = 4
+			shareFetch(t, server, 1, open)
+			shareAcknowledge(t, server, "workers", "ana", 1, of(orders, 0, one(0, 0, ackAccept)))
+
+			breakJournal(server.shares.journal)
+			answer := shareAcknowledge(t, server, "workers", "ana", 2, of(orders, 0, one(1, 1, ackAccept)), of(orders, 1))
+			if answer.errorCode != errorNone || answer.errorOf(t, orders, 0) != errorKafkaStorage || answer.errorOf(t, orders, 1) != errorNone {
+				t.Errorf("acknowledging: %+v, want error %d for partition 0", answer, errorKafkaStorage)
+			}
+
+			// From now on it is the same for every request, of every consumer.
+			// Nothing is locked for nobody in vain.
+			for epoch := int32(3); epoch <= 20; epoch++ {
+				if epoch%2 == 0 {
+					if code := shareAcknowledge(t, server, "workers", "ana", epoch, of(orders, 0, one(2, 2, ackAccept))).errorOf(t, orders, 0); code != errorKafkaStorage {
+						t.Fatalf("ShareAcknowledge %d: error %d, want %d", epoch, code, errorKafkaStorage)
+					}
+					continue
+				}
+				answer := shareFetch(t, server, 1, shareFetchFor("workers", "ana", epoch, of(orders, 1), of(orders, 0, one(3, 3, ackAccept))))
+				if answer.errorCode != errorKafkaStorage || answer.errorMessage == "" || len(answer.partitions) != 0 {
+					t.Fatalf("ShareFetch %d: error %d (%q) and %d partitions; want error %d, a message and no partitions",
+						epoch, answer.errorCode, answer.errorMessage, len(answer.partitions), errorKafkaStorage)
+				}
+			}
+			if answer := shareFetch(t, server, 2, shareFetchFor("workers", "bo", 0, of(orders, 1))); answer.errorCode != errorKafkaStorage {
+				t.Errorf("another consumer: error %d, want %d", answer.errorCode, errorKafkaStorage)
+			}
+			if got := stateOf(server, "workers", orders, 1); got != "0|" {
+				t.Errorf("partition 1 is %q, want it untouched", got)
+			}
+			if logged := lines.String(); strings.Count(logged, "writing failed") != 1 || strings.Contains(logged, "giving up") {
+				t.Errorf("the broker logged %q, want one line about the failure", logged)
+			}
+
+			// The broker is started again, on a disk that works.
+			server = openTestServer(t, server.topics.dir)
+			orders, _ = server.topics.get("orders")
+			got := stateOf(server, "workers", orders, 0)
+			if what == "a write fails" && got != "1|..." {
+				t.Errorf("after the restart the partition is %q, want %q", got, "1|...")
+			}
+			// After a failed sync, what was written may be there or not. Here
+			// it is: only the sync was a pretended one.
+			if what == "a sync fails" && got != "2|.." {
+				t.Errorf("after the restart the partition is %q, want %q", got, "2|..")
+			}
+			expectLocked(t, shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 1))), orders, 1, lockedRange{first: 0, last: 2, deliveries: 1})
+		})
+	}
+}
+
+// One wait for the disk is for all the partitions of a request, and so is the
+// bad news if it fails. A partition that was refused keeps its own error.
+func TestAFailedSyncIsToldForEveryPartition(t *testing.T) {
+	captureLog(t)
+	server, orders := serverWithOrders(t, 3)
+	produceTo(t, server, "orders", 1, 3)
+	produceTo(t, server, "orders", 2, 3)
+	shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0), of(orders, 1), of(orders, 2)))
+
+	server.shares.journal.syncWrites = true
+	server.shares.journal.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+	answer := shareAcknowledge(t, server, "workers", "ana", 1,
+		of(orders, 0, one(0, 2, ackAccept)), of(orders, 1, one(7, 7, ackAccept)), of(orders, 2, one(0, 0, ackRelease)))
+	for index, want := range []int16{errorKafkaStorage, errorInvalidRecordState, errorKafkaStorage} {
+		if code := answer.errorOf(t, orders, int32(index)); code != want {
+			t.Errorf("partition %d: error %d, want %d", index, code, want)
+		}
+	}
+}
+
+// The store itself says so too when it could not write something down.
+func TestTheShareStoreReportsAFailedWrite(t *testing.T) {
+	captureLog(t)
+	ts := newTestShares(t)
+	p0 := ts.partition("orders", 0)
+	ts.fill(p0, 3)
+	ts.handOut("g", "a", []topicPartition{p0}, 3, maxFetchBytes)
+	ts.journal.file.Close()
+	for range 2 {
+		if code := ts.acknowledge("g", "a", p0, []acknowledgement{one(0, 0, ackAccept)}); code != errorKafkaStorage {
+			t.Errorf("acknowledging: error %d, want %d", code, errorKafkaStorage)
+		}
+	}
+	if _, _, err := ts.shareStore.handOut("g", "a", []topicPartition{p0}, 3, maxFetchBytes); err == nil {
+		t.Error("handing out: no error")
+	}
+}
+
+// The hand-out itself can be the first write that fails. The consumer gets
+// nothing then, so after a restart these messages count as never handed out.
+func TestAHandOutThatCannotBeWrittenDown(t *testing.T) {
+	captureLog(t)
+	server, orders := serverWithOrders(t, 3)
+	server.shares.journal.file.Close()
+
+	answer := shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0)))
+	if answer.errorCode != errorKafkaStorage || answer.errorMessage == "" || len(answer.partitions) != 0 {
+		t.Errorf("error %d (%q) and %d partitions; want error %d, a message and no partitions",
+			answer.errorCode, answer.errorMessage, len(answer.partitions), errorKafkaStorage)
+	}
+
+	server = openTestServer(t, server.topics.dir)
+	orders, _ = server.topics.get("orders")
+	expectLocked(t, shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0))), orders, 0, lockedRange{first: 0, last: 2, deliveries: 1})
+}
+
+// A real client asks again as soon as it has an answer, also if the answer
+// was an error. So a consumer that is willing to wait is told after that
+// time, and not thousands of times a second.
+func TestAConsumerWaitsForTheNewsThatTheJournalIsBroken(t *testing.T) {
+	captureLog(t)
+	server, orders := serverWithOrders(t, 3)
+	server.shares.journal.file.Close()
+
+	request := shareFetchFor("workers", "ana", 0, of(orders, 0))
+	request.maxWaitMs = 300
+	done := shareFetchLater(server, 1, request)
+	expectStillWaiting(t, done)
+	produceTo(t, server, "orders", 0, 1) // new messages change nothing
+	expectStillWaiting(t, done)
+
+	result := <-done
+	if result.took < 300*time.Millisecond || result.took > 5*time.Second {
+		t.Errorf("the answer came after %v, want 300ms", result.took)
+	}
+	if answer := decodeShareFetch(t, result.response); answer.errorCode != errorKafkaStorage {
+		t.Errorf("error %d, want %d", answer.errorCode, errorKafkaStorage)
+	}
+
+	// A consumer that does not want to wait does not have to.
+	request.epoch, request.maxWaitMs = 1, 0
+	if answer := shareFetch(t, server, 1, request); answer.errorCode != errorKafkaStorage {
+		t.Errorf("error %d, want %d", answer.errorCode, errorKafkaStorage)
 	}
 }
 

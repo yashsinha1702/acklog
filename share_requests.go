@@ -87,7 +87,11 @@ func (s *Server) findPartition(id topicID, index int32) (topicPartition, int16) 
 // takeInAcknowledgements takes in what a request says became of messages,
 // partition by partition, and notes for each partition how that went. The
 // partitions have to be looked up already.
+//
+// When it returns, the disk has everything that was taken in, so the consumer
+// can be told.
 func (s *Server) takeInAcknowledgements(group, memberID string, partitions []*requestedPartition) {
+	var taken []*requestedPartition
 	for _, p := range partitions {
 		switch {
 		case len(p.acks) == 0:
@@ -96,6 +100,19 @@ func (s *Server) takeInAcknowledgements(group, memberID string, partitions []*re
 			p.ackErrorCode = p.errorCode // the partition does not exist
 		default:
 			p.ackErrorCode = s.shares.acknowledge(group, memberID, p.at, p.acks)
+			if p.ackErrorCode == errorNone {
+				taken = append(taken, p)
+			}
+		}
+	}
+
+	// One wait for the disk is enough for all the partitions of the request.
+	if len(taken) == 0 {
+		return
+	}
+	if err := s.shares.journal.makeSafe(); err != nil {
+		for _, p := range taken {
+			p.ackErrorCode = errorKafkaStorage
 		}
 	}
 }
