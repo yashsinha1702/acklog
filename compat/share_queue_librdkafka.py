@@ -7,13 +7,14 @@ librdkafka's share consumer, through the confluent-kafka package.
     python share_queue_librdkafka.py 127.0.0.1:9092 3    also checks that a lock runs out
 
 A message stays locked for its consumer for 30 seconds, which is long to wait
-for. The last check is only made when the broker was started with a shorter
+for. The last checks are only made when the broker was started with a shorter
 time, like `acklog -lock-time 3s`, and that number of seconds is given here.
 
-A share consumer acknowledges the messages of one poll with its next poll.
-What it has not acknowledged when it closes, it cannot hand in yet: the
-request for that is not built. So every consumer here polls until nothing
-more comes before it closes.
+A share consumer acknowledges the messages of one poll with its next poll, or
+when its program calls commit_sync or commit_async. Closing is not
+acknowledging: what a consumer still holds when it closes goes back to the
+group, and is handed out again. So a consumer here that is done with its
+messages polls until nothing more comes, or commits, before it closes.
 """
 import collections
 import logging
@@ -30,8 +31,7 @@ address = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1:9092"
 run = int(time.time() * 1000)  # new names on every run
 failed = False
 
-# librdkafka logs that its share consumer is a preview, and that it cannot
-# hand in acknowledgements when it closes. Neither is news here.
+# librdkafka logs that its share consumer is a preview, which is not news here.
 quiet = logging.getLogger("share consumer")
 quiet.addHandler(logging.NullHandler())
 quiet.propagate = False
@@ -187,6 +187,94 @@ try:
           "a message that is given back every time comes five times, and then the broker gives up on it")
     check(refused == [], "the broker took every acknowledgement")
 
+    # ---- consumers that close ----
+    # A consumer closes without a word about its last messages. They are not
+    # lost and not done: the other consumer of the group gets them at once.
+    topic = new_topic("close", 1, 5)
+    group = f"compat-queue-close-{run}"
+    consumer = share_consumer(group, topic)
+    taken = []
+    while not taken:
+        taken = poll(consumer)
+    other = share_consumer(group, topic)
+    nothing = poll(other) + poll(other)  # the other one has joined, and gets nothing
+
+    closing = time.time()
+    consumer.close()
+    back = []
+    while len(back) < len(taken) and time.time() - closing < 10:
+        back += poll(other, 0.2)
+    took = time.time() - closing
+    check(len(taken) == 5 and nothing == [] and sorted(back) == [(0, o, 2) for o in range(5)] and took < 1,
+          f"a consumer closes without a word about its 5 messages: they go to the other one at once ({took:.2f} seconds)")
+    poll_until_quiet(other)
+    other.close()
+
+    # The same, but after every poll the program says that it is done with
+    # those messages, and waits for the broker's answer.
+    topic = new_topic("commit", 3, 30)
+    group = f"compat-queue-commit-{run}"
+    consumer = share_consumer(group, topic, **{"max.poll.records": 7})
+    taken, answers = [], []
+    while len(taken) < 30:
+        batch = poll(consumer)
+        taken += batch
+        if batch:
+            answers.append(consumer.commit_sync())  # partition -> what went wrong, or None
+    consumer.close()
+    consumer = share_consumer(group, topic)
+    again = poll_until_quiet(consumer)
+    consumer.close()
+    check(len(taken) == 30 and len(answers) > 1 and all(a and set(a.values()) == {None} for a in answers) and again == [],
+          f"a consumer says with commit_sync after each of its {len(answers)} polls that the messages are processed, "
+          "and closes: the next one gets nothing")
+
+    # commit_async does not wait for the broker. The answer comes to a callback.
+    topic = new_topic("async", 1, 5)
+    group = f"compat-queue-async-{run}"
+    consumer = share_consumer(group, topic)
+    answers = []  # (the offsets that were acknowledged, what went wrong or None)
+    consumer.set_acknowledgement_commit_callback(
+        lambda offsets, error: answers.append((sorted(o for each in offsets.values() for o in each), error)))
+    taken = []
+    while not taken:
+        taken = poll(consumer)
+    consumer.commit_async()
+    waiting_since = time.time()
+    while not answers and time.time() - waiting_since < 10:
+        poll(consumer, 0.1)  # callbacks are called from poll
+    consumer.close()
+    consumer = share_consumer(group, topic)
+    again = poll_until_quiet(consumer)
+    consumer.close()
+    check(len(taken) == 5 and answers[:1] == [([0, 1, 2, 3, 4], None)] and again == [],
+          "commit_async: the broker's answer for the 5 messages comes to the callback, and the next consumer gets nothing")
+
+    # A consumer that says what became of each message has said it for five
+    # of its six when it closes. That goes to the broker with the closing.
+    topic = new_topic("last", 1, 6)
+    group = f"compat-queue-last-{run}"
+    consumer = ShareConsumer({"bootstrap.servers": address, "group.id": group, "logger": quiet,
+                              "share.acknowledgement.mode": "explicit"})
+    consumer.subscribe([topic])
+    taken = []
+    while not taken:
+        taken = [m for m in consumer.poll(0.5) or [] if not m.error()]
+    for message in taken:
+        if message.offset() <= 2:
+            consumer.acknowledge(message, AcknowledgeType.ACCEPT)
+        elif message.offset() == 3:
+            consumer.acknowledge(message, AcknowledgeType.RELEASE)
+        elif message.offset() == 4:
+            consumer.acknowledge(message, AcknowledgeType.REJECT)
+    consumer.close()  # nothing was said about offset 5
+    consumer = share_consumer(group, topic)
+    left = poll_until_quiet(consumer)
+    consumer.close()
+    check(len(taken) == 6 and sorted(left) == [(0, 3, 2), (0, 5, 2)],
+          "a consumer closes after accepting 3 messages, giving 1 back and rejecting 1: "
+          "the next one gets the one given back and the one not mentioned")
+
     # ---- a consumer that dies ----
     topic = new_topic("crash", 1, 10)
     group = f"compat-queue-crash-{run}"
@@ -238,6 +326,22 @@ try:
         poll_until_quiet(fast)
         slow.close()
         fast.close()
+
+        # With commit_sync the program is told so at once.
+        topic = new_topic("late", 1, 5)
+        group = f"compat-queue-late-{run}"
+        late = share_consumer(group, topic)
+        taken = []
+        while not taken:
+            taken = poll(late)
+        time.sleep(lock_seconds + 1)
+        answer = late.commit_sync()  # partition -> what went wrong, or None
+        codes = [error.args[0].code() if error else None for error in answer.values()]
+        again = poll_until_quiet(late)
+        late.close()
+        check(len(taken) == 5 and codes == [121] and sorted(again) == [(0, o, 2) for o in range(5)],
+              "a consumer commits after the lock time: commit_sync says that the messages are no longer its to "
+              "acknowledge, and it is handed them again")
 except Exception as error:
     print("FAILED", repr(error))
     failed = True

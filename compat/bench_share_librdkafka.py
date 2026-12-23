@@ -30,8 +30,7 @@ value = b"x" * 100  # every message is 100 bytes
 total = 200_000
 failed = False
 
-# librdkafka logs that its share consumer is a preview, and that it cannot
-# hand in acknowledgements when it closes. Neither is news here.
+# librdkafka logs that its share consumer is a preview, which is not news here.
 quiet = logging.getLogger("share consumer")
 quiet.addHandler(logging.NullHandler())
 quiet.propagate = False
@@ -86,7 +85,7 @@ def read_as_a_queue(topic, at_a_time):
         count += len(messages)
         offsets.update(m.offset() for m in messages)
     seconds = time.perf_counter() - first
-    consumer.poll(1.0)  # acknowledges the last messages
+    consumer.commit_sync()  # the last messages are processed too
     consumer.close()
     return count / seconds, count == total and len(offsets) == total
 

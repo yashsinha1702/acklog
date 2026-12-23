@@ -49,9 +49,8 @@ try:
     admin = AdminClient({"bootstrap.servers": address})
     admin.create_topics([NewTopic(topic, num_partitions=3, replication_factor=1)])[topic].result(timeout=10)
 
-    # librdkafka logs that its share consumer is a preview, that it cannot
-    # hand in acknowledgements when it closes, and that it was turned away.
-    # None of that is news here, so the logger keeps it off the screen.
+    # librdkafka logs that its share consumer is a preview, and that it was
+    # turned away. Neither is news here, so the logger keeps it off the screen.
     quiet = logging.getLogger("share consumer")
     quiet.addHandler(logging.NullHandler())
     quiet.propagate = False
