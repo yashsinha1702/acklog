@@ -280,7 +280,7 @@ func TestOldOffsetEntriesAreDroppedWhileRunning(t *testing.T) {
 	store := openOffsets(t, path)
 	commitOffset(t, store, "billing", 1, 500)
 	oneEntry := fileSize(t, path)
-	store.journal.tidyAbove = 10 * oneEntry
+	store.state.tidyAbove = 10 * oneEntry
 
 	for offset := int64(0); offset < 100; offset++ {
 		commitOffset(t, store, "billing", 0, offset)
@@ -309,7 +309,7 @@ func TestACommitWaitsForTheDisk(t *testing.T) {
 	}
 	t.Cleanup(store.close)
 	syncs := 0
-	store.journal.waitForDisk = func(*os.File) error {
+	store.state.waitForDisk = func(*os.File) error {
 		syncs++
 		return nil
 	}
@@ -329,7 +329,7 @@ func TestACommitWaitsForTheDisk(t *testing.T) {
 		t.Errorf("a commit of nothing: %v, and %d syncs, want none", err, syncs-2)
 	}
 
-	store.journal.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+	store.state.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
 	if err := store.commit("billing", three); err == nil {
 		t.Error("a commit that the disk did not confirm was reported as stored")
 	}
@@ -341,7 +341,7 @@ func TestOffsetStoreStopsTakingCommitsAfterAFailure(t *testing.T) {
 	store := openOffsets(t, filepath.Join(t.TempDir(), offsetsFileName))
 	commitOffset(t, store, "billing", 0, 10)
 
-	store.journal.file.Close() // from now on every write fails
+	store.state.file.Close() // from now on every write fails
 	failing := offsetCommit{topic: "orders", partition: 0, committedOffset: committedOffset{offset: 11}}
 	if err := store.commit("billing", []offsetCommit{failing}); err == nil {
 		t.Fatalf("a commit to a closed file was reported as stored")
@@ -356,11 +356,11 @@ func TestOffsetStoreStopsTakingCommitsAfterAFailure(t *testing.T) {
 
 	// Even when the disk works again, the store stays shut until a restart:
 	// after a failed write nobody knows what the end of the file looks like.
-	file, err := os.OpenFile(store.journal.path, os.O_RDWR, 0o644)
+	file, err := os.OpenFile(store.state.path, os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatalf("opening the file again: %v", err)
 	}
-	store.journal.file = file
+	store.state.file = file
 	if err := store.commit("billing", []offsetCommit{failing}); err == nil {
 		t.Errorf("a commit was stored after an earlier one had failed")
 	}

@@ -135,7 +135,7 @@ func TestAShareEntryWithTooFewFieldsIsNotTakenIn(t *testing.T) {
 
 // Old brokers have left data folders without this file. Their share groups
 // were forgotten in every restart anyway, so they start from the beginning.
-func TestADataFolderWithoutAShareJournal(t *testing.T) {
+func TestADataFolderWithoutAShareStateFile(t *testing.T) {
 	ts := newTestShares(t)
 	p0 := ts.partition("orders", 0)
 	ts.fill(p0, 3)
@@ -275,8 +275,8 @@ func TestATopicThatIsAwayForAWhile(t *testing.T) {
 	for _, at := range others() {
 		ts.expectPicture("g", at, "0|.....")
 	}
-	// The broker works, and starts its journal again in the meantime.
-	ts.journal.tidyAbove = 1
+	// The broker works, and starts its state file again in the meantime.
+	ts.state.tidyAbove = 1
 	for offset := int64(0); offset < 5; offset++ {
 		for _, at := range others() {
 			ts.expectHandedOut("g", "a", at, 1, lockedRange{first: offset, last: offset, deliveries: 2})
@@ -426,31 +426,31 @@ func TestWhatIsCutOffAtTheStartIsMadeSafe(t *testing.T) {
 		t.Fatalf("opening the share store: %v", err)
 	}
 	defer store.close()
-	if j := store.journal; j.written == 0 || j.safe != j.written {
+	if j := store.state; j.written == 0 || j.safe != j.written {
 		t.Errorf("after the start %d writes were made and %d are safe, want at least one, and all of them safe", j.written, j.safe)
 	}
 }
 
 // ---- what is written when ----
 
-func TestWhatIsWrittenIntoTheShareJournalAndWhen(t *testing.T) {
+func TestWhatIsWrittenIntoTheShareStateFileAndWhen(t *testing.T) {
 	ts := newTestShares(t)
-	ts.journal.syncWrites = true
+	ts.state.syncWrites = true
 	syncs := 0
-	ts.journal.waitForDisk = func(*os.File) error {
+	ts.state.waitForDisk = func(*os.File) error {
 		syncs++
 		return nil
 	}
-	written := ts.journal.written
+	written := ts.state.written
 	expect := func(what string, writes int64) {
 		t.Helper()
-		if got := ts.journal.written - written; got != writes {
+		if got := ts.state.written - written; got != writes {
 			t.Errorf("%s: %d writes, want %d", what, got, writes)
 		}
 		if syncs != 0 {
 			t.Errorf("%s: the store waited for the disk while everyone else has to wait for the store", what)
 		}
-		written, syncs = ts.journal.written, 0
+		written, syncs = ts.state.written, 0
 	}
 
 	p0, p1, p2 := ts.partition("orders", 0), ts.partition("orders", 1), ts.partition("orders", 2)
@@ -488,7 +488,7 @@ func TestWhatIsWrittenIntoTheShareJournalAndWhen(t *testing.T) {
 	ts.connectionClosed(2)
 	expect("a connection that ends", 0)
 	ts.handOut("g", "c", all, 100, maxFetchBytes)
-	written = ts.journal.written
+	written = ts.state.written
 	ts.advance(shareLockTime)
 	if code := ts.acknowledge("g", "c", p0, []acknowledgement{one(4, 4, ackAccept)}); code != errorInvalidRecordState {
 		t.Errorf("acknowledging too late: error %d", code)
@@ -499,11 +499,11 @@ func TestWhatIsWrittenIntoTheShareJournalAndWhen(t *testing.T) {
 	again.expectHandedOut("g", "d", p0, 1, lockedRange{first: 4, last: 4, deliveries: 4})
 }
 
-// The journal is started again when it has grown long. That may not change
+// The state file is started again when it has grown long. That may not change
 // what the next broker finds in it.
-func TestTheShareJournalIsStartedAgainWhileItIsUsed(t *testing.T) {
+func TestTheShareStateFileIsStartedAgainWhileItIsUsed(t *testing.T) {
 	ts := newTestShares(t)
-	ts.journal.tidyAbove = 500
+	ts.state.tidyAbove = 500
 	p0, p1 := ts.partition("orders", 0), ts.partition("orders", 1)
 	ts.fill(p0, 300)
 	ts.fill(p1, 300)
@@ -524,25 +524,25 @@ func TestTheShareJournalIsStartedAgainWhileItIsUsed(t *testing.T) {
 		}
 		again := ts.ifRestarted()
 		if len(again.partitions) != 2 {
-			t.Fatalf("the journal has %d partitions, want the 2 that messages were handed out from", len(again.partitions))
+			t.Fatalf("the state file has %d partitions, want the 2 that messages were handed out from", len(again.partitions))
 		}
 		again.expectPicture("g", p0, strings.ReplaceAll(ts.picture("g", p0), "a", "."))
 		again.expectPicture("g", p1, strings.ReplaceAll(ts.picture("g", p1), "a", "."))
 	}
 	if startedAgain < 10 {
-		t.Errorf("the journal was started again %d times, too few for this test to mean much", startedAgain)
+		t.Errorf("the state file was started again %d times, too few for this test to mean much", startedAgain)
 	}
 }
 
 // ---- telling the consumer ----
 
-// blockTheDisk makes every sync of the share journal wait for the test. It
+// blockTheDisk makes every sync of the share state file wait for the test. It
 // says on the first channel that a sync has begun, and ends when something
 // comes in on the second.
 func blockTheDisk(server *Server) (begins, mayFinish chan bool) {
 	begins, mayFinish = make(chan bool), make(chan bool)
-	server.shares.journal.syncWrites = true
-	server.shares.journal.waitForDisk = func(*os.File) error {
+	server.shares.state.syncWrites = true
+	server.shares.state.waitForDisk = func(*os.File) error {
 		begins <- true
 		<-mayFinish
 		return nil
@@ -619,8 +619,8 @@ func TestAllPartitionsOfARequestShareOneSync(t *testing.T) {
 	produceTo(t, server, "orders", 1, 3)
 	produceTo(t, server, "orders", 2, 3)
 	syncs := 0
-	server.shares.journal.syncWrites = true
-	server.shares.journal.waitForDisk = func(*os.File) error {
+	server.shares.state.syncWrites = true
+	server.shares.state.waitForDisk = func(*os.File) error {
 		syncs++
 		return nil
 	}
@@ -642,8 +642,8 @@ func TestConsumersShareSyncs(t *testing.T) {
 	const consumers = 30
 	server, orders := serverWithOrders(t, consumers)
 	var syncs atomic.Int64
-	server.shares.journal.syncWrites = true
-	server.shares.journal.waitForDisk = func(*os.File) error {
+	server.shares.state.syncWrites = true
+	server.shares.state.waitForDisk = func(*os.File) error {
 		time.Sleep(20 * time.Millisecond)
 		syncs.Add(1)
 		return nil
@@ -676,18 +676,18 @@ func TestConsumersShareSyncs(t *testing.T) {
 
 // ---- when the disk fails ----
 
-// If the journal cannot be written, a consumer hears that its messages were
+// If the state file cannot be written, a consumer hears that its messages were
 // not taken in, and no more messages are handed out until the broker is
 // started again. What was stored before is still there then.
-func TestShareGroupsStopWhenTheJournalCannotBeWritten(t *testing.T) {
-	failures := map[string]func(j *journal){
-		"a write fails": func(j *journal) { j.file.Close() },
-		"a sync fails": func(j *journal) {
+func TestShareGroupsStopWhenTheStateFileCannotBeWritten(t *testing.T) {
+	failures := map[string]func(j *stateFile){
+		"a write fails": func(j *stateFile) { j.file.Close() },
+		"a sync fails": func(j *stateFile) {
 			j.syncWrites = true
 			j.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
 		},
 	}
-	for what, breakJournal := range failures {
+	for what, breakStateFile := range failures {
 		t.Run(what, func(t *testing.T) {
 			lines := captureLog(t)
 			server, orders := serverWithOrders(t, 6)
@@ -697,7 +697,7 @@ func TestShareGroupsStopWhenTheJournalCannotBeWritten(t *testing.T) {
 			shareFetch(t, server, 1, open)
 			shareAcknowledge(t, server, "workers", "ana", 1, of(orders, 0, one(0, 0, ackAccept)))
 
-			breakJournal(server.shares.journal)
+			breakStateFile(server.shares.state)
 			answer := shareAcknowledge(t, server, "workers", "ana", 2, of(orders, 0, one(1, 1, ackAccept)), of(orders, 1))
 			if answer.errorCode != errorNone || answer.errorOf(t, orders, 0) != errorKafkaStorage || answer.errorOf(t, orders, 1) != errorNone {
 				t.Errorf("acknowledging: %+v, want error %d for partition 0", answer, errorKafkaStorage)
@@ -754,8 +754,8 @@ func TestAFailedSyncIsToldForEveryPartition(t *testing.T) {
 	produceTo(t, server, "orders", 2, 3)
 	shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0), of(orders, 1), of(orders, 2)))
 
-	server.shares.journal.syncWrites = true
-	server.shares.journal.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+	server.shares.state.syncWrites = true
+	server.shares.state.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
 	answer := shareAcknowledge(t, server, "workers", "ana", 1,
 		of(orders, 0, one(0, 2, ackAccept)), of(orders, 1, one(7, 7, ackAccept)), of(orders, 2, one(0, 0, ackRelease)))
 	for index, want := range []int16{errorKafkaStorage, errorInvalidRecordState, errorKafkaStorage} {
@@ -772,7 +772,7 @@ func TestTheShareStoreReportsAFailedWrite(t *testing.T) {
 	p0 := ts.partition("orders", 0)
 	ts.fill(p0, 3)
 	ts.handOut("g", "a", []topicPartition{p0}, 3, maxFetchBytes)
-	ts.journal.file.Close()
+	ts.state.file.Close()
 	for range 2 {
 		if code := ts.acknowledge("g", "a", p0, []acknowledgement{one(0, 0, ackAccept)}); code != errorKafkaStorage {
 			t.Errorf("acknowledging: error %d, want %d", code, errorKafkaStorage)
@@ -788,7 +788,7 @@ func TestTheShareStoreReportsAFailedWrite(t *testing.T) {
 func TestAHandOutThatCannotBeWrittenDown(t *testing.T) {
 	captureLog(t)
 	server, orders := serverWithOrders(t, 3)
-	server.shares.journal.file.Close()
+	server.shares.state.file.Close()
 
 	answer := shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0)))
 	if answer.errorCode != errorKafkaStorage || answer.errorMessage == "" || len(answer.partitions) != 0 {
@@ -804,10 +804,10 @@ func TestAHandOutThatCannotBeWrittenDown(t *testing.T) {
 // A real client asks again as soon as it has an answer, also if the answer
 // was an error. So a consumer that is willing to wait is told after that
 // time, and not thousands of times a second.
-func TestAConsumerWaitsForTheNewsThatTheJournalIsBroken(t *testing.T) {
+func TestAConsumerWaitsForTheNewsThatTheStateFileIsBroken(t *testing.T) {
 	captureLog(t)
 	server, orders := serverWithOrders(t, 3)
-	server.shares.journal.file.Close()
+	server.shares.state.file.Close()
 
 	request := shareFetchFor("workers", "ana", 0, of(orders, 0))
 	request.maxWaitMs = 300
@@ -889,7 +889,7 @@ type messageBook struct {
 }
 
 // Three consumers work through two partitions, and the broker keeps crashing.
-// Sometimes the power goes too, and then the end of the journal that the disk
+// Sometimes the power goes too, and then the end of the state file that the disk
 // had not confirmed yet may be gone, or a part of it. The test keeps its own
 // books, and holds the broker to its promises:
 //
@@ -907,7 +907,7 @@ func TestAShareGroupKeepsItsPromisesThroughCrashes(t *testing.T) {
 			t.Fatalf("this was game %d", seed)
 		}
 	}
-	for _, what := range []string{"crash", "power cut", "power cut that lost something", "finished", "given up", "journal started again"} {
+	for _, what := range []string{"crash", "power cut", "power cut that lost something", "finished", "given up", "state file started again"} {
 		if totals[what] < 10 {
 			t.Errorf("%q came up %d times, too few for this test to mean much", what, totals[what])
 		}
@@ -930,13 +930,13 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 	}
 	members := []string{"a", "b", "c"}
 
-	// Which part of the journal the disk has for sure.
+	// Which part of the state file the disk has for sure.
 	var safeSize, lastSize int64
 	look := func() {
-		j := ts.journal
+		j := ts.state
 		startedAgain := j.size < lastSize
 		if startedAgain {
-			totals["journal started again"]++
+			totals["state file started again"]++
 			safeSize = j.tidySize // the new file was synced, and then an entry was added
 		}
 		if j.safe == j.written {
@@ -966,17 +966,17 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 		t.Cleanup(store.close)
 		ts.shareStore = store
 		ts.now = func() time.Time { return ts.clock }
-		ts.journal.waitForDisk = func(*os.File) error { return nil }
-		ts.journal.tidyAbove = 1500
+		ts.state.waitForDisk = func(*os.File) error { return nil }
+		ts.state.tidyAbove = 1500
 		for i, member := range members {
 			ts.open(connectionID(1+i), "g", member, partitions...)
 		}
-		safeSize, lastSize = ts.journal.size, ts.journal.size
+		safeSize, lastSize = ts.state.size, ts.state.size
 	}
 	begin(nil)
 
 	crash := func(powerCut bool) {
-		contents, err := os.ReadFile(ts.journal.path)
+		contents, err := os.ReadFile(ts.state.path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1064,7 +1064,7 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 			}
 			ts.mustAcknowledge("g", member, at, acks...)
 			if !crashFirst {
-				if err := ts.journal.makeSafe(); err != nil {
+				if err := ts.state.makeSafe(); err != nil {
 					t.Fatal(err)
 				}
 			}

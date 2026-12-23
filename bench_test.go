@@ -190,14 +190,14 @@ func benchmarkShareGroup(b *testing.B, syncWrites bool, consumers int, pretendSy
 	}
 
 	// All of that has to be on the disk before the clock starts. Otherwise the
-	// first syncs of the share journal have to wait for it.
+	// first syncs of the share state file have to wait for it.
 	if err := partition.waitForDisk(); err != nil {
 		b.Fatalf("filling the partition: %v", err)
 	}
 
 	// Count the disk syncs. For the slow disk, wait instead of syncing.
 	var syncs atomic.Int64
-	server.shares.journal.waitForDisk = func(file *os.File) error {
+	server.shares.state.waitForDisk = func(file *os.File) error {
 		syncs.Add(1)
 		if pretendSyncTakes > 0 {
 			time.Sleep(pretendSyncTakes)

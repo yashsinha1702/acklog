@@ -20,7 +20,7 @@ import (
 //
 // A topic name cannot contain "~", so the file cannot be taken for a topic.
 //
-// The file is a journal (see journal.go). A commit adds one entry for every
+// The file is a state file (see state_file.go). A commit adds one entry for every
 // partition. The fields of an entry:
 //
 //	bytes  what
@@ -62,7 +62,7 @@ type offsetCommit struct {
 type offsetStore struct {
 	mu      sync.Mutex
 	offsets map[committedPartition]committedOffset
-	journal *journal // the same offsets, on disk
+	state   *stateFile // the same offsets, on disk
 }
 
 // openOffsetStore loads the committed offsets from the file at path. The file
@@ -70,15 +70,15 @@ type offsetStore struct {
 func openOffsetStore(path string, syncWrites bool) (*offsetStore, error) {
 	s := &offsetStore{offsets: make(map[committedPartition]committedOffset)}
 
-	j, err := openJournal(path, syncWrites, s.load, s.everything)
+	f, err := openStateFile(path, syncWrites, s.load, s.everything)
 	if err != nil {
 		return nil, err
 	}
-	s.journal = j
+	s.state = f
 	return s, nil
 }
 
-// load takes in one entry of the journal.
+// load takes in one entry of the state file.
 func (s *offsetStore) load(fields *reader) {
 	key, value := readOffset(fields)
 	if fields.err == nil {
@@ -86,7 +86,7 @@ func (s *offsetStore) load(fields *reader) {
 	}
 }
 
-// everything returns a journal entry for every offset there is.
+// everything returns a state file entry for every offset there is.
 func (s *offsetStore) everything() []byte {
 	var entries []byte
 	for key, value := range s.offsets {
@@ -115,10 +115,10 @@ func (s *offsetStore) commit(group string, commits []offsetCommit) error {
 		key := committedPartition{group: group, topic: c.topic, partition: c.partition}
 		entries = append(entries, encodeOffset(key, c.committedOffset)...)
 	}
-	if err := s.journal.add(entries); err != nil {
+	if err := s.state.add(entries); err != nil {
 		return err
 	}
-	if err := s.journal.makeSafe(); err != nil {
+	if err := s.state.makeSafe(); err != nil {
 		return err
 	}
 
@@ -160,10 +160,10 @@ func (s *offsetStore) all(group string) []offsetCommit {
 }
 
 func (s *offsetStore) close() {
-	s.journal.close()
+	s.state.close()
 }
 
-// encodeOffset builds the journal entry for a committed offset.
+// encodeOffset builds the state file entry for a committed offset.
 func encodeOffset(key committedPartition, value committedOffset) []byte {
 	var fields writer
 	fields.string(key.group)
@@ -174,7 +174,7 @@ func encodeOffset(key committedPartition, value committedOffset) []byte {
 	return encodeEntry(fields.buf)
 }
 
-// readOffset reads the fields of a journal entry.
+// readOffset reads the fields of a state file entry.
 func readOffset(fields *reader) (committedPartition, committedOffset) {
 	key := committedPartition{group: fields.string(), topic: fields.string(), partition: fields.int32()}
 	value := committedOffset{offset: fields.int64(), metadata: fields.string()}

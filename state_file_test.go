@@ -19,22 +19,22 @@ import (
 
 // ---- helpers ----
 
-// notebook is a journal's owner for tests. It remembers one number for every
-// name, and writes every change into its journal.
+// notebook is a state file's owner for tests. It remembers one number for every
+// name, and writes every change into its state file.
 type notebook struct {
 	mu      sync.Mutex
 	numbers map[string]int64
-	journal *journal
+	state   *stateFile
 }
 
 func openNotebook(t *testing.T, path string, syncWrites bool) *notebook {
 	t.Helper()
 	n := &notebook{numbers: make(map[string]int64)}
-	j, err := openJournal(path, syncWrites, n.load, n.everything)
+	j, err := openStateFile(path, syncWrites, n.load, n.everything)
 	if err != nil {
-		t.Fatalf("opening the journal: %v", err)
+		t.Fatalf("opening the state file: %v", err)
 	}
-	n.journal = j
+	n.state = j
 	t.Cleanup(j.close)
 	return n
 }
@@ -59,7 +59,7 @@ func (n *notebook) set(name string, number int64) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.numbers[name] = number
-	return n.journal.add(note(name, number))
+	return n.state.add(note(name, number))
 }
 
 func (n *notebook) mustSet(t *testing.T, name string, number int64) {
@@ -69,7 +69,7 @@ func (n *notebook) mustSet(t *testing.T, name string, number int64) {
 	}
 }
 
-// note builds the journal entry for one number.
+// note builds the state file entry for one number.
 func note(name string, number int64) []byte {
 	var fields writer
 	fields.string(name)
@@ -85,19 +85,19 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return &lines
 }
 
-func journalPath(t *testing.T) string {
+func stateFilePath(t *testing.T) string {
 	t.Helper()
-	return filepath.Join(t.TempDir(), "~journal")
+	return filepath.Join(t.TempDir(), "~state file")
 }
 
-// expectNumbers opens the journal at path, like a broker that has just been
+// expectNumbers opens the state file at path, like a broker that has just been
 // started, and checks what is in it.
 func expectNumbers(t *testing.T, path string, want map[string]int64) {
 	t.Helper()
 	n := openNotebook(t, path, false)
-	defer n.journal.close()
+	defer n.state.close()
 	if !reflect.DeepEqual(n.numbers, want) {
-		t.Errorf("the journal holds %v, want %v", n.numbers, want)
+		t.Errorf("the state file holds %v, want %v", n.numbers, want)
 	}
 }
 
@@ -105,7 +105,7 @@ func expectNumbers(t *testing.T, path string, want map[string]int64) {
 
 // The layout of an entry, byte by byte. The files of an older broker have to
 // stay readable, so this may not change.
-func TestJournalEntryBytes(t *testing.T) {
+func TestStateFileEntryBytes(t *testing.T) {
 	fields := []byte{0, 2, 'h', 'i', 0, 0, 0, 0, 0, 0, 1, 2}
 	checksum := crc32.Checksum(fields, crc32c)
 	want := append([]byte{
@@ -125,7 +125,7 @@ func TestJournalEntryBytes(t *testing.T) {
 	}
 }
 
-func TestWhatIsNotAWholeEntryIsNotRead(t *testing.T) {
+func TestWhatIsNotAWholeStateFileEntryIsNotRead(t *testing.T) {
 	entry := note("a", 7)
 	for length := 0; length < len(entry); length++ {
 		if _, used := decodeEntry(entry[:length]); used != 0 {
@@ -153,36 +153,36 @@ func TestWhatIsNotAWholeEntryIsNotRead(t *testing.T) {
 // ---- opening ----
 
 func TestTheLastEntryAboutAThingCounts(t *testing.T) {
-	path := journalPath(t)
+	path := stateFilePath(t)
 	n := openNotebook(t, path, false)
 	n.mustSet(t, "a", 1)
 	n.mustSet(t, "b", 2)
 	n.mustSet(t, "a", 3)
-	n.journal.close()
+	n.state.close()
 	expectNumbers(t, path, map[string]int64{"a": 3, "b": 2})
 }
 
 // A broker can be stopped at any moment, also in the middle of a write. The
-// journal must be readable however much of the last entry is there, and it
+// state file must be readable however much of the last entry is there, and it
 // must be possible to go on with it.
 func TestAPieceOfAnEntryIsCutOffAtTheStart(t *testing.T) {
 	whole := append(note("a", 1), note("b", 2)...)
 	last := note("a", 3)
 
 	for length := 0; length < len(last); length++ {
-		path := journalPath(t)
+		path := stateFilePath(t)
 		if err := os.WriteFile(path, append(bytes.Clone(whole), last[:length]...), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		n := openNotebook(t, path, false)
 		if want := map[string]int64{"a": 1, "b": 2}; !reflect.DeepEqual(n.numbers, want) {
-			t.Fatalf("with %d bytes of the last entry the journal holds %v, want %v", length, n.numbers, want)
+			t.Fatalf("with %d bytes of the last entry the state file holds %v, want %v", length, n.numbers, want)
 		}
 		if size := fileSize(t, path); size != int64(len(whole)) {
 			t.Fatalf("with %d bytes of the last entry the file is %d bytes after opening, want %d", length, size, len(whole))
 		}
 		n.mustSet(t, "c", 4)
-		n.journal.close()
+		n.state.close()
 		expectNumbers(t, path, map[string]int64{"a": 1, "b": 2, "c": 4})
 	}
 }
@@ -190,7 +190,7 @@ func TestAPieceOfAnEntryIsCutOffAtTheStart(t *testing.T) {
 // An entry can be whole, with the right checksum, and still not be what the
 // owner expects. It is treated like a damaged one.
 func TestAnEntryWithTooFewFieldsIsCutOff(t *testing.T) {
-	path := journalPath(t)
+	path := stateFilePath(t)
 	contents := append(note("a", 1), encodeEntry([]byte{0, 1, 'b', 0, 0})...)
 	contents = append(contents, note("c", 3)...)
 	if err := os.WriteFile(path, contents, 0o644); err != nil {
@@ -205,7 +205,7 @@ func TestAnEntryWithTooFewFieldsIsCutOff(t *testing.T) {
 // A later version of the broker may add fields at the end of an entry. This
 // one leaves them alone.
 func TestAnEntryWithMoreFieldsIsRead(t *testing.T) {
-	path := journalPath(t)
+	path := stateFilePath(t)
 	var fields writer
 	fields.string("a")
 	fields.int64(1)
@@ -218,14 +218,14 @@ func TestAnEntryWithMoreFieldsIsRead(t *testing.T) {
 
 // ---- starting again ----
 
-func TestAJournalIsStartedAgainWhenItIsOpened(t *testing.T) {
-	path := journalPath(t)
+func TestAStateFileIsStartedAgainWhenItIsOpened(t *testing.T) {
+	path := stateFilePath(t)
 	n := openNotebook(t, path, false)
 	for i := int64(1); i <= 100; i++ {
 		n.mustSet(t, "a", i)
 	}
 	n.mustSet(t, "b", 5)
-	n.journal.close()
+	n.state.close()
 
 	expectNumbers(t, path, map[string]int64{"a": 100, "b": 5})
 	if size, want := fileSize(t, path), int64(2*len(note("a", 1))); size != want {
@@ -234,13 +234,13 @@ func TestAJournalIsStartedAgainWhenItIsOpened(t *testing.T) {
 	expectNumbers(t, path, map[string]int64{"a": 100, "b": 5}) // and the new file is a good one
 }
 
-// The journal does not wait for a restart to drop old entries. Whatever the
+// The state file does not wait for a restart to drop old entries. Whatever the
 // moment, the file has the newest state in it.
-func TestAJournalIsStartedAgainWhenItHasGrownLong(t *testing.T) {
-	path := journalPath(t)
+func TestAStateFileIsStartedAgainWhenItHasGrownLong(t *testing.T) {
+	path := stateFilePath(t)
 	n := openNotebook(t, path, false)
 	oneEntry := int64(len(note("a", 1)))
-	n.journal.tidyAbove = 10 * oneEntry
+	n.state.tidyAbove = 10 * oneEntry
 
 	want := make(map[string]int64)
 	longest := int64(0)
@@ -252,7 +252,7 @@ func TestAJournalIsStartedAgainWhenItHasGrownLong(t *testing.T) {
 
 		// Look at the file as it is now, the way a new broker would if this
 		// one were stopped here.
-		copied := journalPath(t)
+		copied := stateFilePath(t)
 		contents, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -271,71 +271,71 @@ func TestAJournalIsStartedAgainWhenItHasGrownLong(t *testing.T) {
 }
 
 // Some owners change what they have in memory only after the entry is safely
-// stored. When the journal is started again by the very same add, the owner
+// stored. When the state file is started again by the very same add, the owner
 // has not made its change yet. The new entry must be in the file all the same.
 func TestStartingAgainKeepsTheEntryThatIsBeingAdded(t *testing.T) {
-	path := journalPath(t)
+	path := stateFilePath(t)
 	n := openNotebook(t, path, false)
-	n.journal.tidyAbove = 1
+	n.state.tidyAbove = 1
 	for i := int64(1); i <= 50; i++ {
-		// Like offsetStore.commit: first the journal, then the memory.
-		if err := n.journal.add(note("a", i)); err != nil {
+		// Like offsetStore.commit: first the state file, then the memory.
+		if err := n.state.add(note("a", i)); err != nil {
 			t.Fatal(err)
 		}
 		n.numbers["a"] = i
 	}
-	n.journal.close()
+	n.state.close()
 	expectNumbers(t, path, map[string]int64{"a": 50})
 }
 
 // The more there is to remember, the longer the file may get before it is
 // started again. Otherwise a broker with a lot to remember would do little
 // else.
-func TestABigJournalIsNotStartedAgainAllTheTime(t *testing.T) {
-	path := journalPath(t)
+func TestABigStateFileIsNotStartedAgainAllTheTime(t *testing.T) {
+	path := stateFilePath(t)
 	n := openNotebook(t, path, false)
-	n.journal.tidyAbove = 1
+	n.state.tidyAbove = 1
 
 	startedAgain := 0
 	lastSize := int64(0)
 	for i := int64(0); i < 5000; i++ {
 		n.mustSet(t, fmt.Sprint("thing ", i%1000), i)
-		if n.journal.size < lastSize {
+		if n.state.size < lastSize {
 			startedAgain++
 		}
-		lastSize = n.journal.size
+		lastSize = n.state.size
 	}
 	if startedAgain == 0 || startedAgain > 10 {
-		t.Errorf("5000 changes to 1000 things started the journal again %d times, want a few", startedAgain)
+		t.Errorf("5000 changes to 1000 things started the state file again %d times, want a few", startedAgain)
 	}
-	n.journal.close()
+	n.state.close()
 	reopened := openNotebook(t, path, false)
 	if len(reopened.numbers) != 1000 || reopened.numbers["thing 999"] != 4999 || reopened.numbers["thing 0"] != 4000 {
-		t.Errorf("after all that the journal holds %d things, thing 999 is %d and thing 0 is %d; want 1000, 4999 and 4000",
+		t.Errorf("after all that the state file holds %d things, thing 999 is %d and thing 0 is %d; want 1000, 4999 and 4000",
 			len(reopened.numbers), reopened.numbers["thing 999"], reopened.numbers["thing 0"])
 	}
 
 	// Opening it has made the file as short as it can be. When it is opened
 	// once more there is nothing to do, and one entry more is no reason to
 	// start it again.
-	reopened.journal.close()
+	reopened.state.close()
 	reopened = openNotebook(t, path, false)
-	reopened.journal.tidyAbove = 1
-	file := reopened.journal.file
+	reopened.state.tidyAbove = 1
+	file := reopened.state.file
 	reopened.mustSet(t, "thing 0", 1)
-	if reopened.journal.file != file {
-		t.Error("the first entry after opening started the journal again")
+	if reopened.state.file != file {
+		t.Error("the first entry after opening started the state file again")
 	}
 }
 
-// If a new file cannot be made, the journal goes on in the old one. It does
+// If a new file cannot be made, the state file goes on in the old one. It does
 // not try again with every single entry.
-func TestAJournalThatCannotBeStartedAgainGoesOn(t *testing.T) {
+func TestAStateFileThatCannotBeStartedAgainGoesOn(t *testing.T) {
 	lines := captureLog(t)
-	path := journalPath(t)
+	path := stateFilePath(t)
 	n := openNotebook(t, path, false)
 	n.mustSet(t, "a", 0)
-	n.journal.tidyAbove = 1
+	n.state.tidyAbove = 1
 
 	// A folder with files in it stands where the new file would go.
 	inTheWay := path + unfinishedSuffix
@@ -343,8 +343,8 @@ func TestAJournalThatCannotBeStartedAgainGoesOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := 0
-	everything := n.journal.everything
-	n.journal.everything = func() []byte {
+	everything := n.state.everything
+	n.state.everything = func() []byte {
 		asked++
 		return everything()
 	}
@@ -369,48 +369,48 @@ func TestAJournalThatCannotBeStartedAgainGoesOn(t *testing.T) {
 	if size := fileSize(t, path); size > int64(100*len(note("a", 1))) {
 		t.Errorf("the file is %d bytes, and it could have been started again", size)
 	}
-	n.journal.close()
+	n.state.close()
 	expectNumbers(t, path, map[string]int64{"a": 3000})
 }
 
 // The disk can be full when a new file is written. Half a file may not take
 // the place of the old one.
-func TestAJournalThatCannotBeStartedAgainBecauseTheDiskIsFull(t *testing.T) {
+func TestAStateFileThatCannotBeStartedAgainBecauseTheDiskIsFull(t *testing.T) {
 	captureLog(t)
 	const fullDisk = "/dev/full" // Linux has a file that no byte can be written to
 	if _, err := os.Stat(fullDisk); err != nil {
 		t.Skip("needs", fullDisk)
 	}
-	path := journalPath(t)
+	path := stateFilePath(t)
 	n := openNotebook(t, path, false)
 	n.mustSet(t, "a", 1)
 	n.mustSet(t, "b", 2)
-	n.journal.tidyAbove = 1
+	n.state.tidyAbove = 1
 	if err := os.Symlink(fullDisk, path+unfinishedSuffix); err != nil {
 		t.Fatal(err)
 	}
 
 	asked := 0
-	everything := n.journal.everything
-	n.journal.everything = func() []byte {
+	everything := n.state.everything
+	n.state.everything = func() []byte {
 		asked++
 		return everything()
 	}
 	n.mustSet(t, "a", 3)
 	if asked != 1 {
-		t.Fatalf("there were %d tries to start the journal again, want 1", asked)
+		t.Fatalf("there were %d tries to start the state file again, want 1", asked)
 	}
-	if err := n.journal.check(); err != nil {
-		t.Errorf("the journal is called broken: %v", err)
+	if err := n.state.check(); err != nil {
+		t.Errorf("the state file is called broken: %v", err)
 	}
-	n.journal.close()
+	n.state.close()
 	expectNumbers(t, path, map[string]int64{"a": 3, "b": 2})
 }
 
 // What was left behind by a broker that stopped while it was starting the
-// journal again is thrown away. The old file still has everything.
-func TestAnUnfinishedNewJournalIsThrownAway(t *testing.T) {
-	path := journalPath(t)
+// state file again is thrown away. The old file still has everything.
+func TestAnUnfinishedNewStateFileIsThrownAway(t *testing.T) {
+	path := stateFilePath(t)
 	if err := os.WriteFile(path, note("a", 1), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -427,10 +427,10 @@ func TestAnUnfinishedNewJournalIsThrownAway(t *testing.T) {
 
 // Forty goroutines each store something at the same moment, on a disk that
 // needs 20 ms per sync. Taking turns would take 800 ms.
-func TestChangesShareDiskSyncs(t *testing.T) {
-	n := openNotebook(t, journalPath(t), true)
+func TestStateFileEntriesShareDiskSyncs(t *testing.T) {
+	n := openNotebook(t, stateFilePath(t), true)
 	var syncs atomic.Int64
-	n.journal.waitForDisk = func(*os.File) error {
+	n.state.waitForDisk = func(*os.File) error {
 		time.Sleep(20 * time.Millisecond)
 		syncs.Add(1)
 		return nil
@@ -444,7 +444,7 @@ func TestChangesShareDiskSyncs(t *testing.T) {
 			if err := n.set(fmt.Sprint(i), int64(i)); err != nil {
 				t.Errorf("adding: %v", err)
 			}
-			if err := n.journal.makeSafe(); err != nil {
+			if err := n.state.makeSafe(); err != nil {
 				t.Errorf("making safe: %v", err)
 			}
 		}()
@@ -457,10 +457,10 @@ func TestChangesShareDiskSyncs(t *testing.T) {
 
 // The promise behind makeSafe: when it returns, a sync that began after the
 // entry was written has finished. This checks it for many goroutines at once,
-// while the journal keeps being started again as well.
+// while the state file keeps being started again as well.
 func TestWhatIsSafeWasCoveredByASync(t *testing.T) {
-	n := openNotebook(t, journalPath(t), true)
-	n.journal.tidyAbove = 2000
+	n := openNotebook(t, stateFilePath(t), true)
+	n.state.tidyAbove = 2000
 
 	// What the disk has for sure. A sync confirms what was in the file when
 	// it began. The numbers in this test only grow.
@@ -473,8 +473,8 @@ func TestWhatIsSafeWasCoveredByASync(t *testing.T) {
 			confirmed[name] = max(confirmed[name], number)
 		}
 	}
-	n.journal.waitForDisk = func(*os.File) error {
-		contents, err := os.ReadFile(n.journal.path)
+	n.state.waitForDisk = func(*os.File) error {
+		contents, err := os.ReadFile(n.state.path)
 		if err != nil {
 			return err
 		}
@@ -482,9 +482,9 @@ func TestWhatIsSafeWasCoveredByASync(t *testing.T) {
 		confirm(contents)
 		return nil
 	}
-	everything := n.journal.everything
+	everything := n.state.everything
 	startedAgain := 0
-	n.journal.everything = func() []byte {
+	n.state.everything = func() []byte {
 		startedAgain++
 		entries := everything()
 		confirm(entries) // the new file is synced before it takes its place
@@ -500,7 +500,7 @@ func TestWhatIsSafeWasCoveredByASync(t *testing.T) {
 			for number := int64(1); number <= 200; number++ {
 				err := n.set(name, number)
 				if err == nil {
-					err = n.journal.makeSafe()
+					err = n.state.makeSafe()
 				}
 				if err != nil {
 					t.Errorf("storing: %v", err)
@@ -518,11 +518,11 @@ func TestWhatIsSafeWasCoveredByASync(t *testing.T) {
 	}
 	all.Wait()
 	if startedAgain < 5 {
-		t.Errorf("the journal was started again %d times, too few for this test to mean much", startedAgain)
+		t.Errorf("the state file was started again %d times, too few for this test to mean much", startedAgain)
 	}
 }
 
-// numbersIn reads the entries of a journal's contents.
+// numbersIn reads the entries of a state file's contents.
 func numbersIn(contents []byte) map[string]int64 {
 	n := &notebook{numbers: make(map[string]int64)}
 	for {
@@ -536,10 +536,10 @@ func numbersIn(contents []byte) map[string]int64 {
 }
 
 // A sync that is already running when an entry is added may have missed it.
-func TestARunningSyncDoesNotCount(t *testing.T) {
-	n := openNotebook(t, journalPath(t), true)
+func TestARunningSyncDoesNotCountForAStateFile(t *testing.T) {
+	n := openNotebook(t, stateFilePath(t), true)
 	begins, mayFinish := make(chan bool), make(chan bool)
-	n.journal.waitForDisk = func(*os.File) error {
+	n.state.waitForDisk = func(*os.File) error {
 		begins <- true
 		<-mayFinish
 		return nil
@@ -547,12 +547,12 @@ func TestARunningSyncDoesNotCount(t *testing.T) {
 
 	n.mustSet(t, "a", 1)
 	first := make(chan error, 1)
-	go func() { first <- n.journal.makeSafe() }()
+	go func() { first <- n.state.makeSafe() }()
 	<-begins
 
 	n.mustSet(t, "b", 2)
 	second := make(chan error, 1)
-	go func() { second <- n.journal.makeSafe() }()
+	go func() { second <- n.state.makeSafe() }()
 
 	mayFinish <- true // the first sync is done: a is safe, b is not
 	if err := <-first; err != nil {
@@ -570,20 +570,20 @@ func TestARunningSyncDoesNotCount(t *testing.T) {
 	}
 
 	// With nothing new, there is nothing to wait for.
-	if err := n.journal.makeSafe(); err != nil {
+	if err := n.state.makeSafe(); err != nil {
 		t.Errorf("nothing new: %v", err)
 	}
 }
 
-// The journal can be started again while somebody waits for the disk with the
+// The state file can be started again while somebody waits for the disk with the
 // old file. The new file has the entry too, and is on the disk, so the one who
 // waits is told that all is well.
-func TestAJournalIsStartedAgainWhileSomeoneWaitsForTheDisk(t *testing.T) {
-	path := journalPath(t)
+func TestAStateFileIsStartedAgainWhileSomeoneWaitsForTheDisk(t *testing.T) {
+	path := stateFilePath(t)
 	n := openNotebook(t, path, true)
-	oldFile := n.journal.file
+	oldFile := n.state.file
 	begins, mayFinish := make(chan bool), make(chan bool)
-	n.journal.waitForDisk = func(file *os.File) error {
+	n.state.waitForDisk = func(file *os.File) error {
 		if file != oldFile {
 			return file.Sync()
 		}
@@ -594,18 +594,18 @@ func TestAJournalIsStartedAgainWhileSomeoneWaitsForTheDisk(t *testing.T) {
 
 	n.mustSet(t, "a", 1)
 	safe := make(chan error, 1)
-	go func() { safe <- n.journal.makeSafe() }()
+	go func() { safe <- n.state.makeSafe() }()
 	<-begins
 
-	// The next entry starts the journal again, and has to wait for the sync.
-	n.journal.mu.Lock()
-	n.journal.tidyAbove = 1
-	n.journal.mu.Unlock()
+	// The next entry starts the state file again, and has to wait for the sync.
+	n.state.mu.Lock()
+	n.state.tidyAbove = 1
+	n.state.mu.Unlock()
 	added := make(chan error, 1)
 	go func() { added <- n.set("b", 2) }()
 	select {
 	case <-added:
-		t.Error("the journal was started again while a sync of the old file was running")
+		t.Error("the state file was started again while a sync of the old file was running")
 	case <-time.After(50 * time.Millisecond):
 	}
 
@@ -614,78 +614,78 @@ func TestAJournalIsStartedAgainWhileSomeoneWaitsForTheDisk(t *testing.T) {
 		t.Errorf("the one who waited for the disk: %v", err)
 	}
 	if err := <-added; err != nil {
-		t.Errorf("the one who started the journal again: %v", err)
+		t.Errorf("the one who started the state file again: %v", err)
 	}
-	if n.journal.file == oldFile {
-		t.Error("the journal was not started again")
+	if n.state.file == oldFile {
+		t.Error("the state file was not started again")
 	}
-	if err := n.journal.makeSafe(); err != nil {
+	if err := n.state.makeSafe(); err != nil {
 		t.Errorf("after starting again: %v", err)
 	}
-	n.journal.close()
+	n.state.close()
 	expectNumbers(t, path, map[string]int64{"a": 1, "b": 2})
 }
 
 // A new file is synced before it takes the place of the old one. So whoever
 // wrote something into the old file has nothing to wait for any more.
 func TestStartingAgainMakesEverythingSafe(t *testing.T) {
-	n := openNotebook(t, journalPath(t), true)
+	n := openNotebook(t, stateFilePath(t), true)
 	n.mustSet(t, "a", 1)
 	n.mustSet(t, "a", 2)
-	if err := n.journal.startAgain(n.everything()); err != nil {
+	if err := n.state.startAgain(n.everything()); err != nil {
 		t.Fatal(err)
 	}
-	n.journal.waitForDisk = func(*os.File) error {
+	n.state.waitForDisk = func(*os.File) error {
 		t.Error("waited for the disk")
 		return nil
 	}
-	if err := n.journal.makeSafe(); err != nil {
+	if err := n.state.makeSafe(); err != nil {
 		t.Errorf("makeSafe: %v", err)
 	}
 }
 
-func TestWithoutFsyncNobodyWaitsForTheDisk(t *testing.T) {
-	n := openNotebook(t, journalPath(t), false)
-	n.journal.waitForDisk = func(*os.File) error {
+func TestWithoutFsyncNobodyWaitsForAStateFile(t *testing.T) {
+	n := openNotebook(t, stateFilePath(t), false)
+	n.state.waitForDisk = func(*os.File) error {
 		t.Error("waited for the disk")
 		return nil
 	}
 	n.mustSet(t, "a", 1)
-	if err := n.journal.makeSafe(); err != nil {
+	if err := n.state.makeSafe(); err != nil {
 		t.Errorf("makeSafe: %v", err)
 	}
 }
 
 // ---- when the disk fails ----
 
-func TestAJournalTakesNothingMoreAfterAFailedSync(t *testing.T) {
-	n := openNotebook(t, journalPath(t), true)
+func TestAStateFileTakesNothingMoreAfterAFailedSync(t *testing.T) {
+	n := openNotebook(t, stateFilePath(t), true)
 	n.mustSet(t, "a", 1)
-	if err := n.journal.makeSafe(); err != nil {
+	if err := n.state.makeSafe(); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.journal.check(); err != nil {
-		t.Errorf("a journal that works is called broken: %v", err)
+	if err := n.state.check(); err != nil {
+		t.Errorf("a state file that works is called broken: %v", err)
 	}
 
 	broken := errors.New("the disk is on fire")
-	n.journal.waitForDisk = func(*os.File) error { return broken }
+	n.state.waitForDisk = func(*os.File) error { return broken }
 	n.mustSet(t, "a", 2)
 	for range 2 {
-		if err := n.journal.makeSafe(); !errors.Is(err, broken) || !strings.Contains(err.Error(), n.journal.path) {
+		if err := n.state.makeSafe(); !errors.Is(err, broken) || !strings.Contains(err.Error(), n.state.path) {
 			t.Errorf("a failed sync gave %v, want an error that names the file and says %q", err, broken)
 		}
 	}
 
 	// Even if the disk works again: nobody knows what is in the file now.
-	n.journal.waitForDisk = func(*os.File) error { return nil }
+	n.state.waitForDisk = func(*os.File) error { return nil }
 	if err := n.set("a", 3); !errors.Is(err, broken) {
 		t.Errorf("adding after a failure gave %v", err)
 	}
-	if err := n.journal.makeSafe(); !errors.Is(err, broken) {
+	if err := n.state.makeSafe(); !errors.Is(err, broken) {
 		t.Errorf("makeSafe after a failure gave %v", err)
 	}
-	if err := n.journal.check(); !errors.Is(err, broken) {
+	if err := n.state.check(); !errors.Is(err, broken) {
 		t.Errorf("check after a failure gave %v", err)
 	}
 }
@@ -693,9 +693,9 @@ func TestAJournalTakesNothingMoreAfterAFailedSync(t *testing.T) {
 // An entry that was safe before the failure stays safe, and everyone who is
 // still waiting is told.
 func TestAFailedSyncFailsEveryoneWhoIsWaiting(t *testing.T) {
-	n := openNotebook(t, journalPath(t), true)
+	n := openNotebook(t, stateFilePath(t), true)
 	broken := errors.New("the disk is on fire")
-	n.journal.waitForDisk = func(*os.File) error {
+	n.state.waitForDisk = func(*os.File) error {
 		time.Sleep(20 * time.Millisecond)
 		return broken
 	}
@@ -706,7 +706,7 @@ func TestAFailedSyncFailsEveryoneWhoIsWaiting(t *testing.T) {
 		go func() {
 			err := n.set(fmt.Sprint(i), 1)
 			if err == nil {
-				err = n.journal.makeSafe()
+				err = n.state.makeSafe()
 			}
 			failed <- err
 		}()
@@ -720,21 +720,21 @@ func TestAFailedSyncFailsEveryoneWhoIsWaiting(t *testing.T) {
 
 // A write can fail while someone waits for a sync that fails as well. The
 // first failure is the one that counts, and one line in the log is enough.
-func TestTwoFailuresAtTheSameTime(t *testing.T) {
+func TestTwoStateFileFailuresAtTheSameTime(t *testing.T) {
 	lines := captureLog(t)
-	n := openNotebook(t, journalPath(t), true)
+	n := openNotebook(t, stateFilePath(t), true)
 	begins, mayFinish := make(chan bool), make(chan bool)
-	n.journal.waitForDisk = func(*os.File) error {
+	n.state.waitForDisk = func(*os.File) error {
 		begins <- true
 		<-mayFinish
 		return errors.New("the disk is on fire")
 	}
 	n.mustSet(t, "a", 1)
 	waits := make(chan error, 1)
-	go func() { waits <- n.journal.makeSafe() }()
+	go func() { waits <- n.state.makeSafe() }()
 	<-begins
 
-	n.journal.file.Close()
+	n.state.file.Close()
 	first := n.set("a", 2)
 	if first == nil {
 		t.Fatal("a write that failed was called good")
@@ -748,40 +748,40 @@ func TestTwoFailuresAtTheSameTime(t *testing.T) {
 	}
 }
 
-func TestAJournalTakesNothingMoreAfterAFailedWrite(t *testing.T) {
-	n := openNotebook(t, journalPath(t), false)
+func TestAStateFileTakesNothingMoreAfterAFailedWrite(t *testing.T) {
+	n := openNotebook(t, stateFilePath(t), false)
 	n.mustSet(t, "a", 1)
-	n.journal.file.Close() // from now on every write fails
+	n.state.file.Close() // from now on every write fails
 	for range 2 {
 		if err := n.set("a", 2); err == nil {
 			t.Error("a write that failed was called good")
 		}
 	}
-	if err := n.journal.makeSafe(); err == nil {
+	if err := n.state.makeSafe(); err == nil {
 		t.Error("makeSafe after a failed write was called good")
 	}
-	if err := n.journal.check(); err == nil {
-		t.Error("the journal is not called broken after a failed write")
+	if err := n.state.check(); err == nil {
+		t.Error("the state file is not called broken after a failed write")
 	}
 }
 
-// A broker that cannot read its journal may not start with an empty one. It
+// A broker that cannot read its state file may not start with an empty one. It
 // would forget everything.
-func TestAJournalThatCannotBeOpened(t *testing.T) {
+func TestAStateFileThatCannotBeOpened(t *testing.T) {
 	n := &notebook{numbers: make(map[string]int64)}
-	if _, err := openJournal(filepath.Join(t.TempDir(), "nowhere", "~journal"), true, n.load, n.everything); err == nil {
-		t.Error("a journal was opened in a folder that does not exist")
+	if _, err := openStateFile(filepath.Join(t.TempDir(), "nowhere", "~state file"), true, n.load, n.everything); err == nil {
+		t.Error("a state file was opened in a folder that does not exist")
 	}
 
 	// Something that can be opened, and then cannot be synced.
 	if _, err := os.Stat(os.DevNull); err != nil || runtime.GOOS != "linux" {
 		t.Skip("the rest needs Linux")
 	}
-	path := journalPath(t)
+	path := stateFilePath(t)
 	if err := os.Symlink(os.DevNull, path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openJournal(path, false, n.load, n.everything); err == nil {
-		t.Error("a journal was opened on a disk that does not confirm anything")
+	if _, err := openStateFile(path, false, n.load, n.everything); err == nil {
+		t.Error("a state file was opened on a disk that does not confirm anything")
 	}
 }

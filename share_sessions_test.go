@@ -52,10 +52,10 @@ func (ts *testShares) restarted() *testShares {
 }
 
 // ifRestarted returns the store that a restart at this moment would give. It
-// works on a copy of the journal, so the test can go on with the old store.
+// works on a copy of the state file, so the test can go on with the old store.
 func (ts *testShares) ifRestarted() *testShares {
 	ts.t.Helper()
-	contents, err := os.ReadFile(ts.journal.path)
+	contents, err := os.ReadFile(ts.state.path)
 	if err != nil {
 		ts.t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func (ts *testShares) open(connection connectionID, group, member string, partit
 	}
 }
 
-// handOut hands out messages, and fails the test if the journal cannot be
+// handOut hands out messages, and fails the test if the state file cannot be
 // written.
 func (ts *testShares) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) ([]handedOut, time.Duration) {
 	ts.t.Helper()

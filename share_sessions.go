@@ -114,7 +114,7 @@ type shareStore struct {
 	mu         sync.Mutex
 	sessions   map[sessionKey]*shareSession
 	partitions map[sharedPartitionKey]*sharedPartition
-	journal    *journal // the state of the partitions, on disk
+	state      *stateFile // the state of the partitions, on disk
 
 	// A consumer that found nothing to take waits here. It is woken up when
 	// a partition that had no message to hand out has one again.
@@ -290,17 +290,17 @@ func (st *shareStore) wakeIfFreed(p *sharedPartition, logEnd int64, hadFree bool
 }
 
 // acknowledge takes in what a member says about messages of one partition
-// that it was handed, and writes it into the journal. It returns an error
+// that it was handed, and writes it into the state file. It returns an error
 // code if they were not taken.
 //
 // The member may not be told yet that all is well. It has to wait until the
 // disk has what was written, and that is for the caller to see to, with
-// makeSafe (journal.go).
+// makeSafe (state_file.go).
 func (st *shareStore) acknowledge(group, member string, at topicPartition, acks []acknowledgement) int16 {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if st.journal.check() != nil {
+	if st.state.check() != nil {
 		return errorKafkaStorage
 	}
 
@@ -313,7 +313,7 @@ func (st *shareStore) acknowledge(group, member string, at topicPartition, acks 
 	p.unlockExpired(st.now())
 	errorCode := p.acknowledge(member, acks)
 	if errorCode == errorNone {
-		if err := st.journal.add(encodeSharedPartition(keyFor(group, at), p)); err != nil {
+		if err := st.state.add(encodeSharedPartition(keyFor(group, at), p)); err != nil {
 			errorCode = errorKafkaStorage
 		}
 	}
@@ -336,19 +336,19 @@ type handedOut struct {
 // first lock in these partitions runs out, and with it the next chance of
 // there being something. It is 0 if nothing is locked.
 //
-// An error means that the journal cannot be written. Then nothing is handed
+// An error means that the state file cannot be written. Then nothing is handed
 // out: what became of the messages could not be written down either.
 func (st *shareStore) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) (pieces []handedOut, unlockIn time.Duration, err error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if err := st.journal.check(); err != nil {
+	if err := st.state.check(); err != nil {
 		return nil, 0, err
 	}
 
 	now := st.now()
 	var nextUnlock time.Time
-	var entries []byte // for the journal: the partitions that messages were taken from
+	var entries []byte // for the state file: the partitions that messages were taken from
 
 	for _, at := range partitions {
 		p := st.partitionFor(group, at)
@@ -383,7 +383,7 @@ func (st *shareStore) handOut(group, member string, partitions []topicPartition,
 	}
 
 	if len(entries) > 0 {
-		if err := st.journal.add(entries); err != nil {
+		if err := st.state.add(entries); err != nil {
 			return nil, 0, err
 		}
 	}

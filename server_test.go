@@ -346,8 +346,8 @@ func TestFsyncHoldsForEveryFile(t *testing.T) {
 		for what, waits := range map[string]bool{
 			"topics":                      server.topics.syncWrites,
 			"messages":                    orders.partitions[0].syncWrites,
-			"committed offsets":           server.offsets.journal.syncWrites,
-			"what share groups have done": server.shares.journal.syncWrites,
+			"committed offsets":           server.offsets.state.syncWrites,
+			"what share groups have done": server.shares.state.syncWrites,
 		} {
 			if waits != syncWrites {
 				t.Errorf("with -fsync=%v, waiting for the disk is %v for the %s", syncWrites, waits, what)

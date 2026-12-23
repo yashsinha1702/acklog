@@ -110,7 +110,7 @@ func (s *Server) takeInAcknowledgements(group, memberID string, partitions []*re
 	if len(taken) == 0 {
 		return
 	}
-	if err := s.shares.journal.makeSafe(); err != nil {
+	if err := s.shares.state.makeSafe(); err != nil {
 		for _, p := range taken {
 			p.ackErrorCode = errorKafkaStorage
 		}

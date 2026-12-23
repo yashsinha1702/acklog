@@ -8,7 +8,7 @@ import "sync"
 // It is used in four places. Consumers that have read everything wait until
 // a producer announces new messages. Whoever has written something to a file
 // waits until a disk sync has finished, see makeSafe in log.go and in
-// journal.go. Members of a consumer group wait until a rebalance is decided,
+// state_file.go. Members of a consumer group wait until a rebalance is decided,
 // see groups.go. And consumers of a share group that found nothing to take
 // wait until a locked message comes free, see share_sessions.go.
 //
