@@ -38,6 +38,12 @@ number its batches, so that a batch it has to send twice is stored once.
   the broker was killed in the middle of its work. What a consumer was told
   is done stays done, and what was out at that moment comes again.
 
+**Stage 3, several brokers that keep copies of everything, has begun.** Its
+first step is done, and it is still about one broker: everything that the
+broker stores now goes through one list first, the journal. In the next steps
+that list is what the brokers copy from each other. "How messages are stored"
+explains it, and the plan at the end has the other steps.
+
 It answers seventeen requests:
 
 | Request | Versions | What the client uses it for |
@@ -941,7 +947,7 @@ talks to the clients. It copies its journal to the others, and a change counts
 when most of the brokers have it. If the leader dies, another broker carries on
 from the same journal:
 
-- [ ] one journal on one broker, which every change goes through
+- [x] one journal on one broker, which every change goes through
 - [ ] the rules of Raft on their own, without network, disk or clock: who
       leads, and which changes count
 - [ ] three brokers that choose a leader and copy the journal
