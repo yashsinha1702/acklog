@@ -18,7 +18,7 @@ partitions out between them, shares them out again when a consumer joins or
 goes away, and remembers how far the group has read. And a producer can
 number its batches, so that a batch it has to send twice is stored once.
 
-**Stage 2, share groups, is under way.** Three of its five steps are in:
+**Stage 2, share groups, is under way.** Four of its five steps are in:
 
 - The broker reads and writes Kafka's newer request format, every topic has
   a permanent ID, and `Metadata` tells clients those IDs. The requests of
@@ -30,13 +30,15 @@ number its batches, so that a batch it has to send twice is stored once.
   goes to another consumer if it is not acknowledged in time, and is given
   up on after five tries. The consumer says what became of its messages when
   it asks for the next ones.
+- A share consumer can also say what became of its messages without asking
+  for more: when its program wants the broker's answer before it goes on,
+  and when it closes. What it still holds when it closes goes to the other
+  consumers at once.
 
-Two things are missing, and each is a step of its own. A consumer cannot yet
-acknowledge without asking for more messages, which is what it has to do
-when it closes. And the broker keeps track of a share group's messages in
+One step is missing. The broker keeps track of a share group's messages in
 memory only: after a restart, every share group is handed everything again.
 
-It answers sixteen requests:
+It answers seventeen requests:
 
 | Request | Versions | What the client uses it for |
 |---|---|---|
@@ -56,8 +58,9 @@ It answers sixteen requests:
 | `InitProducerId` | 0 to 1 | to get the producer ID it needs for numbering its batches |
 | `ShareGroupHeartbeat` | 1 | to join a share group, to stay in it, and to leave it |
 | `ShareFetch` | 1 | to be handed messages as a member of a share group, and to say what became of the ones it had |
+| `ShareAcknowledge` | 1 | to say what became of its messages without asking for more, and to close its share session |
 
-Real clients, used without changes (checked 22 Dec 2026):
+Real clients, used without changes (checked 23 Dec 2026):
 
 | Client | Version | Topics | Send messages | Read messages | Read as a group | Sent twice, stored once |
 |---|---|---|---|---|---|---|
@@ -75,8 +78,9 @@ kafka-python and librdkafka pick the newest `Metadata` version by themselves
 and are told every topic's ID. kafkajs stops at version 6, which has no IDs.
 
 Of the three, only librdkafka has a consumer for share groups, as a preview.
-It gets its messages from acklog and acknowledges them. What it cannot do
-here yet is under "Not supported yet" below.
+With acklog it joins a group, gets its messages, acknowledges them, commits
+and closes. What share groups cannot do here yet is under "Not supported
+yet" below.
 
 Not supported yet. These are refused with an error, not quietly ignored:
 
@@ -90,22 +94,17 @@ Not supported yet. These are refused with an error, not quietly ignored:
   members), and Kafka's newer group protocol (KIP-848)
 - listing, describing and deleting groups
 
-Share groups work as far as handing out messages goes. librdkafka's share
-consumer (a preview in 2.16.0) joins its group, is handed messages, and
-acknowledges them when it asks for the next ones. What is missing:
+Share groups work for a consumer from joining to closing. librdkafka's share
+consumer (a preview in 2.16.0) joins its group, is handed messages,
+acknowledges them with its next request or with `commit_sync` and
+`commit_async`, and closes its share session. What is missing:
 
-- `ShareAcknowledge`, the request that acknowledges without asking for more
-  messages. The client uses it when it closes, and for its `commit_sync` and
-  `commit_async` calls. It sees that the broker does not offer the request
-  and leaves it out. So the messages of a consumer's last poll are not
-  acknowledged when it closes, and they are handed to another consumer once
-  more. A consumer that polls until nothing more comes, and then closes,
-  leaves nothing behind.
 - Keeping track across a restart. Which messages of a share group are done
   is kept in memory. After a restart of the broker, every share group starts
   again from the first message of its topics.
-- Version 2 of `ShareFetch`. It lets a consumer ask for more time for a
-  message, and choose how its limit on the number of messages is read.
+- Version 2 of `ShareFetch` and `ShareAcknowledge`. It lets a consumer ask
+  for more time for a message and, in `ShareFetch`, choose how its limit on
+  the number of messages is read.
 
 Where it behaves differently from Kafka:
 
@@ -170,6 +169,11 @@ Where it behaves differently from Kafka:
 - A consumer that acknowledges a message which is not locked for it gets an
   error, whichever message that is. Kafka says nothing if it is a message
   from before the point where its bookkeeping starts.
+- What a request says about the messages of one partition can come in any
+  order, and in more than one place in the request: it is all taken
+  together. Kafka wants it sorted by offset and refuses it otherwise, and of
+  a partition that a request names twice it only takes what the last place
+  says.
 - A message stays locked for 30 seconds and is handed out 5 times at most.
   A partition keeps track of at most 2,000 messages at a time, counted from
   the first one that is not done to the last one that was handed out. Those
@@ -513,6 +517,46 @@ it, until its lock runs out or it is given up on.
 
 All of this is kept in memory for now.
 
+### Acknowledging without asking for more
+
+Mostly a member says what became of its messages when it asks for the next
+ones. `ShareAcknowledge` is for the times when there is no next request to
+put that on:
+
+```
+consumer                                                broker
+   | -- ShareFetch -------------------------------------> |   locks offsets 7-9
+   | <-- batches; 7-9 are for you ----------------------- |
+   | -- ShareAcknowledge: "7-8 are processed" ----------> |   7-8 are done
+   | <-- "taken in" ------------------------------------- |
+   | -- ShareAcknowledge: "that is all, I am closing" --> |   9 is free again,
+   | <-- "taken in" ------------------------------------- |   the session is closed
+```
+
+- **A program that wants to be sure.** With the client's `commit_sync` the
+  program waits for the broker's answer, which says for every partition
+  whether the acknowledgements were taken in. With `commit_async` it goes
+  on, and the answer comes to a callback.
+- **A consumer that closes.** Its last request carries what it still has to
+  say and closes its share session. Whatever is locked for it and was not
+  mentioned is free again at once, for the other members of the group.
+- **Closing is not acknowledging.** A share consumer usually leaves the
+  acknowledging to its client: the messages of one poll are acknowledged by
+  the next poll. The last poll has no next one, and closing gives its
+  messages back. They are handed out once more, to another consumer. A
+  program that is done with them says so before it closes, with
+  `commit_sync`. This is how share consumers are meant to work: Kafka's own
+  Java client describes the same. A program that acknowledges every message
+  itself has nothing to add when it closes. What it has said so far travels
+  with the closing request.
+- **The request is part of the member's share session.** It is counted with
+  the same epochs as `ShareFetch`, so a request that got lost is noticed. It
+  cannot open a session, and it does not change which partitions the session
+  has.
+- **Every partition gets its own answer.** Something wrong in one partition
+  does not hold up the others. Within one partition it is all or nothing, as
+  it is in `ShareFetch`.
+
 ## How fast it is
 
 Measured on 20 Dec 2026 on a small cloud machine: 2 CPU cores, shared by the
@@ -631,7 +675,7 @@ python roundtrip_kafka_python.py
 python groups_librdkafka.py          # consumers in a group: join, rebalance, leave, carry on
 python groups_kafka_python.py
 python share_join_librdkafka.py      # a share consumer gets into a share group and out again
-python share_queue_librdkafka.py     # share consumers take messages: each one once, and again if it is not finished
+python share_queue_librdkafka.py     # share consumers take messages, commit and close: each message once, and again if it is not finished
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
@@ -698,6 +742,8 @@ it.
 | `share_group_heartbeat.go` | the `ShareGroupHeartbeat` request: the one request a consumer sends as a member of a share group |
 | `share_groups.go` | the rules of share groups: who is a member, which partitions a member gets, epochs |
 | `share_fetch.go` | the `ShareFetch` request: handing messages to a member of a share group, taking in what the member says about earlier ones, or waiting |
+| `share_acknowledge.go` | the `ShareAcknowledge` request: a member says what became of its messages without asking for more, and closes its share session |
+| `share_requests.go` | what `ShareFetch` and `ShareAcknowledge` have in common: the partitions a request names, the acknowledgements it carries, and how those are taken in |
 | `share_sessions.go` | the share sessions, which remember a member's partitions and end with its connection, and the store that locks messages for members |
 | `share_partitions.go` | what a share group knows about one partition: which messages are free, locked or done, and how often each was handed out |
 | `offset_commit.go`, `offset_fetch.go` | the requests that store and read back how far a group has read |
@@ -754,8 +800,8 @@ Stage 2, share groups (KIP-932):
       partitions
 - [x] `ShareFetch`: messages are handed out, each one locked for a consumer,
       who accepts, releases or rejects it with its next `ShareFetch`
-- [ ] `ShareAcknowledge`: a consumer acknowledges without asking for more
-      messages, which it needs when it closes
+- [x] `ShareAcknowledge`: a consumer acknowledges without asking for more
+      messages, which it needs to commit and to close
 - [ ] the locks and delivery counts are kept on disk
 
 After that:
