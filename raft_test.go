@@ -162,7 +162,7 @@ func (c *cluster) work(b *pretendBroker, killAfter int) {
 func (c *cluster) send(messages []message) {
 	for _, m := range messages {
 		// A broker has one vote in a term, even if it was killed in between.
-		if answer, ok := m.body.(voteAnswer); ok && answer.yes {
+		if answer, ok := m.body.(voteAnswer); ok && answer.yes && !answer.trial {
 			b := ballot{m.term, m.from}
 			if other, voted := c.votes[b]; voted && other != m.to {
 				c.failf("broker %d voted in term %d for broker %d, and now for broker %d", m.from, m.term, other, m.to)
@@ -292,9 +292,9 @@ func (m message) String() string {
 	what := ""
 	switch body := m.body.(type) {
 	case voteRequest:
-		what = fmt.Sprintf("vote for me, my journal ends with change %d of term %d", body.lastNumber, body.lastTerm)
+		what = fmt.Sprintf("vote for me, my journal ends with change %d of term %d (trial: %t)", body.lastNumber, body.lastTerm, body.trial)
 	case voteAnswer:
-		what = fmt.Sprintf("my vote: %t", body.yes)
+		what = fmt.Sprintf("my vote: %t (trial: %t)", body.yes, body.trial)
 	case appendRequest:
 		what = fmt.Sprintf("after change %d of term %d comes %q, and %d count", body.after, body.afterTerm, showAll(body.entries), body.committed)
 	case appendAnswer:
@@ -309,7 +309,7 @@ func (c *cluster) String() string {
 		state := "is down"
 		if b.raft != nil {
 			state = fmt.Sprintf("is %s in term %d, %d changes count",
-				[]string{"following", "standing", "leading"}[b.raft.role], b.raft.term, b.raft.committed)
+				[]string{"following", "asking", "standing", "leading"}[b.raft.role], b.raft.term, b.raft.committed)
 		}
 		lines = append(lines, fmt.Sprintf("broker %d %s: %s", b.id, state, showAll(b.journal)))
 	}
@@ -325,7 +325,7 @@ func (c *cluster) tick(id int32) {
 	c.work(b, never)
 }
 
-// stand lets a broker stand for election.
+// stand lets a broker stand for election, without asking first.
 func (c *cluster) stand(id int32) {
 	b := c.broker(id)
 	b.raft.stand()
@@ -549,7 +549,8 @@ func TestWhichAnswersAreVotes(t *testing.T) {
 		{from: 3, to: 1, term: 6, body: voteAnswer{yes: true}},
 		{from: 3, to: 1, term: 6, body: voteAnswer{yes: true}}, // the same one
 		{from: 4, to: 1, term: 6, body: voteAnswer{yes: false}},
-		{from: 4, to: 1, term: 5, body: voteAnswer{yes: true}}, // from the last election
+		{from: 4, to: 1, term: 6, body: voteAnswer{yes: true, trial: true}}, // it only says that it would
+		{from: 4, to: 1, term: 5, body: voteAnswer{yes: true}},              // from the last election
 	} {
 		if r.receive(m); r.role != standing {
 			t.Fatalf("after the message %q the broker has role %d, want role %d", m, r.role, standing)
@@ -574,7 +575,7 @@ func TestPatienceAfterAVote(t *testing.T) {
 		c.expectRole(1, following, 1)
 	}
 	c.tick(1)
-	c.expectRole(1, standing, 2)
+	c.expectRole(1, asking, 1)
 }
 
 // Whoever leads has to have every change that counts. So nobody votes for a
@@ -592,10 +593,13 @@ func TestNoVoteForAJournalThatIsBehind(t *testing.T) {
 		{lastNumber: 9, lastTerm: 2, want: false},
 		{lastNumber: 0, lastTerm: 0, want: false},
 	} {
-		r := newRaft(1, []int32{2, 3}, 4, nobody, journal, func(int) int { return 0 })
-		r.receive(message{from: 2, to: 1, term: 5, body: voteRequest{lastNumber: c.lastNumber, lastTerm: c.lastTerm}})
-		if answer := r.takeAnswers()[0].body.(voteAnswer); answer.yes != c.want {
-			t.Errorf("a journal that ends with change %d of term %d: got %t, want %t", c.lastNumber, c.lastTerm, answer.yes, c.want)
+		for _, trial := range []bool{true, false} {
+			r := newRaft(1, []int32{2, 3}, 4, nobody, journal, func(int) int { return 0 })
+			r.receive(message{from: 2, to: 1, term: 5, body: voteRequest{trial: trial, lastNumber: c.lastNumber, lastTerm: c.lastTerm}})
+			answer := r.takeAnswers()[0].body.(voteAnswer)
+			if answer.yes != c.want || answer.trial != trial {
+				t.Errorf("a journal that ends with change %d of term %d: got %+v, want %t (trial: %t)", c.lastNumber, c.lastTerm, answer, c.want, trial)
+			}
 		}
 	}
 }
@@ -629,6 +633,79 @@ func TestALateWinner(t *testing.T) {
 	c.expectRole(1, following, 2)
 	c.pass(2)
 	c.expect(1, "-2 a2", 2)
+}
+
+// Before an election a broker asks whether it would win. The others say yes
+// only if they do not hear from a leader either.
+func TestAskingFirst(t *testing.T) {
+	c := newCluster(t, 3)
+	c.pass(electionTicks)
+	b := c.broker(2)
+	yes := func(from int32) bool {
+		t.Helper()
+		term, votedFor := b.raft.term, b.raft.votedFor
+		b.raft.receive(message{from: from, to: 2, term: b.raft.term, body: voteRequest{trial: true, lastNumber: 1, lastTerm: 1}})
+		if b.raft.term != term || b.raft.votedFor != votedFor {
+			t.Errorf("the question changed the term from %d to %d and the vote from %d to %d", term, b.raft.term, votedFor, b.raft.votedFor)
+		}
+		answer := b.raft.takeAnswers()[0].body.(voteAnswer)
+		if !answer.trial {
+			t.Errorf("the answer does not say that it is only the answer to a question")
+		}
+		return answer.yes
+	}
+
+	if yes(3) {
+		t.Errorf("a broker that hears from the leader would vote for someone else")
+	}
+	c.kill(1)
+	for range electionTicks - 1 {
+		c.tick(2)
+	}
+	if yes(3) {
+		t.Errorf("a broker that heard from the leader not long ago would vote for someone else")
+	}
+	c.tick(2)
+	if !yes(3) || !yes(1) {
+		t.Errorf("a broker that does not hear from the leader any more would not vote for another one")
+	}
+
+	// The leader itself knows that it is there, even if it took it long to win
+	// the election.
+	c = newCluster(t, 3)
+	c.stand(2)
+	for range electionTicks + 2 {
+		c.tick(2)
+	}
+	c.expectRole(2, standing, 1)
+	c.deliver()
+	c.expectRole(2, leading, 1)
+	b = c.broker(2)
+	if yes(3) {
+		t.Errorf("the leader would vote for someone else")
+	}
+}
+
+// A broker is cut off from the others for a long time. When it comes back, it
+// follows again, and the leader stays the leader.
+func TestABrokerThatWasCutOffUpsetsNobody(t *testing.T) {
+	c := newCluster(t, 3)
+	c.pass(electionTicks + 1)
+	c.cutOff(3)
+	c.pass(20 * electionTicks)
+	c.expectRole(3, asking, 1) // it never begins a new term
+	if leader := c.broker(3).raft.leader; leader != nobody {
+		t.Errorf("a broker that is cut off says that broker %d leads", leader)
+	}
+	c.add(1, "a")
+	c.pass(1)
+	c.expect(3, "-1", 1)
+
+	c.heal()
+	c.pass(3 * electionTicks)
+	c.expectRole(1, leading, 1)
+	c.expectRole(3, following, 1)
+	c.expect(3, "-1 a1", 2)
 }
 
 // Two brokers stand for election at the same moment, and the votes are split.

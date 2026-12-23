@@ -15,12 +15,17 @@ package main
 // most of the brokers (2 of 3, or 3 of 5), and every broker has one vote per
 // term.
 //
-//	             hears nothing                gets most
-//	              for a while                of the votes
-//	following ------------------> standing ----------------> leading
-//	    ^                            |                          |
-//	    +----------------------------+--------------------------+
-//	            hears of a leader, or of a newer term
+//	           hears nothing             most of them        gets most of
+//	            for a while               say yes             the votes
+//	following --------------> asking --------------> standing ----------> leading
+//	    ^                       |                       |                    |
+//	    +-----------------------+-----------------------+--------------------+
+//	                   hears of a leader, or of a newer term
+//
+// A broker that wants to lead first asks the others whether they would vote
+// for it. Only if most say yes, it begins a new term and stands for election.
+// Without that question a broker that was cut off from the others would begin
+// one term after another, and upset everyone when it comes back.
 //
 // # Which changes count
 //
@@ -84,12 +89,13 @@ const (
 	nobody int32 = -1
 )
 
-// role is what a broker is doing right now. Raft calls them follower, candidate
-// and leader.
+// role is what a broker is doing right now. Raft calls them follower,
+// pre-candidate, candidate and leader.
 type role int
 
 const (
 	following role = iota // it goes by what the leader says
+	asking                // it asks the others whether they would vote for it
 	standing              // it stands for election
 	leading               // it has won the election
 )
@@ -135,7 +141,7 @@ type raft struct {
 type peer struct {
 	id int32
 
-	saysYes bool // while standing for election: it voted for this one
+	saysYes bool // while asking or standing: it said yes
 
 	// While leading:
 	has     int64 // it has the same journal up to this change, on its disk
@@ -154,12 +160,14 @@ type message struct {
 
 // voteRequest says: I would like to lead. This is how good my journal is.
 type voteRequest struct {
+	trial      bool  // it only asks: would you vote for me?
 	lastNumber int64 // the last change in its journal
 	lastTerm   int64
 }
 
 type voteAnswer struct {
-	yes bool
+	trial bool // the answer to a trial
+	yes   bool
 }
 
 // appendRequest says: I am the leader. After the change with this number and
@@ -213,7 +221,7 @@ func (r *raft) tick() {
 	if r.role != leading {
 		r.silence++
 		if r.silence >= r.patience {
-			r.stand()
+			r.ask()
 		}
 		return
 	}
@@ -256,7 +264,7 @@ func (r *raft) receive(m message) {
 
 	switch body := m.body.(type) {
 	case voteRequest:
-		r.answer(from, voteAnswer{yes: !old && r.vote(from, body)})
+		r.answer(from, voteAnswer{trial: body.trial, yes: !old && r.vote(from, body)})
 	case appendRequest:
 		if old {
 			// This one thinks that it leads. The answer has the newer term in
@@ -278,17 +286,27 @@ func (r *raft) receive(m message) {
 
 // ---- elections ----
 
-// stand is called when this broker has not heard from a leader for too long. It
-// begins a new term, and stands for election in it.
+// ask is called when this broker has not heard from a leader for too long. It
+// asks the others whether they would vote for it.
+func (r *raft) ask() {
+	r.role = asking
+	r.requestVotes()
+}
+
+// stand begins a new term, and stands for election in it.
 func (r *raft) stand() {
 	r.role = standing
-	r.leader = nobody
 	r.term++
 	r.votedFor = r.id
-	r.bePatient() // if nobody wins, it tries again after a while
+	r.requestVotes()
+}
+
+func (r *raft) requestVotes() {
+	r.leader = nobody
+	r.bePatient() // if this comes to nothing, it asks again after a while
 	for _, p := range r.others {
 		p.saysYes = false
-		r.request(p, voteRequest{lastNumber: r.last(), lastTerm: r.termOf(r.last())})
+		r.request(p, voteRequest{trial: r.role == asking, lastNumber: r.last(), lastTerm: r.termOf(r.last())})
 	}
 	r.countVotes() // for a broker without others its own vote is enough
 }
@@ -304,6 +322,12 @@ func (r *raft) vote(from *peer, request voteRequest) bool {
 	if !goodEnough {
 		return false
 	}
+
+	if request.trial {
+		// This promises nothing, and nothing has to be remembered. As long as
+		// there is a leader, there is no need for another one.
+		return r.leader == nobody || r.silence >= electionTicks
+	}
 	if r.votedFor != nobody && r.votedFor != from.id {
 		return false // its vote is gone
 	}
@@ -314,14 +338,15 @@ func (r *raft) vote(from *peer, request voteRequest) bool {
 
 // countVote takes in the answer to a vote request.
 func (r *raft) countVote(from *peer, answer voteAnswer) {
-	if r.role == standing && answer.yes {
+	expected := r.role == asking && answer.trial || r.role == standing && !answer.trial
+	if expected && answer.yes {
 		from.saysYes = true
 		r.countVotes()
 	}
 }
 
-// countVotes looks whether most of the brokers have said yes by now. If so,
-// this one leads.
+// countVotes looks whether most of the brokers have said yes by now. If so, a
+// broker that was asking stands for election, and one that stood leads.
 func (r *raft) countVotes() {
 	votes := 1 // its own
 	for _, p := range r.others {
@@ -329,7 +354,13 @@ func (r *raft) countVotes() {
 			votes++
 		}
 	}
-	if votes >= r.most() {
+	if votes < r.most() {
+		return
+	}
+	switch r.role {
+	case asking:
+		r.stand()
+	case standing:
 		r.lead()
 	}
 }
@@ -338,6 +369,7 @@ func (r *raft) countVotes() {
 func (r *raft) lead() {
 	r.role = leading
 	r.leader = r.id
+	r.silence = 0 // it always hears from itself
 	for _, p := range r.others {
 		// What this broker knew about the others may not be true any more.
 		// Most likely their journals are the same as its own. If not, their
