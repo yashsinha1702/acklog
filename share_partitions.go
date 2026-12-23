@@ -60,7 +60,7 @@ const (
 )
 
 // messageState is the state of a message in a shared partition. These numbers
-// are also in the file on disk, so they have to stay what they are.
+// are also in the files on disk, so they have to stay what they are.
 type messageState int8
 
 const (
@@ -286,20 +286,6 @@ func (p *sharedPartition) dropDone() {
 	}
 	p.messages = p.messages[done:]
 	p.start += int64(done)
-}
-
-// cutOffAt forgets what is known about the messages from an offset on: the
-// offset where the log ends. It returns whether there was anything to forget.
-func (p *sharedPartition) cutOffAt(logEnd int64) bool {
-	if p.start+int64(len(p.messages)) <= logEnd {
-		return false
-	}
-	if p.start >= logEnd {
-		p.start, p.messages = logEnd, nil
-	} else {
-		p.messages = p.messages[:logEnd-p.start]
-	}
-	return true
 }
 
 // nextUnlock returns when the first lock in the partition runs out. If no

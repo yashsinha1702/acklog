@@ -22,6 +22,7 @@ type producedTopic struct {
 type producedBatch struct {
 	partition int32
 	batch     []byte
+	change    *pendingChange // the batch on its way through the journal, unless it was turned away before
 
 	errorCode  int16
 	baseOffset int64 // the offset its first message got
@@ -48,11 +49,22 @@ func (s *Server) handleProduce(header requestHeader, r *reader) ([]byte, error) 
 		return nil, r.err
 	}
 
+	// First every batch is handed to the journal, and only then does the broker
+	// wait. That way it is one wait for the disk for the whole request.
+	for i := range topics {
+		for j := range topics[i].batches {
+			b := &topics[i].batches[j]
+			b.change, b.errorCode = s.addBatch(acks, topics[i].name, b.partition, b.batch)
+		}
+	}
 	somethingFailed, somethingStored := false, false
 	for i := range topics {
 		for j := range topics[i].batches {
 			b := &topics[i].batches[j]
-			b.errorCode, b.baseOffset = s.storeBatch(acks, topics[i].name, b.partition, b.batch)
+			b.baseOffset = -1
+			if b.errorCode == errorNone {
+				b.baseOffset, b.errorCode = waitUntilStored(b.change, topics[i].name, b.partition)
+			}
 			if b.errorCode == errorNone {
 				somethingStored = true
 			} else {
@@ -107,35 +119,41 @@ func (s *Server) handleProduce(header requestHeader, r *reader) ([]byte, error) 
 	return w.buf, nil
 }
 
-// storeBatch adds one batch to its partition. It returns a Kafka error code
-// and the offset that the batch's first message got.
-func (s *Server) storeBatch(acks int16, topicName string, partition int32, batch []byte) (int16, int64) {
+// addBatch hands one batch to the journal, which adds it to its partition. If
+// there is something wrong with the batch, addBatch turns it away and returns
+// an error code.
+func (s *Server) addBatch(acks int16, topicName string, partition int32, batch []byte) (*pendingChange, int16) {
 	if acks < -1 || acks > 1 {
-		return errorInvalidRequiredAcks, -1
+		return nil, errorInvalidRequiredAcks
 	}
 
 	t, found := s.topics.get(topicName)
 	if !found || partition < 0 || int(partition) >= len(t.partitions) {
-		return errorUnknownTopicOrPartition, -1
+		return nil, errorUnknownTopicOrPartition
 	}
 
-	info, err := checkBatch(batch)
+	_, err := checkBatch(batch)
 	if err == errOldBatchFormat {
-		return errorUnsupportedForMessageFormat, -1
+		return nil, errorUnsupportedForMessageFormat
 	}
 	if err != nil {
-		return errorCorruptMessage, -1
+		return nil, errorCorruptMessage
 	}
+	return s.topics.addBatch(t, partition, batch), errorNone
+}
 
-	baseOffset, err := t.partitions[partition].append(batch, info)
+// waitUntilStored waits until a batch is stored. It returns the offset that the
+// batch's first message got, or -1 and a Kafka error code.
+func waitUntilStored(change *pendingChange, topicName string, partition int32) (int64, int16) {
+	baseOffset, err := change.wait()
 	switch {
 	case err == errOutOfOrderSequence:
-		return errorOutOfOrderSequenceNumber, -1
+		return -1, errorOutOfOrderSequenceNumber
 	case err == errOldProducerEpoch:
-		return errorInvalidProducerEpoch, -1
+		return -1, errorInvalidProducerEpoch
 	case err != nil:
 		log.Printf("storing a batch for %s partition %d: %v", topicName, partition, err)
-		return errorKafkaStorage, -1
+		return -1, errorKafkaStorage
 	}
-	return errorNone, baseOffset
+	return baseOffset, errorNone
 }

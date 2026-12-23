@@ -39,18 +39,19 @@ func (ts *testShares) expectHandedOut(group, member string, at topicPartition, l
 	}
 }
 
-// ---- the file ----
+// ---- the change in the journal ----
 
-// The layout of an entry, byte by byte. The files of an older broker have to
-// stay readable, so this may not change.
-func TestSharedPartitionEntryBytes(t *testing.T) {
+// The layout of the change, byte by byte. A later version of the broker has to
+// read what this one writes, so this may not change.
+func TestShareChangeBytes(t *testing.T) {
 	key := sharedPartitionKey{group: "jobs", topic: topicID{0xaa, 0xbb, 15: 0xcc}, index: 2}
 	p := &sharedPartition{start: 258}
 	p.lock("ana", 258, 262, after(30))
 	p.acknowledge("ana", []acknowledgement{one(260, 260, ackAccept), one(261, 262, ackRelease)})
 	expectPicture(t, p, "258|aax..")
 
-	want := encodeEntry([]byte{
+	want := []byte{
+		4,                              // the kind of change
 		0, 0, 0, 4, 'j', 'o', 'b', 's', // group
 		0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xcc, // topic ID
 		0, 0, 0, 2, // partition
@@ -65,15 +66,16 @@ func TestSharedPartitionEntryBytes(t *testing.T) {
 		0,    // free
 		0, 1, // handed out once
 		0, 0, 0, 2, // 2 messages: 261 and 262
-	})
-	got := encodeSharedPartition(key, p)
+	}
+	got := shareChange(key, p)
 	if !bytes.Equal(got, want) {
-		t.Fatalf("entry bytes\n got: %v\nwant: %v", got, want)
+		t.Fatalf("bytes of the change\n got: %v\nwant: %v", got, want)
 	}
 
 	// Read back, a locked message is locked for nobody in particular.
-	fields, _ := decodeEntry(got)
-	gotKey, back := readSharedPartition(fields)
+	fields := &reader{buf: got[1:]}
+	gotKey := readPartitionKey(fields)
+	back := readSharedPartition(fields)
 	if fields.err != nil || gotKey != key || back.start != 258 {
 		t.Errorf("read back: %+v from offset %d (error: %v), want %+v from offset 258", gotKey, back.start, fields.err, key)
 	}
@@ -84,8 +86,8 @@ func TestSharedPartitionEntryBytes(t *testing.T) {
 	}
 }
 
-// Whatever state a partition is in, it comes back from its entry the same.
-func TestEveryStateOfAPartitionFitsInAnEntry(t *testing.T) {
+// Whatever state a partition is in, it comes back from the journal the same.
+func TestEveryStateOfAPartitionFitsInAChange(t *testing.T) {
 	random := rand.New(rand.NewSource(1))
 	for i := 0; i < 500; i++ {
 		p := &sharedPartition{start: random.Int63()}
@@ -102,48 +104,13 @@ func TestEveryStateOfAPartitionFitsInAnEntry(t *testing.T) {
 		key := sharedPartitionKey{group: strings.Repeat("g", random.Intn(300)), index: random.Int31()}
 		random.Read(key.topic[:])
 
-		fields, _ := decodeEntry(encodeSharedPartition(key, p))
-		gotKey, back := readSharedPartition(fields)
+		fields := &reader{buf: shareChange(key, p)[1:]}
+		gotKey := readPartitionKey(fields)
+		back := readSharedPartition(fields)
 		if fields.err != nil || len(fields.buf) != 0 || gotKey != key || !reflect.DeepEqual(back, p) {
 			t.Fatalf("partition %d came back different: %+v %+v (error: %v)", i, gotKey, back, fields.err)
 		}
 	}
-}
-
-// An entry can be whole and still have too few fields. Nothing of it may be
-// taken in.
-func TestAShareEntryWithTooFewFieldsIsNotTakenIn(t *testing.T) {
-	ts := newTestShares(t)
-	p0 := ts.partition("orders", 0)
-	ts.fill(p0, 10)
-
-	good := &sharedPartition{start: 3}
-	good.lock("a", 3, 4, after(30))
-	var fields writer
-	fields.bytes([]byte("g"))
-	fields.uuid(p0.topic.id)
-	fields.int32(0)
-	fields.int64(7)
-	fields.arrayLength(1) // and then the run is missing
-	contents := append(encodeSharedPartition(keyFor("g", p0), good), encodeEntry(append(fields.buf, 2))...)
-	if err := os.WriteFile(filepath.Join(ts.dataDir, sharesFileName), contents, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	ts = ts.restarted()
-	ts.expectPicture("g", ts.partition("orders", 0), "3|..")
-}
-
-// Old brokers have left data folders without this file. Their share groups
-// were forgotten in every restart anyway, so they start from the beginning.
-func TestADataFolderWithoutAShareStateFile(t *testing.T) {
-	ts := newTestShares(t)
-	p0 := ts.partition("orders", 0)
-	ts.fill(p0, 3)
-	if err := os.Remove(filepath.Join(ts.dataDir, sharesFileName)); err != nil {
-		t.Fatal(err)
-	}
-	again := ts.restarted()
-	again.expectHandedOut("g", "a", again.partition("orders", 0), 10, lockedRange{first: 0, last: 2, deliveries: 1})
 }
 
 // ---- after a restart ----
@@ -242,319 +209,122 @@ func TestAGroupWithAVeryLongName(t *testing.T) {
 	again.expectPicture(group, again.partition("orders", 0), "3|..")
 }
 
-// ---- topics that are gone, and logs that have become shorter ----
-
-// The folder of a topic is not there when the broker starts, and it is back
-// the next time. The share groups have not forgotten what they did, and the
-// other topics have not noticed anything.
-func TestATopicThatIsAwayForAWhile(t *testing.T) {
-	ts := newTestShares(t)
-	orders := []topicPartition{ts.partition("orders", 0), ts.partition("orders", 1), ts.partition("orders", 2)}
-	others := func() (list []topicPartition) {
-		for _, name := range []string{"payments", "refunds", "returns"} {
-			for index := int32(0); index < 3; index++ {
-				list = append(list, ts.partition(name, index))
-			}
-		}
-		return list
-	}
-	for _, at := range append(others(), orders...) {
-		ts.fill(at, 5)
-		ts.handOut("g", "a", []topicPartition{at}, 5, maxFetchBytes)
-	}
-	for _, at := range orders {
-		ts.mustAcknowledge("g", "a", at, one(0, 2, ackAccept))
-	}
-	ts.topics.close()
-
-	folder, elsewhere := filepath.Join(ts.dataDir, "orders"), filepath.Join(t.TempDir(), "orders")
-	if err := os.Rename(folder, elsewhere); err != nil {
-		t.Fatal(err)
-	}
-	ts = ts.restarted()
-	for _, at := range others() {
-		ts.expectPicture("g", at, "0|.....")
-	}
-	// The broker works, and starts its state file again in the meantime.
-	ts.state.tidyAbove = 1
-	for offset := int64(0); offset < 5; offset++ {
-		for _, at := range others() {
-			ts.expectHandedOut("g", "a", at, 1, lockedRange{first: offset, last: offset, deliveries: 2})
-			ts.mustAcknowledge("g", "a", at, one(offset, offset, ackAccept))
-		}
-	}
-	ts.topics.close()
-
-	if err := os.Rename(elsewhere, folder); err != nil {
-		t.Fatal(err)
-	}
-	ts = ts.restarted()
-	for index := int32(0); index < 3; index++ {
-		at := ts.partition("orders", index)
-		ts.expectPicture("g", at, "3|..")
-		ts.expectHandedOut("g", "a", at, 10, lockedRange{first: 3, last: 4, deliveries: 2})
-	}
-	for _, at := range others() {
-		ts.expectPicture("g", at, "5|")
-	}
-}
-
-// The same for a topic that has lost one of its partitions.
-func TestAPartitionThatIsAwayForAWhile(t *testing.T) {
-	ts := newTestShares(t)
-	p2 := ts.partition("orders", 2)
-	ts.fill(p2, 5)
-	ts.handOut("g", "a", []topicPartition{p2}, 10, maxFetchBytes)
-	ts.mustAcknowledge("g", "a", p2, one(0, 1, ackAccept))
-	ts.topics.close()
-
-	file, elsewhere := filepath.Join(ts.dataDir, "orders", "2.log"), filepath.Join(t.TempDir(), "2.log")
-	if err := os.Rename(file, elsewhere); err != nil {
-		t.Fatal(err)
-	}
-	ts = ts.restarted()
-	ts.topics.close()
-	if err := os.Rename(elsewhere, file); err != nil {
-		t.Fatal(err)
-	}
-	ts = ts.restarted()
-	ts.expectPicture("g", ts.partition("orders", 2), "2|...")
-}
-
-// A new topic with the name of an old one is another topic. Its messages are
-// all new to the group.
-func TestANewTopicWithAnOldName(t *testing.T) {
-	ts := newTestShares(t)
-	p0 := ts.partition("orders", 0)
-	ts.fill(p0, 5)
-	ts.handOut("g", "a", []topicPartition{p0}, 10, maxFetchBytes)
-	ts.mustAcknowledge("g", "a", p0, one(0, 4, ackAccept))
-	ts.topics.close()
-	if err := os.RemoveAll(filepath.Join(ts.dataDir, "orders")); err != nil {
-		t.Fatal(err)
-	}
-
-	ts = ts.restarted()
-	p0 = ts.partition("orders", 0)
-	ts.fill(p0, 3)
-	ts.expectHandedOut("g", "a", p0, 10, lockedRange{first: 0, last: 2, deliveries: 1})
-}
-
-// After a power cut the log can be shorter than it was (with -fsync=false, or
-// if the disk damaged the end of it). New messages then get offsets that the
-// group has seen before. The group must be handed them all the same, and also
-// if the broker is restarted once more before anyone asks for them.
-func TestTheLogHasLostItsEnd(t *testing.T) {
-	cases := []struct {
-		what string
-		keep int    // how many of the 10 messages are still there
-		want string // what the group knows after the restart
-	}{
-		{"nothing is lost", 10, "2|......"},
-		{"only new messages are lost", 8, "2|......"},
-		{"messages in play are lost", 5, "2|..."},
-		{"all messages in play are lost", 2, "2|"},
-		{"done messages are lost too", 1, "1|"},
-		{"everything is lost", 0, "0|"},
-	}
-	for _, c := range cases {
-		t.Run(c.what, func(t *testing.T) {
-			lines := captureLog(t)
-			ts := newTestShares(t)
-			p0 := ts.partition("orders", 0)
-			sizes := ts.fill(p0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
-			ts.handOut("g", "a", []topicPartition{p0}, 8, maxFetchBytes)
-			ts.mustAcknowledge("g", "a", p0, one(0, 1, ackAccept))
-			ts.expectPicture("g", p0, "2|aaaaaa")
-			ts.topics.close()
-
-			left := int64(0)
-			for _, size := range sizes[:c.keep] {
-				left += size
-			}
-			if err := os.Truncate(filepath.Join(ts.dataDir, "orders", "0.log"), left); err != nil {
-				t.Fatal(err)
-			}
-
-			ts = ts.restarted()
-			p0 = ts.partition("orders", 0)
-			ts.expectPicture("g", p0, c.want)
-
-			// The broker says so if the group had been handed what is lost.
-			line := fmt.Sprintf(`share group "g", topic "orders" partition 0: the group has been handed messages from offset %d on that are not in the log any more`, c.keep)
-			if said := strings.Contains(lines.String(), line); said != (c.keep < 8) {
-				t.Errorf("the broker logged %q", lines)
-			}
-			lines.Reset()
-
-			// The log grows past its old end, and the broker restarts again.
-			ts.fill(p0, 20)
-			ts = ts.restarted()
-			p0 = ts.partition("orders", 0)
-			ts.expectPicture("g", p0, c.want)
-			if lines.Len() > 0 {
-				t.Errorf("at the second restart the broker logged %q, want nothing", lines)
-			}
-
-			// Every message that is not done comes, and the new ones are new.
-			known := min(int64(c.keep), 8)
-			next := min(int64(c.keep), 2)
-			for next < known {
-				pieces, _ := ts.handOut("g", "a", []topicPartition{p0}, int(known-next), maxFetchBytes)
-				if got := pieces[0].ranges; !reflect.DeepEqual(got, []lockedRange{{first: next, last: known - 1, deliveries: 2}}) {
-					t.Errorf("the messages from before came as %v, want %d to %d for the second time", got, next, known-1)
-				}
-				next = known
-			}
-			ts.expectHandedOut("g", "a", p0, 100, lockedRange{first: known, last: int64(c.keep) + 19, deliveries: 1})
-		})
-	}
-}
-
-// What was cut off has to be on the disk before the first message is handed
-// out, like everything else that a consumer relies on.
-func TestWhatIsCutOffAtTheStartIsMadeSafe(t *testing.T) {
-	captureLog(t)
-	ts := newTestShares(t)
-	p0 := ts.partition("orders", 0) // it has no messages
-	path := filepath.Join(t.TempDir(), sharesFileName)
-	if err := os.WriteFile(path, encodeSharedPartition(keyFor("g", p0), &sharedPartition{start: 5}), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	store, err := openShareStore(path, ts.topics, true)
-	if err != nil {
-		t.Fatalf("opening the share store: %v", err)
-	}
-	defer store.close()
-	if j := store.state; j.written == 0 || j.safe != j.written {
-		t.Errorf("after the start %d writes were made and %d are safe, want at least one, and all of them safe", j.written, j.safe)
-	}
-}
-
 // ---- what is written when ----
 
-func TestWhatIsWrittenIntoTheShareStateFileAndWhen(t *testing.T) {
-	ts := newTestShares(t)
-	ts.state.syncWrites = true
-	syncs := 0
-	ts.state.waitForDisk = func(*os.File) error {
-		syncs++
-		return nil
-	}
-	written := ts.state.written
-	expect := func(what string, writes int64) {
-		t.Helper()
-		if got := ts.state.written - written; got != writes {
-			t.Errorf("%s: %d writes, want %d", what, got, writes)
-		}
-		if syncs != 0 {
-			t.Errorf("%s: the store waited for the disk while everyone else has to wait for the store", what)
-		}
-		written, syncs = ts.state.written, 0
-	}
-
+func TestWhatShareGroupsWriteAndWhen(t *testing.T) {
+	ts := &testShares{t: t, storage: openTestStorage(t, t.TempDir(), true), clock: after(0)}
+	ts.shareStore = ts.storage.shares
+	ts.now = func() time.Time { return ts.clock }
+	journal := ts.storage.journal
 	p0, p1, p2 := ts.partition("orders", 0), ts.partition("orders", 1), ts.partition("orders", 2)
 	all := []topicPartition{p0, p1, p2}
+
+	var syncs atomic.Int64
+	journal.waitForDisk = func(*os.File) error {
+		syncs.Add(1)
+		return nil
+	}
+	settle(t, ts.storage)
+	written := journal.next
+	syncs.Store(0)
+	expect := func(what string, changes, waits int64) {
+		t.Helper()
+		settle(t, ts.storage) // this is one change and one wait itself
+		if got := journal.next - written - 1; got != changes {
+			t.Errorf("%s: %d changes, want %d", what, got, changes)
+		}
+		if got := syncs.Load() - 1; got != waits {
+			t.Errorf("%s: the broker waited for the disk %d times, want %d", what, got, waits)
+		}
+		written = journal.next
+		syncs.Store(0)
+	}
+
 	ts.open(1, "g", "a", all...)
-	expect("opening a session", 0)
+	expect("opening a session", 0, 0)
 	ts.handOut("g", "a", all, 100, maxFetchBytes)
-	expect("asking when there is nothing", 0)
+	expect("asking when there is nothing", 0, 0)
 
 	for _, at := range all {
 		ts.fill(at, 10)
 	}
+	expect("three batches of messages", 3, 3)
 	ts.handOut("g", "a", all, 25, maxFetchBytes)
-	expect("handing out messages from three partitions", 1)
+	expect("handing out messages from three partitions", 3, 0)
 	ts.expectPicture("g", p2, "0|aaaaa")
 
 	if code := ts.acknowledge("g", "a", p0, []acknowledgement{one(0, 3, ackAccept), one(50, 50, ackAccept)}); code != errorInvalidRecordState {
 		t.Errorf("acknowledging a message that was not handed out: error %d", code)
 	}
-	expect("acknowledgements that are refused", 0)
+	expect("acknowledgements that are refused", 0, 0)
 	ts.mustAcknowledge("g", "a", p0, one(0, 3, ackAccept), one(4, 5, ackRelease))
-	expect("acknowledgements that are taken in", 1)
+	expect("acknowledgements that are taken in", 1, 1)
 
 	// Locks that end by themselves. A restart right after comes to the same.
 	ts.leave("g", "a")
 	ts.expectPicture("g", p0, "4|......")
-	expect("a session that ends", 0)
-	for _, at := range all {
-		ts.ifRestarted().expectPicture("g", at, ts.picture("g", at))
+	expect("a session that ends", 0, 0)
+	again := ts.ifRestarted()
+	for index := int32(0); index < 3; index++ {
+		again.expectPicture("g", again.partition("orders", index), ts.picture("g", ts.partition("orders", index)))
 	}
+	expect("looking at a copy", 1, 1) // the copy has made sure that everything is written
 
 	ts.open(2, "g", "b", all...)
 	ts.handOut("g", "b", all, 100, maxFetchBytes)
-	expect("handing out again", 1)
+	expect("handing out again", 3, 0)
 	ts.connectionClosed(2)
-	expect("a connection that ends", 0)
+	expect("a connection that ends", 0, 0)
 	ts.handOut("g", "c", all, 100, maxFetchBytes)
-	written = ts.state.written
+	expect("handing out once more", 3, 0)
 	ts.advance(shareLockTime)
 	if code := ts.acknowledge("g", "c", p0, []acknowledgement{one(4, 4, ackAccept)}); code != errorInvalidRecordState {
 		t.Errorf("acknowledging too late: error %d", code)
 	}
-	expect("a lock that runs out", 0)
-	again := ts.ifRestarted()
-	again.expectPicture("g", p0, ts.picture("g", p0))
-	again.expectHandedOut("g", "d", p0, 1, lockedRange{first: 4, last: 4, deliveries: 4})
+	expect("a lock that runs out", 0, 0)
+	again = ts.ifRestarted()
+	again.expectPicture("g", again.partition("orders", 0), ts.picture("g", p0))
+	again.expectHandedOut("g", "d", again.partition("orders", 0), 1, lockedRange{first: 4, last: 4, deliveries: 4})
 }
 
-// The state file is started again when it has grown long. That may not change
-// what the next broker finds in it.
-func TestTheShareStateFileIsStartedAgainWhileItIsUsed(t *testing.T) {
+// Checkpoints come and go while a group works. That may not change what the
+// next broker finds.
+func TestShareGroupsAndCheckpoints(t *testing.T) {
 	ts := newTestShares(t)
-	ts.state.tidyAbove = 500
+	ts.storage.journal.checkpointAfter = 2000
 	p0, p1 := ts.partition("orders", 0), ts.partition("orders", 1)
 	ts.fill(p0, 300)
 	ts.fill(p1, 300)
 	ts.handOut("g", "looks only", []topicPartition{ts.partition("orders", 2)}, 1, maxFetchBytes)
-	path := filepath.Join(ts.dataDir, sharesFileName)
 
-	startedAgain := 0
 	for offset := int64(0); offset < 300; offset++ {
-		before := fileSize(t, path)
 		ts.handOut("g", "a", []topicPartition{p0, p1}, 1, maxFetchBytes)
 		ts.handOut("g", "a", []topicPartition{p1, p0}, 1, maxFetchBytes)
 		ts.mustAcknowledge("g", "a", p0, one(offset, offset, ackAccept))
-		if fileSize(t, path) < before {
-			startedAgain++
-		}
 		if offset%10 != 0 {
 			continue
 		}
 		again := ts.ifRestarted()
 		if len(again.partitions) != 2 {
-			t.Fatalf("the state file has %d partitions, want the 2 that messages were handed out from", len(again.partitions))
+			t.Fatalf("after a restart the group has %d partitions, want the 2 that messages were handed out from", len(again.partitions))
 		}
-		again.expectPicture("g", p0, strings.ReplaceAll(ts.picture("g", p0), "a", "."))
-		again.expectPicture("g", p1, strings.ReplaceAll(ts.picture("g", p1), "a", "."))
+		again.expectPicture("g", again.partition("orders", 0), strings.ReplaceAll(ts.picture("g", p0), "a", "."))
+		again.expectPicture("g", again.partition("orders", 1), strings.ReplaceAll(ts.picture("g", p1), "a", "."))
 	}
-	if startedAgain < 10 {
-		t.Errorf("the state file was started again %d times, too few for this test to mean much", startedAgain)
+	// 900 changes of 60 to 80 bytes went through the journal.
+	if files := journalFiles(t, ts.storage.dir); files == "1" {
+		t.Errorf("there was no checkpoint, so this test does not mean much")
 	}
 }
 
 // ---- telling the consumer ----
 
-// blockTheDisk makes every sync of the share state file wait for the test. It
-// says on the first channel that a sync has begun, and ends when something
-// comes in on the second.
-func blockTheDisk(server *Server) (begins, mayFinish chan bool) {
-	begins, mayFinish = make(chan bool), make(chan bool)
-	server.shares.state.syncWrites = true
-	server.shares.state.waitForDisk = func(*os.File) error {
-		begins <- true
-		<-mayFinish
-		return nil
-	}
-	return begins, mayFinish
-}
-
 // The promise to a consumer: once it hears that its acknowledgements were
 // taken in, they are on the disk. This goes for both requests.
 func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
-	server, orders := serverWithOrders(t, 6)
-	begins, mayFinish := blockTheDisk(server)
+	server, orders := serverWithOrders(t, 6, 1)
+	server.storage.journal.syncWrites = true
+	begins, finish := blockDisk(server.storage.journal)
 
 	// Handing out waits for no disk. If it did, this would never return.
 	request := shareFetchFor("workers", "ana", 0, of(orders, 0))
@@ -583,7 +353,7 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 	ask(shareAcknowledgeBytes("workers", "ana", 1, of(orders, 0, one(0, 1, ackAccept))))
 	<-begins
 	expectNoAnswerYet("ShareAcknowledge")
-	mayFinish <- true
+	finish <- nil
 	if answer := decodeShareAcknowledge(t, <-answers); answer.errorOf(t, orders, 0) != errorNone {
 		t.Errorf("ShareAcknowledge: %+v", answer)
 	}
@@ -592,8 +362,8 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 	<-begins
 	expectNoAnswerYet("ShareFetch")
 	// While Ana waits for the disk, nobody else has to wait for her.
-	expectLocked(t, shareFetch(t, server, 2, shareFetchFor("workers", "bo", 0, of(orders, 0))), orders, 0, lockedRange{first: 4, last: 5, deliveries: 1})
-	mayFinish <- true
+	expectLocked(t, shareFetch(t, server, 2, shareFetchFor("workers", "bo", 0, of(orders, 0))), orders, 0, lockedRange{first: 4, last: 6, deliveries: 1})
+	finish <- nil
 	if p := decodeShareFetch(t, <-answers).partition(orders, 0); p == nil || p.ackErrorCode != errorNone {
 		t.Errorf("ShareFetch: %+v", p)
 	}
@@ -602,38 +372,43 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 	ask(shareAcknowledgeBytes("workers", "ana", closeSessionEpoch, of(orders, 0, one(3, 3, ackAccept))))
 	<-begins
 	expectNoAnswerYet("the closing request")
-	mayFinish <- true
+	finish <- nil
 	<-answers
 
 	// A request with nothing in it that was taken in has nothing to wait for,
 	// even though the disk does not have Cy's hand-out yet.
-	produceTo(t, server, "orders", 0, 1)
-	expectLocked(t, shareFetch(t, server, 3, shareFetchFor("workers", "cy", 0, of(orders, 0))), orders, 0, lockedRange{first: 6, last: 6, deliveries: 1})
-	if code := shareAcknowledge(t, server, "workers", "cy", 1, of(orders, 0, one(4, 4, ackAccept))).errorOf(t, orders, 0); code != errorInvalidRecordState {
-		t.Errorf("acknowledging a message of somebody else: error %d", code)
+	server.shares.connectionClosed(2) // Bo goes away, and message 4 to 6 are free again
+	expectLocked(t, shareFetch(t, server, 3, shareFetchFor("workers", "cy", 0, of(orders, 0))), orders, 0, lockedRange{first: 4, last: 6, deliveries: 2})
+	if code := shareAcknowledge(t, server, "workers", "cy", 1, of(orders, 0, one(3, 3, ackAccept))).errorOf(t, orders, 0); code != errorInvalidRecordState {
+		t.Errorf("acknowledging a message that is done: error %d", code)
 	}
+	server.storage.journal.waitForDisk = (*os.File).Sync
 }
 
+// While the disk is busy with something else, all partitions of the request get
+// in line. So the next sync covers them all.
 func TestAllPartitionsOfARequestShareOneSync(t *testing.T) {
 	server, orders := serverWithOrders(t, 3)
 	produceTo(t, server, "orders", 1, 3)
 	produceTo(t, server, "orders", 2, 3)
-	syncs := 0
-	server.shares.state.syncWrites = true
-	server.shares.state.waitForDisk = func(*os.File) error {
-		syncs++
-		return nil
-	}
-
 	shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0), of(orders, 1), of(orders, 2)))
-	if syncs != 0 {
-		t.Errorf("handing out messages needed %d syncs, want none", syncs)
-	}
-	shareAcknowledge(t, server, "workers", "ana", 1,
-		of(orders, 0, one(0, 2, ackAccept)), of(orders, 1, one(0, 2, ackAccept)), of(orders, 2, one(0, 0, ackAccept)))
-	if syncs != 1 {
-		t.Errorf("acknowledging in three partitions needed %d syncs, want 1", syncs)
-	}
+	server.storage.journal.syncWrites = true
+	begins, finish := blockDisk(server.storage.journal)
+	server.topics.addBatch(orders, 0, makeBatch("a"))
+	<-begins
+
+	answered := make(chan bool)
+	go func() {
+		shareAcknowledge(t, server, "workers", "ana", 1,
+			of(orders, 0, one(0, 2, ackAccept)), of(orders, 1, one(0, 2, ackAccept)), of(orders, 2, one(0, 0, ackAccept)))
+		answered <- true
+	}()
+	waitForLine(t, server.storage.journal, 3)
+	finish <- nil
+	<-begins
+	finish <- nil
+	<-answered
+	server.storage.journal.waitForDisk = (*os.File).Sync
 }
 
 // Thirty consumers each finish a message at the same moment, on a disk that
@@ -642,8 +417,8 @@ func TestConsumersShareSyncs(t *testing.T) {
 	const consumers = 30
 	server, orders := serverWithOrders(t, consumers)
 	var syncs atomic.Int64
-	server.shares.state.syncWrites = true
-	server.shares.state.waitForDisk = func(*os.File) error {
+	server.storage.journal.syncWrites = true
+	server.storage.journal.waitForDisk = func(*os.File) error {
 		time.Sleep(20 * time.Millisecond)
 		syncs.Add(1)
 		return nil
@@ -676,18 +451,18 @@ func TestConsumersShareSyncs(t *testing.T) {
 
 // ---- when the disk fails ----
 
-// If the state file cannot be written, a consumer hears that its messages were
+// If the journal cannot be written, a consumer hears that its messages were
 // not taken in, and no more messages are handed out until the broker is
 // started again. What was stored before is still there then.
-func TestShareGroupsStopWhenTheStateFileCannotBeWritten(t *testing.T) {
-	failures := map[string]func(j *stateFile){
-		"a write fails": func(j *stateFile) { j.file.Close() },
-		"a sync fails": func(j *stateFile) {
+func TestShareGroupsStopWhenTheJournalCannotBeWritten(t *testing.T) {
+	failures := map[string]func(j *journal){
+		"a write fails": func(j *journal) { j.file.Close() },
+		"a sync fails": func(j *journal) {
 			j.syncWrites = true
 			j.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
 		},
 	}
-	for what, breakStateFile := range failures {
+	for what, breakJournal := range failures {
 		t.Run(what, func(t *testing.T) {
 			lines := captureLog(t)
 			server, orders := serverWithOrders(t, 6)
@@ -697,7 +472,7 @@ func TestShareGroupsStopWhenTheStateFileCannotBeWritten(t *testing.T) {
 			shareFetch(t, server, 1, open)
 			shareAcknowledge(t, server, "workers", "ana", 1, of(orders, 0, one(0, 0, ackAccept)))
 
-			breakStateFile(server.shares.state)
+			breakJournal(server.storage.journal)
 			answer := shareAcknowledge(t, server, "workers", "ana", 2, of(orders, 0, one(1, 1, ackAccept)), of(orders, 1))
 			if answer.errorCode != errorNone || answer.errorOf(t, orders, 0) != errorKafkaStorage || answer.errorOf(t, orders, 1) != errorNone {
 				t.Errorf("acknowledging: %+v, want error %d for partition 0", answer, errorKafkaStorage)
@@ -724,12 +499,12 @@ func TestShareGroupsStopWhenTheStateFileCannotBeWritten(t *testing.T) {
 			if got := stateOf(server, "workers", orders, 1); got != "0|" {
 				t.Errorf("partition 1 is %q, want it untouched", got)
 			}
-			if logged := lines.String(); strings.Count(logged, "writing failed") != 1 || strings.Contains(logged, "giving up") {
+			if logged := lines.String(); strings.Count(logged, "cannot store anything") != 1 || strings.Contains(logged, "giving up") {
 				t.Errorf("the broker logged %q, want one line about the failure", logged)
 			}
 
 			// The broker is started again, on a disk that works.
-			server = openTestServer(t, server.topics.dir)
+			server = restarted(t, server)
 			orders, _ = server.topics.get("orders")
 			got := stateOf(server, "workers", orders, 0)
 			if what == "a write fails" && got != "1|..." {
@@ -754,8 +529,8 @@ func TestAFailedSyncIsToldForEveryPartition(t *testing.T) {
 	produceTo(t, server, "orders", 2, 3)
 	shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0), of(orders, 1), of(orders, 2)))
 
-	server.shares.state.syncWrites = true
-	server.shares.state.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+	server.storage.journal.syncWrites = true
+	server.storage.journal.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
 	answer := shareAcknowledge(t, server, "workers", "ana", 1,
 		of(orders, 0, one(0, 2, ackAccept)), of(orders, 1, one(7, 7, ackAccept)), of(orders, 2, one(0, 0, ackRelease)))
 	for index, want := range []int16{errorKafkaStorage, errorInvalidRecordState, errorKafkaStorage} {
@@ -765,38 +540,24 @@ func TestAFailedSyncIsToldForEveryPartition(t *testing.T) {
 	}
 }
 
-// The store itself says so too when it could not write something down.
-func TestTheShareStoreReportsAFailedWrite(t *testing.T) {
-	captureLog(t)
-	ts := newTestShares(t)
-	p0 := ts.partition("orders", 0)
-	ts.fill(p0, 3)
-	ts.handOut("g", "a", []topicPartition{p0}, 3, maxFetchBytes)
-	ts.state.file.Close()
-	for range 2 {
-		if code := ts.acknowledge("g", "a", p0, []acknowledgement{one(0, 0, ackAccept)}); code != errorKafkaStorage {
-			t.Errorf("acknowledging: error %d, want %d", code, errorKafkaStorage)
-		}
-	}
-	if _, _, err := ts.shareStore.handOut("g", "a", []topicPartition{p0}, 3, maxFetchBytes); err == nil {
-		t.Error("handing out: no error")
-	}
-}
-
-// The hand-out itself can be the first write that fails. The consumer gets
-// nothing then, so after a restart these messages count as never handed out.
+// Handing out does not wait for the journal. So if this is the first thing that
+// cannot be written, the consumer gets its messages all the same. It hears of
+// the failure when it says what became of them. After a restart the messages
+// are handed out again, and only their count is too low.
 func TestAHandOutThatCannotBeWrittenDown(t *testing.T) {
 	captureLog(t)
 	server, orders := serverWithOrders(t, 3)
-	server.shares.state.file.Close()
+	server.storage.journal.file.Close()
 
-	answer := shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0)))
-	if answer.errorCode != errorKafkaStorage || answer.errorMessage == "" || len(answer.partitions) != 0 {
-		t.Errorf("error %d (%q) and %d partitions; want error %d, a message and no partitions",
-			answer.errorCode, answer.errorMessage, len(answer.partitions), errorKafkaStorage)
+	expectLocked(t, shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0))), orders, 0, lockedRange{first: 0, last: 2, deliveries: 1})
+	if code := shareAcknowledge(t, server, "workers", "ana", 1, of(orders, 0, one(0, 2, ackAccept))).errorOf(t, orders, 0); code != errorKafkaStorage {
+		t.Errorf("acknowledging: error %d, want %d", code, errorKafkaStorage)
+	}
+	if answer := shareFetch(t, server, 2, shareFetchFor("workers", "bo", 0, of(orders, 0))); answer.errorCode != errorKafkaStorage {
+		t.Errorf("asking for messages: error %d, want %d", answer.errorCode, errorKafkaStorage)
 	}
 
-	server = openTestServer(t, server.topics.dir)
+	server = restarted(t, server)
 	orders, _ = server.topics.get("orders")
 	expectLocked(t, shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0))), orders, 0, lockedRange{first: 0, last: 2, deliveries: 1})
 }
@@ -804,16 +565,17 @@ func TestAHandOutThatCannotBeWrittenDown(t *testing.T) {
 // A real client asks again as soon as it has an answer, also if the answer
 // was an error. So a consumer that is willing to wait is told after that
 // time, and not thousands of times a second.
-func TestAConsumerWaitsForTheNewsThatTheStateFileIsBroken(t *testing.T) {
+func TestAConsumerWaitsForTheNewsThatTheJournalIsBroken(t *testing.T) {
 	captureLog(t)
 	server, orders := serverWithOrders(t, 3)
-	server.shares.state.file.Close()
+	server.storage.journal.file.Close()
+	if code, _ := server.topics.create("payments", 1, false); code != errorKafkaStorage {
+		t.Errorf("creating a topic: error %d, want %d", code, errorKafkaStorage)
+	}
 
 	request := shareFetchFor("workers", "ana", 0, of(orders, 0))
 	request.maxWaitMs = 300
 	done := shareFetchLater(server, 1, request)
-	expectStillWaiting(t, done)
-	produceTo(t, server, "orders", 0, 1) // new messages change nothing
 	expectStillWaiting(t, done)
 
 	result := <-done
@@ -838,7 +600,7 @@ func TestAShareGroupCarriesOnOnANewBroker(t *testing.T) {
 	server := startServerIn(t, dataDir)
 	server.topics.create("orders", 1, false)
 	orders, _ := server.topics.get("orders")
-	appendMessages(t, orders.partitions[0], "a", "b", "c", "d", "e", "f")
+	produceTo(t, server, "orders", 0, 6)
 
 	// Ana is handed four messages. One is processed, one she gives back, one
 	// cannot be processed, and about one she says nothing.
@@ -853,9 +615,6 @@ func TestAShareGroupCarriesOnOnANewBroker(t *testing.T) {
 	}
 	if err := server.Close(); err != nil {
 		t.Fatalf("stopping the broker: %v", err)
-	}
-	if fileSize(t, filepath.Join(dataDir, "~shares")) == 0 {
-		t.Error("the file ~shares in the data folder is empty")
 	}
 
 	server = startServerIn(t, dataDir)
@@ -889,15 +648,15 @@ type messageBook struct {
 }
 
 // Three consumers work through two partitions, and the broker keeps crashing.
-// Sometimes the power goes too, and then the end of the state file that the disk
-// had not confirmed yet may be gone, or a part of it. The test keeps its own
-// books, and holds the broker to its promises:
+// Sometimes it has just written down everything. Sometimes the power goes at a
+// bad moment, and then a part of what no consumer was told about yet is
+// missing. The test keeps its own books, and holds the broker to its promises:
 //
 //   - a message that a consumer was told is finished never comes back;
 //   - a message that is not finished is not forgotten;
-//   - the count that comes with a message is right after a crash, and after a
-//     power cut it is never too high;
-//   - without a power cut, no message is handed out more than five times.
+//   - the count that comes with a message is never too high, and it is right
+//     if the broker had the time to write it down;
+//   - if it always has, no message is handed out more than five times.
 func TestAShareGroupKeepsItsPromisesThroughCrashes(t *testing.T) {
 	captureLog(t)
 	totals := make(map[string]int)
@@ -907,7 +666,7 @@ func TestAShareGroupKeepsItsPromisesThroughCrashes(t *testing.T) {
 			t.Fatalf("this was game %d", seed)
 		}
 	}
-	for _, what := range []string{"crash", "power cut", "power cut that lost something", "finished", "given up", "state file started again"} {
+	for _, what := range []string{"crash", "power cut", "power cut that lost something", "finished", "given up", "checkpoint"} {
 		if totals[what] < 10 {
 			t.Errorf("%q came up %d times, too few for this test to mean much", what, totals[what])
 		}
@@ -918,9 +677,37 @@ func TestAShareGroupKeepsItsPromisesThroughCrashes(t *testing.T) {
 func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 	const messagesEach = 120
 	random := rand.New(rand.NewSource(seed))
-	ts := newTestShares(t)
-	partitions := []topicPartition{ts.partition("orders", 0), ts.partition("orders", 1)}
+	var ts *testShares
+	var partitions []topicPartition
 	var books [2][messagesEach]messageBook
+	members := []string{"a", "b", "c"}
+
+	// Which part of the journal the disk has for sure, and the consumers were
+	// told about: everything up to this place.
+	var safeFile string
+	var safeSize int64
+	everythingIsSafe := func() {
+		safeFile, safeSize, _ = endOfJournal(t, ts.storage)
+		for i := range books {
+			for k := range books[i] {
+				books[i][k].safeCount = books[i][k].handedOut
+			}
+		}
+	}
+
+	// begin makes a broker out of what is in a folder.
+	begin := func(dir string) {
+		st := openTestStorage(t, dir, true)
+		st.journal.waitForDisk = func(*os.File) error { return nil } // the disk is pretended here
+		st.journal.checkpointAfter = 3000
+		ts = &testShares{shareStore: st.shares, t: t, storage: st, clock: after(0)}
+		ts.now = func() time.Time { return ts.clock }
+		partitions = []topicPartition{ts.partition("orders", 0), ts.partition("orders", 1)}
+		for i, member := range members {
+			ts.open(connectionID(1+i), "g", member, partitions...)
+		}
+	}
+	begin(t.TempDir())
 	for _, at := range partitions {
 		for left := messagesEach; left > 0; {
 			size := min(left, 1+random.Intn(10))
@@ -928,69 +715,32 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 			left -= size
 		}
 	}
-	members := []string{"a", "b", "c"}
-
-	// Which part of the state file the disk has for sure.
-	var safeSize, lastSize int64
-	look := func() {
-		j := ts.state
-		startedAgain := j.size < lastSize
-		if startedAgain {
-			totals["state file started again"]++
-			safeSize = j.tidySize // the new file was synced, and then an entry was added
-		}
-		if j.safe == j.written {
-			safeSize = j.size
-		}
-		if startedAgain || j.safe == j.written {
-			for i := range books {
-				for k := range books[i] {
-					books[i][k].safeCount = books[i][k].handedOut
-				}
-			}
-		}
-		lastSize = j.size
-	}
-
-	// begin makes a broker out of what the disk has.
-	path := filepath.Join(t.TempDir(), sharesFileName)
-	begin := func(contents []byte) {
-		ts.shareStore.close()
-		if err := os.WriteFile(path, contents, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		store, err := openShareStore(path, ts.topics, true)
-		if err != nil {
-			t.Fatalf("starting the broker again: %v", err)
-		}
-		t.Cleanup(store.close)
-		ts.shareStore = store
-		ts.now = func() time.Time { return ts.clock }
-		ts.state.waitForDisk = func(*os.File) error { return nil }
-		ts.state.tidyAbove = 1500
-		for i, member := range members {
-			ts.open(connectionID(1+i), "g", member, partitions...)
-		}
-		safeSize, lastSize = ts.state.size, ts.state.size
-	}
-	begin(nil)
+	everythingIsSafe()
 
 	crash := func(powerCut bool) {
-		contents, err := os.ReadFile(ts.state.path)
-		if err != nil {
-			t.Fatal(err)
+		dir := copyOf(t, ts.storage)
+		if files := journalFiles(t, dir); files != "1" {
+			totals["checkpoint"]++
 		}
 		if powerCut {
 			totals["power cut"]++
-			keep := safeSize + random.Int63n(int64(len(contents))-safeSize+1)
-			if keep < int64(len(contents)) {
+			last := lastJournalFile(t, dir)
+			size, keep := fileSize(t, last), int64(0)
+			if filepath.Base(last) == safeFile {
+				keep = safeSize
+			}
+			keep += random.Int63n(size - keep + 1)
+			if keep < size {
 				totals["power cut that lost something"]++
 			}
-			contents = contents[:keep]
+			if err := os.Truncate(last, keep); err != nil {
+				t.Fatal(err)
+			}
 		} else {
 			totals["crash"]++
 		}
-		begin(contents)
+		ts.storage.close()
+		begin(dir)
 
 		// Compare the new broker's books with ours.
 		for i, at := range partitions {
@@ -1022,9 +772,9 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 					book.handedOut = state.deliveries
 					book.maybe = false // it was not: the message is still to be done
 				}
-				book.safeCount = book.handedOut
 			}
 		}
+		everythingIsSafe()
 	}
 
 	take := func(member string, limit int) (count int) {
@@ -1045,7 +795,6 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 				}
 			}
 		}
-		look()
 		return count
 	}
 
@@ -1063,11 +812,6 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 				continue
 			}
 			ts.mustAcknowledge("g", member, at, acks...)
-			if !crashFirst {
-				if err := ts.state.makeSafe(); err != nil {
-					t.Fatal(err)
-				}
-			}
 			for _, ack := range acks {
 				book := &books[i][ack.first]
 				book.lockedFor = ""
@@ -1076,7 +820,9 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 					book.maybe = crashFirst
 				}
 			}
-			look()
+			if !crashFirst {
+				everythingIsSafe()
+			}
 		}
 	}
 

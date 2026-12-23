@@ -266,7 +266,7 @@ func (s *Server) handOutOrWait(req *shareFetchRequest, partitions []topicPartiti
 		errorCode := errorNone
 		pieces, unlockIn, err := s.shares.handOut(req.group, req.memberID, partitions, req.maxRecords, maxBytes)
 		if err != nil {
-			// The state file cannot be written, so there is nothing for anyone.
+			// The journal cannot be written, so there is nothing for anyone.
 			// The consumer hears about it, but not before its time is up: it
 			// asks again as soon as it has an answer, thousands of times a
 			// second if we let it.

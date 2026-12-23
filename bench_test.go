@@ -21,22 +21,19 @@ import (
 	"time"
 )
 
-// The benchmarks send batches of 10 messages of 100 bytes each.
-const (
-	benchMessagesPerBatch = 10
-	benchMessageSize      = 100
-)
+// Every message in the benchmarks is 100 bytes long.
+const benchMessageSize = 100
 
-func benchBatch() []byte {
-	values := make([]string, benchMessagesPerBatch)
+func benchBatch(messages int) []byte {
+	values := make([]string, messages)
 	for i := range values {
 		values[i] = strings.Repeat("x", benchMessageSize)
 	}
 	return makeBatch(values...)
 }
 
-// benchServer starts a broker with one topic, "bench", that has one partition.
-func benchServer(b *testing.B, syncWrites bool) *Server {
+// benchServer starts a broker with one topic, "bench".
+func benchServer(b *testing.B, syncWrites bool, partitions int) *Server {
 	b.Helper()
 	dataDir, err := os.MkdirTemp(".", "bench-data-")
 	if err != nil {
@@ -51,10 +48,19 @@ func benchServer(b *testing.B, syncWrites bool) *Server {
 	go server.Serve()
 	b.Cleanup(func() { server.Close() })
 
-	if code, message := server.topics.create("bench", 1, false); code != errorNone {
+	if code, message := server.topics.create("bench", partitions, false); code != errorNone {
 		b.Fatalf("creating the topic: %s", message)
 	}
 	return server
+}
+
+// sending is what the benchmarks of sending messages differ in.
+type sending struct {
+	syncWrites bool
+	producers  int
+	partitions int           // the producers are spread over them
+	messages   int           // in every batch; a request holds one batch
+	syncTakes  time.Duration // how long a pretended disk takes; 0 means the real disk
 }
 
 // BenchmarkProduce measures sending messages. Every producer has its own
@@ -64,8 +70,9 @@ func benchServer(b *testing.B, syncWrites bool) *Server {
 func BenchmarkProduce(b *testing.B) {
 	for _, syncWrites := range []bool{false, true} {
 		for _, producers := range []int{1, 8, 64} {
-			name := fmt.Sprintf("fsync=%v/producers=%d", syncWrites, producers)
-			b.Run(name, func(b *testing.B) { benchmarkProduce(b, syncWrites, producers, 0) })
+			b.Run(fmt.Sprintf("fsync=%v/producers=%d", syncWrites, producers), func(b *testing.B) {
+				benchmarkProduce(b, sending{syncWrites: syncWrites, producers: producers, partitions: 1, messages: 10})
+			})
 		}
 	}
 }
@@ -76,31 +83,19 @@ func BenchmarkProduce(b *testing.B) {
 // what sharing syncs between producers is worth where syncs are slow.
 func BenchmarkProduceOnASlowDisk(b *testing.B) {
 	for _, producers := range []int{1, 8, 64} {
-		name := fmt.Sprintf("producers=%d", producers)
-		b.Run(name, func(b *testing.B) { benchmarkProduce(b, true, producers, 2*time.Millisecond) })
+		b.Run(fmt.Sprintf("producers=%d", producers), func(b *testing.B) {
+			benchmarkProduce(b, sending{syncWrites: true, producers: producers, partitions: 1, messages: 10, syncTakes: 2 * time.Millisecond})
+		})
 	}
 }
 
-func benchmarkProduce(b *testing.B, syncWrites bool, producers int, pretendSyncTakes time.Duration) {
-	server := benchServer(b, syncWrites)
-	partition := mustGetPartition(b, server)
-	batch := benchBatch()
+func benchmarkProduce(b *testing.B, s sending) {
+	server := benchServer(b, s.syncWrites, s.partitions)
+	batch := benchBatch(s.messages)
 
-	// Count the disk syncs. For the slow disk, wait instead of syncing.
-	var syncs atomic.Int64
-	diskSync := partition.waitForDisk
-	partition.waitForDisk = func() error {
-		syncs.Add(1)
-		if pretendSyncTakes > 0 {
-			time.Sleep(pretendSyncTakes)
-			return nil
-		}
-		return diskSync()
-	}
+	syncs := countSyncs(server, s.syncTakes)
 
-	request := produceRequest(7, -1, "bench", 0, batch)
-
-	connections := make([]net.Conn, producers)
+	connections := make([]net.Conn, s.producers)
 	for i := range connections {
 		conn, err := net.Dial("tcp", server.Addr())
 		if err != nil {
@@ -117,7 +112,8 @@ func benchmarkProduce(b *testing.B, syncWrites bool, producers int, pretendSyncT
 
 	b.SetBytes(int64(len(batch)))
 	b.ResetTimer()
-	for _, conn := range connections {
+	for i, conn := range connections {
+		request := produceRequest(7, -1, "bench", int32(i%s.partitions), batch)
 		done.Add(1)
 		go func() {
 			defer done.Done()
@@ -139,10 +135,15 @@ func benchmarkProduce(b *testing.B, syncWrites bool, producers int, pretendSyncT
 	if failed.Load() {
 		b.Fatalf("a request failed")
 	}
-	if stored := partition.end(); stored != int64(b.N)*benchMessagesPerBatch {
-		b.Fatalf("the broker stored %d messages, want %d", stored, int64(b.N)*benchMessagesPerBatch)
+	sent, stored := int64(b.N*s.messages), int64(0)
+	topic, _ := server.topics.get("bench")
+	for _, partition := range topic.partitions {
+		stored += partition.end()
 	}
-	b.ReportMetric(float64(b.N)*benchMessagesPerBatch/b.Elapsed().Seconds(), "messages/s")
+	if stored != sent {
+		b.Fatalf("the broker stored %d messages, want %d", stored, sent)
+	}
+	b.ReportMetric(float64(sent)/b.Elapsed().Seconds(), "messages/s")
 	if count := syncs.Load(); count > 0 {
 		b.ReportMetric(float64(b.N)/float64(count), "requests/sync")
 	}
@@ -173,38 +174,14 @@ func BenchmarkShareGroupOnASlowDisk(b *testing.B) {
 }
 
 func benchmarkShareGroup(b *testing.B, syncWrites bool, consumers int, pretendSyncTakes time.Duration) {
-	server := benchServer(b, syncWrites)
+	server := benchServer(b, syncWrites, 1)
 	topic, _ := server.topics.get("bench")
 
 	// One message in every batch, like a program sends them that has one job
-	// at a time to hand out. Sending is not what is measured here, so it does
-	// not wait for the disk.
-	partition := topic.partitions[0]
-	partition.syncWrites = false
-	batch := makeBatch(strings.Repeat("x", benchMessageSize))
-	info := infoOf(batch)
-	for i := 0; i < b.N+consumers; i++ {
-		if _, err := partition.append(append([]byte(nil), batch...), info); err != nil {
-			b.Fatalf("filling the partition: %v", err)
-		}
-	}
+	// at a time to hand out.
+	fillBench(b, server, benchBatch(1), b.N+consumers)
 
-	// All of that has to be on the disk before the clock starts. Otherwise the
-	// first syncs of the share state file have to wait for it.
-	if err := partition.waitForDisk(); err != nil {
-		b.Fatalf("filling the partition: %v", err)
-	}
-
-	// Count the disk syncs. For the slow disk, wait instead of syncing.
-	var syncs atomic.Int64
-	server.shares.state.waitForDisk = func(file *os.File) error {
-		syncs.Add(1)
-		if pretendSyncTakes > 0 {
-			time.Sleep(pretendSyncTakes)
-			return nil
-		}
-		return file.Sync()
-	}
+	syncs := countSyncs(server, pretendSyncTakes)
 
 	// ask sends one request and returns the offset of the message that the
 	// consumer was handed.
@@ -280,28 +257,54 @@ func benchmarkShareGroup(b *testing.B, syncWrites bool, consumers int, pretendSy
 	}
 }
 
-func mustGetPartition(b *testing.B, server *Server) *partitionLog {
-	b.Helper()
-	t, found := server.topics.get("bench")
-	if !found {
-		b.Fatalf("the topic is gone")
+// countSyncs counts how often the broker waits for the disk. For the slow disk
+// it puts a wait in the place of the sync.
+func countSyncs(server *Server, pretendSyncTakes time.Duration) *atomic.Int64 {
+	var syncs atomic.Int64
+	server.storage.journal.waitForDisk = func(file *os.File) error {
+		syncs.Add(1)
+		if pretendSyncTakes > 0 {
+			time.Sleep(pretendSyncTakes)
+			return nil
+		}
+		return file.Sync()
 	}
-	return t.partitions[0]
+	return &syncs
+}
+
+// fillBench puts the same batch into the partition many times, and waits until
+// the disk has all of them. That is not what the benchmark measures, so it is
+// done before the clock starts.
+//
+// It goes in portions of 100. If everything went into the journal at once, the
+// journal would keep a big buffer from that. A Go program with more memory in
+// use cleans up its memory less often, and the benchmark would look better than
+// it should.
+func fillBench(b *testing.B, server *Server, batch []byte, times int) {
+	b.Helper()
+	topic, _ := server.topics.get("bench")
+	for i := range times {
+		change := server.topics.addBatch(topic, 0, batch)
+		if i%100 != 99 && i != times-1 {
+			continue
+		}
+		if _, err := change.wait(); err != nil {
+			b.Fatalf("filling the partition: %v", err)
+		}
+	}
+	if err := server.topics.makeSafe(); err != nil {
+		b.Fatalf("filling the partition: %v", err)
+	}
 }
 
 // BenchmarkFetch measures reading messages. Each request asks for up to 1 MB
 // of messages from the start of a partition that already holds 20,000
 // batches, about 23 MB.
 func BenchmarkFetch(b *testing.B) {
-	server := benchServer(b, false)
-	batch := benchBatch()
-	partition := mustGetPartition(b, server)
-	info := infoOf(batch)
-	for i := 0; i < 20000; i++ {
-		if _, err := partition.append(append([]byte(nil), batch...), info); err != nil {
-			b.Fatalf("filling the partition: %v", err)
-		}
-	}
+	server := benchServer(b, false, 1)
+	const messages = 10
+	batch := benchBatch(messages)
+	fillBench(b, server, batch, 20000)
 
 	conn, err := net.Dial("tcp", server.Addr())
 	if err != nil {
@@ -328,5 +331,5 @@ func BenchmarkFetch(b *testing.B) {
 		}
 	}
 	b.StopTimer()
-	b.ReportMetric(float64(b.N)*float64(batchesPerResponse)*benchMessagesPerBatch/b.Elapsed().Seconds(), "messages/s")
+	b.ReportMetric(float64(b.N*batchesPerResponse*messages)/b.Elapsed().Seconds(), "messages/s")
 }

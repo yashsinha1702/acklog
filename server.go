@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -30,11 +29,14 @@ type Server struct {
 	host string
 	port int32
 
+	// What is stored on the disk, and four short names for what is in it.
+	storage     *storage
 	topics      *topicStore
-	offsets     *offsetStore // how far each consumer group has read
-	groups      *groupStore  // which consumers are in each group
-	shares      *shareStore  // which messages each share group has handed out
-	producerIDs *producerIDs // the IDs for producers that number their batches
+	offsets     *offsetStore
+	shares      *shareStore
+	producerIDs *producerIDs
+
+	groups *groupStore // which consumers are in each group; this is only in memory
 
 	// A consumer that has read everything waits for more. Producers announce
 	// new messages here, and the waiting consumers look again.
@@ -57,17 +59,17 @@ type Server struct {
 	lastConnection atomic.Uint64
 }
 
-// newServer makes a server around what is stored on disk: the topics, the
-// committed offsets, what the share groups have done, and the count of
-// producer IDs. It is not listening yet.
-func newServer(topics *topicStore, offsets *offsetStore, shares *shareStore, ids *producerIDs) *Server {
+// newServer makes a server around what is stored on the disk. It is not
+// listening yet.
+func newServer(st *storage) *Server {
 	closing := make(chan struct{})
 	return &Server{
-		topics:       topics,
-		offsets:      offsets,
-		groups:       newGroupStore(closing, topics.get),
-		shares:       shares,
-		producerIDs:  ids,
+		storage:      st,
+		topics:       st.topics,
+		offsets:      st.offsets,
+		shares:       st.shares,
+		producerIDs:  st.producerIDs,
+		groups:       newGroupStore(closing, st.topics.get),
 		newMessages:  newSignal(),
 		maxFetchWait: time.Minute,
 		connections:  make(map[net.Conn]bool),
@@ -78,41 +80,19 @@ func newServer(topics *topicStore, offsets *offsetStore, shares *shareStore, ids
 // Listen opens the data folder and a TCP port. The address "127.0.0.1:0" asks
 // the operating system for any free port, which is what the tests use.
 //
-// With syncWrites the broker waits for the disk to confirm every write before
-// it tells a client that the write is done.
+// With syncWrites the broker waits for the disk to confirm every change before
+// it tells a client that the change is made.
 //
 // groupDelay is how long a new consumer group waits for more consumers to join
 // before it shares out the partitions for the first time.
 func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) (*Server, error) {
-	topics, err := openTopicStore(dataDir, syncWrites)
+	st, err := openStorage(dataDir, syncWrites)
 	if err != nil {
 		return nil, fmt.Errorf("opening the data folder: %w", err)
 	}
-	offsets, err := openOffsetStore(filepath.Join(dataDir, offsetsFileName), syncWrites)
-	if err != nil {
-		topics.close()
-		return nil, fmt.Errorf("opening the committed offsets: %w", err)
-	}
-	shares, err := openShareStore(filepath.Join(dataDir, sharesFileName), topics, syncWrites)
-	if err != nil {
-		topics.close()
-		offsets.close()
-		return nil, fmt.Errorf("opening what the share groups have done: %w", err)
-	}
-
-	ids, err := openProducerIDs(filepath.Join(dataDir, producerIDsFileName))
-	if err != nil {
-		topics.close()
-		offsets.close()
-		shares.close()
-		return nil, fmt.Errorf("opening the producer IDs: %w", err)
-	}
-
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		topics.close()
-		offsets.close()
-		shares.close()
+		st.close()
 		return nil, err
 	}
 
@@ -124,7 +104,7 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) 
 		host = "localhost"
 	}
 
-	server := newServer(topics, offsets, shares, ids)
+	server := newServer(st)
 	server.listener = listener
 	server.host = host
 	server.port = int32(listeningOn.Port)
@@ -183,9 +163,7 @@ func (s *Server) Close() error {
 	s.mu.Unlock()
 
 	s.serving.Wait()
-	s.topics.close()
-	s.offsets.close()
-	s.shares.close()
+	s.storage.close()
 	return err
 }
 

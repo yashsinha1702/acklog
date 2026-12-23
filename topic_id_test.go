@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// The text form must be the one Kafka uses, so that an ID in a file here
-// reads the same as the ID a client prints.
+// The text form must be the one Kafka uses, so that the ID in the name of a
+// folder reads the same as the ID a client prints.
 func TestTopicIDAsText(t *testing.T) {
 	cases := []struct {
 		id   topicID
@@ -19,27 +19,6 @@ func TestTopicIDAsText(t *testing.T) {
 	for _, c := range cases {
 		if got := c.id.String(); got != c.text {
 			t.Errorf("the ID %v as text: got %q, want %q", c.id, got, c.text)
-		}
-		if got, err := parseTopicID(c.text); err != nil || got != c.id {
-			t.Errorf("the text %q as an ID: got %v and error %v, want %v", c.text, got, err, c.id)
-		}
-	}
-}
-
-func TestParseTopicIDRefusesOtherText(t *testing.T) {
-	for _, text := range []string{
-		"",
-		"orders",
-		"AAECAwQFBgcICQoLDA0OD",                // 21 characters
-		"AAECAwQFBgcICQoLDA0ODw8",              // 23 characters
-		"AAECAwQFBgcICQoLDA0ODw==",             // padded at the end, which Kafka does not do
-		"AAECAwQFBgcICQoLDA0OD+",               // "+" belongs to the other kind of base64
-		"AAECAwQF gcICQoLDA0ODw",               // a space
-		"AAAAAAAAAAAAAAAAAAAAAA",               // all zeroes: the ID that means "no ID"
-		"00010203-0405-0607-0809-0a0b0c0d0e0f", // the same 16 bytes written as hexadecimal
-	} {
-		if id, err := parseTopicID(text); err == nil {
-			t.Errorf("%q was read as the topic ID %s", text, id)
 		}
 	}
 }
@@ -59,9 +38,6 @@ func TestNewTopicIDs(t *testing.T) {
 		}
 		if id[6]>>4 != 4 || id[8]>>6 != 2 {
 			t.Errorf("the ID %v does not carry the marks of a random ID", id)
-		}
-		if back, err := parseTopicID(text); err != nil || back != id {
-			t.Errorf("the ID %q read back: got %v and error %v", text, back, err)
 		}
 	}
 }

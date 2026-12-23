@@ -10,13 +10,9 @@ package main
 //
 // acklog cannot delete topics yet. It needs the IDs for those requests.
 //
-// A topic keeps its ID for good, so the ID is stored in the topic's folder,
-// in a file named "id":
-//
-//	data/
-//	  orders/
-//	    id       holds a line like U0y8XYjNSeSI0zgHnZabaA
-//	    0.log
+// A topic keeps its ID for good. It is part of the change that creates the
+// topic (topics.go), so it is in the journal, and it is also in the name of
+// the topic's folder, like orders-U0y8XYjNSeSI0zgHnZabaA.
 //
 // That text is how Kafka and its clients print topic IDs: the 16 bytes in
 // base64, with "-" and "_" as the two characters beyond letters and digits,
@@ -25,7 +21,6 @@ package main
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"errors"
 	"strings"
 )
 
@@ -36,26 +31,9 @@ type topicID [16]byte
 // or a response has room for one.
 var noTopicID topicID
 
-// topicIDFile is the name of the file in a topic's folder that holds its ID.
-const topicIDFile = "id"
-
 // String returns the ID as text, the way Kafka prints it.
 func (id topicID) String() string {
 	return base64.RawURLEncoding.EncodeToString(id[:])
-}
-
-// parseTopicID turns the text form of an ID back into the ID.
-func parseTopicID(text string) (topicID, error) {
-	var id topicID
-	decoded, err := base64.RawURLEncoding.DecodeString(text)
-	if err != nil || len(decoded) != len(id) {
-		return noTopicID, errors.New("a topic ID is 22 characters of base64")
-	}
-	copy(id[:], decoded)
-	if id == noTopicID {
-		return noTopicID, errors.New("a topic ID cannot be all zeroes")
-	}
-	return id, nil
 }
 
 // newTopicID makes up the ID of a new topic.

@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"net"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -137,32 +135,14 @@ func TestInitProducerIdRequestThatIsCutOff(t *testing.T) {
 }
 
 func TestInitProducerIdWhenTheDiskFails(t *testing.T) {
+	captureLog(t)
 	server := newTestServer(t)
-	ids, err := openProducerIDs(filepath.Join(t.TempDir(), "missing", producerIDsFileName))
-	if err != nil {
-		t.Fatalf("opening the producer IDs: %v", err)
-	}
-	server.producerIDs = ids // its file is in a folder that does not exist
+	server.storage.journal.file.Close() // from now on every write fails
 
 	got := askForProducerID(t, server, initProducerIDRequest(1, false, ""))
 	if got.errorCode != errorKafkaStorage || got.producerID != -1 || got.epoch != -1 {
 		t.Errorf("got error %d, producer ID %d, epoch %d; want error %d and no ID",
 			got.errorCode, got.producerID, got.epoch, errorKafkaStorage)
-	}
-}
-
-// With a count of producer IDs that it cannot read, the broker must not start.
-// Starting from 0 again could hand out IDs that are in use.
-func TestTheBrokerDoesNotStartWithADamagedProducerIDFile(t *testing.T) {
-	dataDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dataDir, producerIDsFileName), []byte("not a number"), 0o644); err != nil {
-		t.Fatalf("writing the file: %v", err)
-	}
-
-	server, err := Listen("127.0.0.1:0", dataDir, false, 0)
-	if err == nil {
-		server.Close()
-		t.Fatalf("the broker started")
 	}
 }
 
@@ -192,7 +172,6 @@ func TestAProducerSendsItsBatchesAgainAfterARestart(t *testing.T) {
 	if other.producerID != 1 {
 		t.Fatalf("the second producer got ID %d, want 1", other.producerID)
 	}
-	expectFile(t, filepath.Join(dataDir, producerIDsFileName), "1000\n") // the count is kept in the data folder
 
 	first := numbered(makeBatch("a", "b"), producer.producerID, producer.epoch, 0)
 	second := numbered(makeBatch("c"), producer.producerID, producer.epoch, 2)

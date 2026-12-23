@@ -2,7 +2,9 @@
 own decoder. If a real client's decoder can read the file, the broker stored
 the messages the way Kafka clients expect.
 
-    python read_log.py ../data/orders/0.log
+    python read_log.py ../data/orders-U0y8XYjNSeSI0zgHnZabaA/0.log
+
+The folder of a topic is named after the topic and its ID.
 """
 import sys
 

@@ -2,8 +2,6 @@ package main
 
 import (
 	"math"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -15,8 +13,7 @@ import (
 type testShares struct {
 	*shareStore
 	t       *testing.T
-	dataDir string
-	topics  *topicStore
+	storage *storage
 	clock   time.Time
 }
 
@@ -25,51 +22,32 @@ func newTestShares(t *testing.T) *testShares {
 	return openTestShares(t, t.TempDir())
 }
 
-// openTestShares opens the share store of a data folder, with its topics. A
-// test that opens the same folder twice sees what a restart would.
 func openTestShares(t *testing.T, dataDir string) *testShares {
 	t.Helper()
-	topics := openStore(t, dataDir)
-	store, err := openShareStore(filepath.Join(dataDir, sharesFileName), topics, false)
-	if err != nil {
-		t.Fatalf("opening the share store: %v", err)
-	}
-	t.Cleanup(store.close)
-
-	ts := &testShares{shareStore: store, t: t, dataDir: dataDir, topics: topics, clock: after(0)}
+	st := openTestStorage(t, dataDir, false)
+	ts := &testShares{shareStore: st.shares, t: t, storage: st, clock: after(0)}
 	ts.now = func() time.Time { return ts.clock }
 	return ts
 }
 
-// restarted opens the same data folder once more, as if the broker had been
-// killed at this moment and started again. The test may not go on with the
-// old store: the new one has taken over the files.
+// restarted stops the store and opens the same data folder once more. The test
+// goes on with the new store.
 func (ts *testShares) restarted() *testShares {
 	ts.t.Helper()
-	again := openTestShares(ts.t, ts.dataDir)
+	ts.storage.close()
+	again := openTestShares(ts.t, ts.storage.dir)
 	again.clock = ts.clock
 	return again
 }
 
 // ifRestarted returns the store that a restart at this moment would give. It
-// works on a copy of the state file, so the test can go on with the old store.
+// works on a copy of the data folder, so the test can go on with the old
+// store.
 func (ts *testShares) ifRestarted() *testShares {
 	ts.t.Helper()
-	contents, err := os.ReadFile(ts.state.path)
-	if err != nil {
-		ts.t.Fatal(err)
-	}
-	copied := filepath.Join(ts.t.TempDir(), sharesFileName)
-	if err := os.WriteFile(copied, contents, 0o644); err != nil {
-		ts.t.Fatal(err)
-	}
-	store, err := openShareStore(copied, ts.topics, false)
-	if err != nil {
-		ts.t.Fatalf("opening the copy: %v", err)
-	}
-	ts.t.Cleanup(store.close)
-	store.now = func() time.Time { return ts.clock }
-	return &testShares{shareStore: store, t: ts.t, topics: ts.topics, clock: ts.clock}
+	again := openTestShares(ts.t, copyOf(ts.t, ts.storage))
+	again.clock = ts.clock
+	return again
 }
 
 func (ts *testShares) advance(d time.Duration) {
@@ -80,22 +58,23 @@ func (ts *testShares) advance(d time.Duration) {
 // yet is created, with three partitions.
 func (ts *testShares) partition(topicName string, index int32) topicPartition {
 	ts.t.Helper()
-	found, exists := ts.topics.get(topicName)
+	topics := ts.storage.topics
+	found, exists := topics.get(topicName)
 	if !exists {
-		mustCreate(ts.t, ts.topics, topicName, 3)
-		found, _ = ts.topics.get(topicName)
+		mustCreate(ts.t, topics, topicName, 3)
+		found, _ = topics.get(topicName)
 	}
 	return topicPartition{topic: found, index: index}
 }
 
-// fill writes record batches to a partition, one for every number: a batch
-// with that many messages. It returns how many bytes each batch takes.
+// fill adds record batches to a partition, one for every number: a batch with
+// that many messages. It returns how many bytes each batch takes.
 func (ts *testShares) fill(at topicPartition, batchSizes ...int) (bytes []int64) {
 	ts.t.Helper()
 	for _, size := range batchSizes {
 		batch := makeBatch(strings.Split(strings.Repeat("m", size), "")...)
-		if _, err := appendBatch(at.log(), batch); err != nil {
-			ts.t.Fatalf("appending: %v", err)
+		if _, err := ts.storage.topics.addBatch(at.topic, at.index, batch).wait(); err != nil {
+			ts.t.Fatalf("adding a batch: %v", err)
 		}
 		bytes = append(bytes, int64(len(batch)))
 	}
@@ -112,7 +91,21 @@ func (ts *testShares) open(connection connectionID, group, member string, partit
 	}
 }
 
-// handOut hands out messages, and fails the test if the state file cannot be
+// acknowledge takes in what a member says, and waits until it is stored, like
+// the broker does before it answers.
+func (ts *testShares) acknowledge(group, member string, at topicPartition, acks []acknowledgement) int16 {
+	ts.t.Helper()
+	change, errorCode := ts.shareStore.acknowledge(group, member, at, acks)
+	if change == nil {
+		return errorCode
+	}
+	if _, err := change.wait(); err != nil {
+		return errorKafkaStorage
+	}
+	return errorCode
+}
+
+// handOut hands out messages, and fails the test if the journal cannot be
 // written.
 func (ts *testShares) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) ([]handedOut, time.Duration) {
 	ts.t.Helper()

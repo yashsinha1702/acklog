@@ -3,7 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
-	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -61,6 +61,30 @@ func decodeProduce(t *testing.T, version int16, response []byte) []produceResult
 		t.Fatalf("version %d response has %d bytes left over", version, len(r.buf))
 	}
 	return results
+}
+
+// testBatch is a batch for a partition, for a request with several of them.
+type testBatch struct {
+	topic     string
+	partition int32
+	batch     []byte
+}
+
+// produceRequestWith builds a Produce request with any number of batches.
+func produceRequestWith(batches ...testBatch) []byte {
+	w := newRequest(apiKeyProduce, 7, 7)
+	w.nullableString("") // transactional ID
+	w.int16(1)           // acks
+	w.int32(5000)        // timeout
+	w.arrayLength(len(batches))
+	for _, b := range batches {
+		w.string(b.topic) // a topic may be named more than once
+		w.arrayLength(1)
+		w.int32(b.partition)
+		w.int32(int32(len(b.batch)))
+		w.buf = append(w.buf, b.batch...)
+	}
+	return w.buf
 }
 
 // produceOne hands a request with one batch to the handler and returns the
@@ -138,18 +162,19 @@ func TestProduceGivesOffsetsAndStoresTheBatches(t *testing.T) {
 		t.Errorf("second batch: error %d, offset %d; want no error and offset 3", second.errorCode, second.baseOffset)
 	}
 
-	// Partition 1's file now holds both batches, and partition 0's is empty.
+	// Partition 1's file now holds both batches. Partition 0 has no file yet.
 	expected := makeBatch("a", "b", "c")
 	secondBatch := makeBatch("d")
 	secondBatch[7] = 3 // base offset 3
 	expected = append(expected, secondBatch...)
 
-	stored, _ := os.ReadFile(filepath.Join(server.topics.dir, "orders", "1.log"))
+	orders, _ := server.topics.get("orders")
+	stored, _ := os.ReadFile(server.topics.partitionPath(orders, 1))
 	if !bytes.Equal(stored, expected) {
 		t.Errorf("partition 1's file does not hold the two batches")
 	}
-	if other, _ := os.ReadFile(filepath.Join(server.topics.dir, "orders", "0.log")); len(other) != 0 {
-		t.Errorf("partition 0's file holds %d bytes, want none", len(other))
+	if _, err := os.Stat(server.topics.partitionPath(orders, 0)); err == nil {
+		t.Errorf("partition 0 has a file, and nothing was sent to it")
 	}
 }
 
@@ -206,25 +231,10 @@ func TestProduceToSeveralPartitionsInOneRequest(t *testing.T) {
 	server.topics.create("orders", 2, false)
 	server.topics.create("payments", 1, false)
 
-	addBatch := func(w *writer, partition int32, batch []byte) {
-		w.int32(partition)
-		w.int32(int32(len(batch)))
-		w.buf = append(w.buf, batch...)
-	}
-	request := newRequest(apiKeyProduce, 7, 7)
-	request.nullableString("") // transactional ID
-	request.int16(1)           // acks
-	request.int32(5000)        // timeout
-	request.arrayLength(2)     // two topics
-	request.string("orders")
-	request.arrayLength(2)
-	addBatch(request, 1, makeBatch("a", "b"))
-	addBatch(request, 7, makeBatch("lost")) // orders has no partition 7
-	request.string("payments")
-	request.arrayLength(1)
-	addBatch(request, 0, makeBatch("c"))
-
-	response, err := server.handleRequest(request.buf)
+	response, err := server.handleRequest(produceRequestWith(
+		testBatch{"orders", 1, makeBatch("a", "b")},
+		testBatch{"orders", 7, makeBatch("lost")}, // orders has no partition 7
+		testBatch{"payments", 0, makeBatch("c")}))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -243,6 +253,39 @@ func TestProduceToSeveralPartitionsInOneRequest(t *testing.T) {
 			t.Errorf("result %d: got %+v, want %+v", i, got[i], want[i])
 		}
 	}
+}
+
+// All batches of a request are handed to the journal before the broker waits
+// for the first of them. So the next sync covers them all.
+func TestAllBatchesOfARequestShareOneSync(t *testing.T) {
+	server := newTestServer(t)
+	server.topics.create("orders", 3, false)
+	orders, _ := server.topics.get("orders")
+	server.storage.journal.syncWrites = true
+	begins, finish := blockDisk(server.storage.journal)
+	server.topics.addBatch(orders, 0, makeBatch("x"))
+	<-begins // the disk is busy with something else when the request comes
+
+	answer := make(chan []byte)
+	go func() {
+		response, err := server.handleRequest(produceRequestWith(
+			testBatch{"orders", 0, makeBatch("a")}, testBatch{"orders", 1, makeBatch("b")}, testBatch{"orders", 2, makeBatch("c")}))
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+		answer <- response
+	}()
+	waitForLine(t, server.storage.journal, 3)
+	finish <- nil
+	<-begins
+	finish <- nil
+
+	got := decodeProduce(t, 7, <-answer)
+	want := []produceResult{{"orders", 0, errorNone, 1}, {"orders", 1, errorNone, 0}, {"orders", 2, errorNone, 0}}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+	server.storage.journal.waitForDisk = (*os.File).Sync
 }
 
 // Every version we support must store the batch and answer in its own format.
@@ -286,6 +329,31 @@ func TestProduceWithoutAnAnswerThatFails(t *testing.T) {
 
 	if response != nil || err == nil {
 		t.Errorf("got a response of %d bytes and error %v; want no response and an error", len(response), err)
+	}
+}
+
+// ---- when the disk fails ----
+
+// A producer has to hear that its messages are not stored, whatever kind of
+// answer it wants.
+func TestProduceWhenTheDiskFails(t *testing.T) {
+	captureLog(t)
+	server := newTestServer(t)
+	server.topics.create("orders", 1, false)
+	produceTo(t, server, "orders", 0, 1)
+	server.storage.journal.file.Close() // from now on every write fails
+
+	for _, acks := range []int16{1, -1} {
+		result := produceOne(t, server, 7, produceRequest(7, acks, "orders", 0, makeBatch("a")))
+		if result.errorCode != errorKafkaStorage || result.baseOffset != -1 {
+			t.Errorf("acks %d: error %d, offset %d; want error %d and no offset", acks, result.errorCode, result.baseOffset, errorKafkaStorage)
+		}
+	}
+	if response, err := server.handleRequest(produceRequest(7, 0, "orders", 0, makeBatch("a"))); response != nil || err == nil {
+		t.Errorf("without an answer: got a response of %d bytes and error %v; want no response and an error", len(response), err)
+	}
+	if orders, _ := server.topics.get("orders"); orders.partitions[0].end() != 1 {
+		t.Errorf("the partition ends at offset %d, want 1: only the first message is stored", orders.partitions[0].end())
 	}
 }
 

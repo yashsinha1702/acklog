@@ -1100,7 +1100,7 @@ func TestAConsumerThatDisconnectsGivesItsMessagesBack(t *testing.T) {
 	server := startServerIn(t, t.TempDir())
 	server.topics.create("orders", 1, false)
 	orders, _ := server.topics.get("orders")
-	appendMessages(t, orders.partitions[0], "a", "b", "c")
+	produceTo(t, server, "orders", 0, 3)
 
 	ana := connect(t, server.Addr())
 	send(t, ana, shareFetchFor("workers", "ana", 0, of(orders, 0)).bytes())
@@ -1132,7 +1132,7 @@ func TestEveryConnectionHasItsOwnSessions(t *testing.T) {
 	server := startServerIn(t, t.TempDir())
 	server.topics.create("orders", 1, false)
 	orders, _ := server.topics.get("orders")
-	appendMessages(t, orders.partitions[0], "a", "b", "c")
+	produceTo(t, server, "orders", 0, 3)
 
 	one := connect(t, server.Addr())
 	two := connect(t, server.Addr())

@@ -10,37 +10,25 @@ import (
 // When a consumer restarts, or another consumer takes over its partitions,
 // reading carries on from there.
 //
-// The broker keeps the committed offsets in memory, and in a file so that they
-// survive a restart. The file sits next to the topic folders:
-//
-//	data/
-//	  orders/
-//	    0.log
-//	  ~offsets
-//
-// A topic name cannot contain "~", so the file cannot be taken for a topic.
-//
-// The file is a state file (see state_file.go). A commit adds one entry for every
-// partition. The fields of an entry:
+// The broker keeps the committed offsets in memory. A commit is a change like
+// any other: it goes through the journal, so it is still there after a restart
+// (journal.go). The fields of the change, and of what a checkpoint says about
+// one group:
 //
 //	bytes  what
 //	...    group name (a 2-byte length, then the text)
-//	...    topic name (a 2-byte length, then the text)
-//	4      partition
-//	8      offset
-//	...    a note from the consumer (a 2-byte length, then the text)
+//	4      how many offsets follow, and for each:
+//	...      topic name (a 2-byte length, then the text)
+//	4        partition
+//	8        offset
+//	...      a note from the consumer (a 2-byte length, then the text)
 
-const (
-	offsetsFileName = "~offsets"
+// A consumer may attach a note to a committed offset. Kafka limits it to this
+// many bytes, and so do we.
+const maxOffsetMetadataSize = 4096
 
-	// A consumer may attach a note to a committed offset. Kafka limits it to
-	// this many bytes, and so do we.
-	maxOffsetMetadataSize = 4096
-)
-
-// committedPartition names one partition as one group sees it.
+// committedPartition names the partition that an offset is for.
 type committedPartition struct {
-	group     string
 	topic     string
 	partition int32
 }
@@ -58,75 +46,91 @@ type offsetCommit struct {
 	committedOffset
 }
 
+// groupOffsets is everything that one group has committed.
+type groupOffsets map[committedPartition]committedOffset
+
 // offsetStore keeps the committed offsets of every group.
 type offsetStore struct {
-	mu      sync.Mutex
-	offsets map[committedPartition]committedOffset
-	state   *stateFile // the same offsets, on disk
+	journal *journal
+
+	mu     sync.Mutex
+	groups map[string]groupOffsets
 }
 
-// openOffsetStore loads the committed offsets from the file at path. The file
-// is created if it does not exist yet.
-func openOffsetStore(path string, syncWrites bool) (*offsetStore, error) {
-	s := &offsetStore{offsets: make(map[committedPartition]committedOffset)}
-
-	f, err := openStateFile(path, syncWrites, s.load, s.everything)
-	if err != nil {
-		return nil, err
-	}
-	s.state = f
-	return s, nil
-}
-
-// load takes in one entry of the state file.
-func (s *offsetStore) load(fields *reader) {
-	key, value := readOffset(fields)
-	if fields.err == nil {
-		s.offsets[key] = value
-	}
-}
-
-// everything returns a state file entry for every offset there is.
-func (s *offsetStore) everything() []byte {
-	var entries []byte
-	for key, value := range s.offsets {
-		entries = append(entries, encodeOffset(key, value)...)
-	}
-	return entries
+func newOffsetStore(j *journal) *offsetStore {
+	return &offsetStore{journal: j, groups: make(map[string]groupOffsets)}
 }
 
 // commit stores offsets for a group. When it returns without an error they
-// are in the file, and with syncWrites on the disk has confirmed them.
-//
-// The lock is held while it waits for the disk, so that nobody is told an
-// offset that could still get lost. The price is that commits take turns.
+// are in the journal, and with syncWrites on the disk has confirmed them.
 func (s *offsetStore) commit(group string, commits []offsetCommit) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if len(commits) == 0 {
 		return nil
 	}
+	var change writer
+	change.int8(changeOffsets)
+	writeCommits(&change, group, commits)
+	_, err := s.journal.add(change.buf).wait()
+	return err
+}
 
-	// All the offsets of one request go into the file with one write, so that
-	// they share one wait for the disk.
-	var entries []byte
-	for _, c := range commits {
-		key := committedPartition{group: group, topic: c.topic, partition: c.partition}
-		entries = append(entries, encodeOffset(key, c.committedOffset)...)
-	}
-	if err := s.state.add(entries); err != nil {
-		return err
-	}
-	if err := s.state.makeSafe(); err != nil {
-		return err
-	}
+// carryOut takes in the offsets of a commit.
+func (s *offsetStore) carryOut(fields *reader) {
+	group, commits := readCommits(fields)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	for _, c := range commits {
-		key := committedPartition{group: group, topic: c.topic, partition: c.partition}
-		s.offsets[key] = c.committedOffset
+	offsets := s.groups[group]
+	if offsets == nil {
+		offsets = make(groupOffsets)
+		s.groups[group] = offsets
 	}
-	return nil
+	for _, c := range commits {
+		offsets[committedPartition{c.topic, c.partition}] = c.committedOffset
+	}
+}
+
+func writeCommits(fields *writer, group string, commits []offsetCommit) {
+	fields.string(group)
+	fields.arrayLength(len(commits))
+	for _, c := range commits {
+		fields.string(c.topic)
+		fields.int32(c.partition)
+		fields.int64(c.offset)
+		fields.string(c.metadata)
+	}
+}
+
+func readCommits(fields *reader) (group string, commits []offsetCommit) {
+	group = fields.string()
+	count := fields.arrayLength()
+	for i := 0; i < count && fields.err == nil; i++ {
+		commits = append(commits, offsetCommit{
+			topic:           fields.string(),
+			partition:       fields.int32(),
+			committedOffset: committedOffset{offset: fields.int64(), metadata: fields.string()},
+		})
+	}
+	return group, commits
+}
+
+// writeTo writes all offsets into a checkpoint.
+func (s *offsetStore) writeTo(fields *writer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	fields.arrayLength(len(s.groups))
+	for group, offsets := range s.groups {
+		writeCommits(fields, group, offsets.list())
+	}
+}
+
+// readFrom reads the offsets back from a checkpoint.
+func (s *offsetStore) readFrom(fields *reader) {
+	count := fields.arrayLength()
+	for i := 0; i < count && fields.err == nil; i++ {
+		s.carryOut(fields)
+	}
 }
 
 // get returns the offset a group committed for a partition, if there is one.
@@ -134,7 +138,7 @@ func (s *offsetStore) get(group, topic string, partition int32) (committedOffset
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	value, found := s.offsets[committedPartition{group: group, topic: topic, partition: partition}]
+	value, found := s.groups[group][committedPartition{topic, partition}]
 	return value, found
 }
 
@@ -144,12 +148,7 @@ func (s *offsetStore) all(group string) []offsetCommit {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var list []offsetCommit
-	for key, value := range s.offsets {
-		if key.group == group {
-			list = append(list, offsetCommit{topic: key.topic, partition: key.partition, committedOffset: value})
-		}
-	}
+	list := s.groups[group].list()
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].topic != list[j].topic {
 			return list[i].topic < list[j].topic
@@ -159,24 +158,11 @@ func (s *offsetStore) all(group string) []offsetCommit {
 	return list
 }
 
-func (s *offsetStore) close() {
-	s.state.close()
-}
-
-// encodeOffset builds the state file entry for a committed offset.
-func encodeOffset(key committedPartition, value committedOffset) []byte {
-	var fields writer
-	fields.string(key.group)
-	fields.string(key.topic)
-	fields.int32(key.partition)
-	fields.int64(value.offset)
-	fields.string(value.metadata)
-	return encodeEntry(fields.buf)
-}
-
-// readOffset reads the fields of a state file entry.
-func readOffset(fields *reader) (committedPartition, committedOffset) {
-	key := committedPartition{group: fields.string(), topic: fields.string(), partition: fields.int32()}
-	value := committedOffset{offset: fields.int64(), metadata: fields.string()}
-	return key, value
+// list returns the offsets as a list, in any order.
+func (offsets groupOffsets) list() []offsetCommit {
+	var list []offsetCommit
+	for at, value := range offsets {
+		list = append(list, offsetCommit{topic: at.topic, partition: at.partition, committedOffset: value})
+	}
+	return list
 }

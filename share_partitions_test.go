@@ -731,39 +731,3 @@ func TestSharedPartitionAgainstAPlainCopyOfTheRules(t *testing.T) {
 		}
 	}
 }
-
-// ---- a log that has become shorter ----
-
-func TestCutOffAt(t *testing.T) {
-	cases := []struct {
-		logEnd int64
-		want   string
-		cut    bool
-	}{
-		{logEnd: 20, want: "5|aab.x..", cut: false},
-		{logEnd: 12, want: "5|aab.x..", cut: false}, // the log ends right after what we know
-		{logEnd: 11, want: "5|aab.x.", cut: true},
-		{logEnd: 7, want: "5|aa", cut: true},
-		{logEnd: 5, want: "5|", cut: true},
-		{logEnd: 3, want: "3|", cut: true},
-		{logEnd: 0, want: "0|", cut: true},
-	}
-	for _, c := range cases {
-		p := &sharedPartition{start: 5}
-		p.lock("a", 5, 6, after(30))
-		p.lock("b", 7, 7, after(30))
-		p.lock("c", 8, 11, after(30))
-		p.acknowledge("c", []acknowledgement{one(9, 9, ackAccept)})
-		p.unlockAll("c")
-		if cut := p.cutOffAt(c.logEnd); cut != c.cut {
-			t.Errorf("a log that ends at %d: cut off: %v, want %v", c.logEnd, cut, c.cut)
-		}
-		expectPicture(t, p, c.want)
-	}
-
-	// Everything is done, and the log ends exactly there: nothing to forget.
-	p := &sharedPartition{start: 5}
-	if p.cutOffAt(5) {
-		t.Error("something was forgotten from a partition that is done with the whole log")
-	}
-}

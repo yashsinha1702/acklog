@@ -1,23 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
-	"log"
-	"time"
 )
 
 // What a share group has done with its messages has to survive a restart of
 // the broker. Otherwise the group would be handed everything once more. So
-// the state of every shared partition (share_partitions.go) is also kept in a
-// state file (state_file.go), a file next to the topic folders:
+// every change to a shared partition (share_partitions.go) also goes through
+// the journal (journal.go).
 //
-//	data/
-//	  orders/
-//	    0.log
-//	  ~shares
-//
-// An entry has the whole state of one partition for one share group. Its
-// fields:
+// The change has the whole state of one partition for one share group, and not
+// just what is different now. So to know how things stand, only the last
+// change of a partition counts. Its fields:
 //
 //	bytes  what
 //	...    group name (a 4-byte length, then the text)
@@ -38,112 +33,96 @@ import (
 // # When it is written
 //
 // When messages are handed out. This is for the count: a message that has
-// been handed out must never look like a new one. But nobody waits for the
-// disk here. If the broker crashes, the entry is there. Only a power cut can
-// take away the last few, and then those messages are handed out again with
-// a count that is too low.
+// been handed out should not look like a new one. But nobody waits for the
+// journal here. If the broker crashes at that very moment, or if the power is
+// cut soon after, the change can be missing. Then the message is handed out
+// again with a count that is too low.
 //
 // When a consumer says what became of its messages. Here the broker does wait
-// for the disk, and only then tells the consumer that this was taken in. From
-// that moment on the message is done for good, whatever happens to the broker.
+// for the journal, and only then tells the consumer that this was taken in.
+// From that moment on the message is done for good, whatever happens to the
+// broker.
 //
 // Nothing is written when a lock ends by itself, because its time ran out or
-// because its consumer went away. The state file goes on saying that the message
+// because its consumer went away. The journal goes on saying that the message
 // is locked. That does no harm, because of what happens at the next start.
 //
 // # Starting again
 //
 // When the broker starts, there are no consumers yet, so nobody can have a
-// lock. Whatever the state file says is locked is given back, by the same rules
+// lock. Whatever the journal says is locked is given back, by the same rules
 // as when a consumer disconnects: the message is free again, or given up on
 // if that was the fifth time.
 //
 // # When the disk fails
 //
-// If the state file cannot be written, share groups stop. No acknowledgement is
+// If the journal cannot be written, share groups stop. No acknowledgement is
 // taken in and no message is handed out, until the broker is started again.
 // What counts then is what the disk has, not what this broker had in memory.
 
-const sharesFileName = "~shares"
-
-// openShareStore makes a share store that carries on where the state file at path
-// ends. If there is no state file yet, no share group has done anything yet.
-func openShareStore(path string, topics *topicStore, syncWrites bool) (*shareStore, error) {
-	st := &shareStore{
-		sessions:   make(map[sessionKey]*shareSession),
-		partitions: make(map[sharedPartitionKey]*sharedPartition),
-		freed:      newSignal(),
-		lockTime:   shareLockTime,
-		now:        time.Now,
-	}
-
-	f, err := openStateFile(path, syncWrites, st.load, st.everything)
-	if err != nil {
-		return nil, err
-	}
-	st.state = f
-	if err := st.carryOn(topics); err != nil {
-		f.close()
-		return nil, err
-	}
-	return st, nil
+// shareChange makes the change for the journal that has the state of a
+// partition as it is now.
+//
+// Whoever calls this holds the lock of the share store, and adds the change to
+// the journal before letting go of the lock. That way the changes are in the
+// journal in the order in which they happened.
+func shareChange(key sharedPartitionKey, p *sharedPartition) []byte {
+	var change writer
+	change.int8(changeShare)
+	writePartitionKey(&change, key)
+	p.writeTo(&change)
+	return change.buf
 }
 
-// load takes in one entry of the state file.
-func (st *shareStore) load(fields *reader) {
-	key, p := readSharedPartition(fields)
-	if fields.err == nil {
-		st.partitions[key] = p
+// carryOut takes note of what the journal says about a partition.
+//
+// There is nothing to change in the partition that the store works with: it is
+// where the change says already, or further. The note is for the next
+// checkpoint, and for the next start.
+func (st *shareStore) carryOut(fields *reader) {
+	key := readPartitionKey(fields)
+	st.stored[key] = fields.buf // the rest of the change
+}
+
+// writeTo writes the notes into a checkpoint.
+func (st *shareStore) writeTo(fields *writer) {
+	fields.arrayLength(len(st.stored))
+	for key, state := range st.stored {
+		writePartitionKey(fields, key)
+		fields.bytes(state)
 	}
 }
 
-// everything returns a state file entry for every partition that a share group
-// has been handed messages from.
-func (st *shareStore) everything() []byte {
-	var entries []byte
-	for key, p := range st.partitions {
-		if p.start == 0 && len(p.messages) == 0 {
-			continue // somebody asked for messages, and there were none yet
-		}
-		entries = append(entries, encodeSharedPartition(key, p)...)
+// readFrom reads the notes back from a checkpoint.
+func (st *shareStore) readFrom(fields *reader) {
+	count := fields.arrayLength()
+	for i := 0; i < count && fields.err == nil; i++ {
+		key := readPartitionKey(fields)
+		st.stored[key] = bytes.Clone(fields.bytes())
 	}
-	return entries
 }
 
-// carryOn gets the partitions that were loaded from the state file ready for use.
+// carryOn makes the store go on where the journal ends. This is at the start
+// of the broker, when no consumer is connected yet.
 func (st *shareStore) carryOn(topics *topicStore) error {
-	for key, p := range st.partitions {
+	for key, state := range st.stored {
 		t, found := topics.getByID(key.topic)
 		if !found || int(key.index) >= len(t.partitions) {
-			// The folder of the topic is not there. What we know stays in the
-			// state file, in case the folder comes back.
-			continue
+			return fmt.Errorf("share group %q has messages from a partition that does not exist", key.group)
 		}
-		at := topicPartition{topic: t, index: key.index}
-		p.name = sharedPartitionName(key.group, at)
-
-		// The log can be shorter than it was, if a power cut took away the end
-		// of it (see -fsync) or if the end was damaged. New messages will get
-		// the offsets of the lost ones, and those must be handed out. This has
-		// to be written down right now. At the next start the log may have
-		// grown past the old end, and nothing would look wrong any more.
-		logEnd := at.log().end()
-		if p.cutOffAt(logEnd) {
-			log.Printf("%s: the group has been handed messages from offset %d on that are not in the log any more", p.name, logEnd)
-			if err := st.state.add(encodeSharedPartition(key, p)); err != nil {
-				return err
-			}
+		fields := &reader{buf: state}
+		p := readSharedPartition(fields)
+		if fields.err != nil {
+			return fmt.Errorf("reading what share group %q has done: %w", key.group, fields.err)
 		}
+		p.name = sharedPartitionName(key.group, topicPartition{topic: t, index: key.index})
 
-		// The state file does not say until when a message is locked, so to
+		// The journal does not say until when a message is locked, so to
 		// unlockExpired all of these locks ran out long ago.
 		p.unlockExpired(st.now())
+		st.partitions[key] = p
 	}
-	return st.state.makeSafe()
-}
-
-func (st *shareStore) close() {
-	st.state.close()
+	return nil
 }
 
 // sharedPartitionName names a partition for one share group, for the log.
@@ -151,14 +130,19 @@ func sharedPartitionName(group string, at topicPartition) string {
 	return fmt.Sprintf("share group %q, topic %q partition %d", group, at.topic.name, at.index)
 }
 
-// encodeSharedPartition builds the state file entry for the state of a partition.
-func encodeSharedPartition(key sharedPartitionKey, p *sharedPartition) []byte {
-	var fields writer
+func writePartitionKey(fields *writer, key sharedPartitionKey) {
 	fields.bytes([]byte(key.group))
 	fields.uuid(key.topic)
 	fields.int32(key.index)
-	fields.int64(p.start)
+}
 
+func readPartitionKey(fields *reader) sharedPartitionKey {
+	return sharedPartitionKey{group: string(fields.bytes()), topic: fields.uuid(), index: fields.int32()}
+}
+
+// writeTo writes the state of a partition: its start offset, and the runs.
+func (p *sharedPartition) writeTo(fields *writer) {
+	fields.int64(p.start)
 	runs := p.runs()
 	fields.arrayLength(len(runs))
 	for _, run := range runs {
@@ -166,14 +150,11 @@ func encodeSharedPartition(key sharedPartitionKey, p *sharedPartition) []byte {
 		fields.int16(run.deliveries)
 		fields.int32(run.length)
 	}
-	return encodeEntry(fields.buf)
 }
 
-// readSharedPartition reads the fields of a state file entry.
-func readSharedPartition(fields *reader) (sharedPartitionKey, *sharedPartition) {
-	key := sharedPartitionKey{group: string(fields.bytes()), topic: fields.uuid(), index: fields.int32()}
+// readSharedPartition reads the state of a partition back.
+func readSharedPartition(fields *reader) *sharedPartition {
 	p := &sharedPartition{start: fields.int64()}
-
 	runCount := fields.arrayLength()
 	for i := 0; i < runCount && fields.err == nil; i++ {
 		m := sharedMessage{state: messageState(fields.int8()), deliveries: fields.int16()}
@@ -182,7 +163,7 @@ func readSharedPartition(fields *reader) (sharedPartitionKey, *sharedPartition) 
 			p.messages = append(p.messages, m)
 		}
 	}
-	return key, p
+	return p
 }
 
 // messageRun is a number of messages in a row that are in the same state.

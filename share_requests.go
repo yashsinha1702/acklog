@@ -22,8 +22,10 @@ type requestedPartition struct {
 	index int32
 	at    topicPartition // the partition itself, once it has been looked up
 
-	// From the consumer: what became of messages it was handed earlier.
-	acks []acknowledgement
+	// From the consumer: what became of messages it was handed earlier. When
+	// that has been taken in, it is on its way through the journal.
+	acks   []acknowledgement
+	change *pendingChange
 
 	// From the broker.
 	errorCode    int16         // why the partition cannot be used
@@ -88,10 +90,9 @@ func (s *Server) findPartition(id topicID, index int32) (topicPartition, int16) 
 // partition by partition, and notes for each partition how that went. The
 // partitions have to be looked up already.
 //
-// When it returns, the disk has everything that was taken in, so the consumer
-// can be told.
+// When it returns, everything that was taken in is stored, so the consumer can
+// be told.
 func (s *Server) takeInAcknowledgements(group, memberID string, partitions []*requestedPartition) {
-	var taken []*requestedPartition
 	for _, p := range partitions {
 		switch {
 		case len(p.acks) == 0:
@@ -99,19 +100,18 @@ func (s *Server) takeInAcknowledgements(group, memberID string, partitions []*re
 		case p.errorCode != errorNone:
 			p.ackErrorCode = p.errorCode // the partition does not exist
 		default:
-			p.ackErrorCode = s.shares.acknowledge(group, memberID, p.at, p.acks)
-			if p.ackErrorCode == errorNone {
-				taken = append(taken, p)
-			}
+			p.change, p.ackErrorCode = s.shares.acknowledge(group, memberID, p.at, p.acks)
 		}
 	}
 
-	// One wait for the disk is enough for all the partitions of the request.
-	if len(taken) == 0 {
-		return
-	}
-	if err := s.shares.state.makeSafe(); err != nil {
-		for _, p := range taken {
+	// Only now, when all of them are on their way through the journal, does
+	// the broker wait. That way it is one wait for the disk, and not one for
+	// every partition.
+	for _, p := range partitions {
+		if p.change == nil {
+			continue
+		}
+		if _, err := p.change.wait(); err != nil {
 			p.ackErrorCode = errorKafkaStorage
 		}
 	}

@@ -111,10 +111,15 @@ func keyFor(group string, at topicPartition) sharedPartitionKey {
 // shareStore keeps what the broker knows about handing out messages to share
 // groups: the share sessions, and the state of every shared partition.
 type shareStore struct {
+	journal *journal
+
 	mu         sync.Mutex
 	sessions   map[sessionKey]*shareSession
 	partitions map[sharedPartitionKey]*sharedPartition
-	state      *stateFile // the state of the partitions, on disk
+
+	// What the journal says about each of the partitions, in the form it has
+	// there (share_journal.go). Only the journal's goroutine uses this.
+	stored map[sharedPartitionKey][]byte
 
 	// A consumer that found nothing to take waits here. It is woken up when
 	// a partition that had no message to hand out has one again.
@@ -122,6 +127,18 @@ type shareStore struct {
 
 	lockTime time.Duration    // how long a message stays locked; shorter in tests
 	now      func() time.Time // the clock; tests put their own in its place
+}
+
+func newShareStore(j *journal) *shareStore {
+	return &shareStore{
+		journal:    j,
+		sessions:   make(map[sessionKey]*shareSession),
+		partitions: make(map[sharedPartitionKey]*sharedPartition),
+		stored:     make(map[sharedPartitionKey][]byte),
+		freed:      newSignal(),
+		lockTime:   shareLockTime,
+		now:        time.Now,
+	}
 }
 
 // enter is where every ShareFetch request starts. It checks the request's
@@ -290,18 +307,17 @@ func (st *shareStore) wakeIfFreed(p *sharedPartition, logEnd int64, hadFree bool
 }
 
 // acknowledge takes in what a member says about messages of one partition
-// that it was handed, and writes it into the state file. It returns an error
-// code if they were not taken.
+// that it was handed. It returns an error code if they were not taken.
 //
-// The member may not be told yet that all is well. It has to wait until the
-// disk has what was written, and that is for the caller to see to, with
-// makeSafe (state_file.go).
-func (st *shareStore) acknowledge(group, member string, at topicPartition, acks []acknowledgement) int16 {
+// If they were taken, the member may not be told yet that all is well. The
+// caller first has to wait for the change that acknowledge returns: the new
+// state of the partition, on its way through the journal.
+func (st *shareStore) acknowledge(group, member string, at topicPartition, acks []acknowledgement) (*pendingChange, int16) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if st.state.check() != nil {
-		return errorKafkaStorage
+	if st.journal.check() != nil {
+		return nil, errorKafkaStorage
 	}
 
 	p := st.partitionFor(group, at)
@@ -312,14 +328,11 @@ func (st *shareStore) acknowledge(group, member string, at topicPartition, acks 
 	// looked at the partition since.
 	p.unlockExpired(st.now())
 	errorCode := p.acknowledge(member, acks)
-	if errorCode == errorNone {
-		if err := st.state.add(encodeSharedPartition(keyFor(group, at), p)); err != nil {
-			errorCode = errorKafkaStorage
-		}
-	}
-
 	st.wakeIfFreed(p, logEnd, hadFree)
-	return errorCode
+	if errorCode != errorNone {
+		return nil, errorCode
+	}
+	return st.journal.add(shareChange(keyFor(group, at), p)), errorNone
 }
 
 // handedOut is what a member was handed from one partition.
@@ -336,19 +349,18 @@ type handedOut struct {
 // first lock in these partitions runs out, and with it the next chance of
 // there being something. It is 0 if nothing is locked.
 //
-// An error means that the state file cannot be written. Then nothing is handed
-// out: what became of the messages could not be written down either.
+// An error means that the journal cannot be written. Then nothing is handed
+// out: what becomes of the messages could not be written down either.
 func (st *shareStore) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) (pieces []handedOut, unlockIn time.Duration, err error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if err := st.state.check(); err != nil {
+	if err := st.journal.check(); err != nil {
 		return nil, 0, err
 	}
 
 	now := st.now()
 	var nextUnlock time.Time
-	var entries []byte // for the state file: the partitions that messages were taken from
 
 	for _, at := range partitions {
 		p := st.partitionFor(group, at)
@@ -369,7 +381,7 @@ func (st *shareStore) handOut(group, member string, partitions []topicPartition,
 			last = min(last, covered)
 			if last >= first {
 				ranges := p.lock(member, first, last, now.Add(st.lockTime))
-				entries = append(entries, encodeSharedPartition(keyFor(group, at), p)...)
+				st.journal.addLazily(shareChange(keyFor(group, at), p))
 				pieces = append(pieces, handedOut{at: at, start: start, end: end, ranges: ranges})
 				maxRecords -= int(last - first + 1)
 				maxBytes -= int(end - start)
@@ -382,11 +394,6 @@ func (st *shareStore) handOut(group, member string, partitions []topicPartition,
 		}
 	}
 
-	if len(entries) > 0 {
-		if err := st.state.add(entries); err != nil {
-			return nil, 0, err
-		}
-	}
 	if nextUnlock.IsZero() {
 		return pieces, 0, nil
 	}

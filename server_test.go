@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -41,34 +40,20 @@ func newTestServer(t testing.TB) *Server {
 }
 
 // openTestServer makes such a server on a data folder that may have something
-// in it already. A test that opens the folder of another server sees what a
-// restart would.
+// in it already.
 func openTestServer(t testing.TB, dataDir string) *Server {
 	t.Helper()
-	topics, err := openTopicStore(dataDir, false)
-	if err != nil {
-		t.Fatalf("opening the topic store: %v", err)
-	}
-	t.Cleanup(topics.close)
-	offsets, err := openOffsetStore(filepath.Join(dataDir, offsetsFileName), false)
-	if err != nil {
-		t.Fatalf("opening the committed offsets: %v", err)
-	}
-	t.Cleanup(offsets.close)
-	shares, err := openShareStore(filepath.Join(dataDir, sharesFileName), topics, false)
-	if err != nil {
-		t.Fatalf("opening the share store: %v", err)
-	}
-	t.Cleanup(shares.close)
-	ids, err := openProducerIDs(filepath.Join(dataDir, producerIDsFileName))
-	if err != nil {
-		t.Fatalf("opening the producer IDs: %v", err)
-	}
-
-	server := newServer(topics, offsets, shares, ids)
+	server := newServer(openTestStorage(t, dataDir, false))
 	server.host = "127.0.0.1"
 	server.port = 9092
 	return server
+}
+
+// restarted stops a server and makes a new one on the same data folder.
+func restarted(t testing.TB, server *Server) *Server {
+	t.Helper()
+	server.storage.close()
+	return openTestServer(t, server.storage.dir)
 }
 
 // handleRequest hands the server a request that did not come in on a
@@ -289,8 +274,8 @@ func FuzzHandleRequest(f *testing.F) {
 	shared.id = topicID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	server.topics.byID[shared.id] = shared
 	for i := 0; i < 3; i++ {
-		if _, err := appendBatch(shared.partitions[0], makeBatch("a", "b", "c")); err != nil {
-			f.Fatalf("appending: %v", err)
+		if _, err := server.topics.addBatch(shared, 0, makeBatch("a", "b", "c")).wait(); err != nil {
+			f.Fatalf("adding a batch: %v", err)
 		}
 	}
 
@@ -334,24 +319,16 @@ func FuzzHandleRequest(f *testing.F) {
 
 // ---- what the broker is told on the command line ----
 
-// The flag -fsync holds for everything that the broker stores.
-func TestFsyncHoldsForEveryFile(t *testing.T) {
+// With -fsync the broker waits for the disk, and without it does not. There is
+// one place where that is decided: the journal.
+func TestTheFlagFsyncReachesTheJournal(t *testing.T) {
 	for _, syncWrites := range []bool{true, false} {
 		server, err := Listen("127.0.0.1:0", t.TempDir(), syncWrites, 0)
 		if err != nil {
 			t.Fatalf("starting server: %v", err)
 		}
-		server.topics.create("orders", 1, false)
-		orders, _ := server.topics.get("orders")
-		for what, waits := range map[string]bool{
-			"topics":                      server.topics.syncWrites,
-			"messages":                    orders.partitions[0].syncWrites,
-			"committed offsets":           server.offsets.state.syncWrites,
-			"what share groups have done": server.shares.state.syncWrites,
-		} {
-			if waits != syncWrites {
-				t.Errorf("with -fsync=%v, waiting for the disk is %v for the %s", syncWrites, waits, what)
-			}
+		if waits := server.storage.journal.syncWrites; waits != syncWrites {
+			t.Errorf("with -fsync=%v, waiting for the disk is %v", syncWrites, waits)
 		}
 		server.Close()
 	}

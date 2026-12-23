@@ -687,7 +687,7 @@ func TestAConsumerClosesWithShareAcknowledgeAndDisconnects(t *testing.T) {
 	server := startServerIn(t, t.TempDir())
 	server.topics.create("orders", 1, false)
 	orders, _ := server.topics.get("orders")
-	appendMessages(t, orders.partitions[0], "a", "b", "c", "d")
+	produceTo(t, server, "orders", 0, 4)
 
 	ana := connect(t, server.Addr())
 	send(t, ana, shareFetchFor("workers", "ana", 0, of(orders, 0)).bytes())

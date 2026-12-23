@@ -4,11 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 )
 
@@ -16,11 +14,10 @@ const (
 	maxTopicNameLength = 249  // Kafka's own limit
 	defaultPartitions  = 1    // used when a client leaves the choice to us
 	maxPartitions      = 1000 // our limit, so that one request cannot create millions
-
-	// A topic's folder has this ending while the topic is being created. A
-	// topic name cannot contain "~", so the folder cannot be taken for a topic.
-	unfinishedSuffix = "~creating"
 )
+
+// errTopicExists is why a second topic with the same name is refused.
+var errTopicExists = errors.New("the topic already exists")
 
 // topic is a named stream of messages. It is split into partitions, numbered
 // from 0, so that several consumers can work through it side by side.
@@ -30,182 +27,64 @@ type topic struct {
 	partitions []*partitionLog
 }
 
-func (t *topic) close() {
-	for _, partition := range t.partitions {
-		partition.close()
-	}
+// folder returns the name of the topic's folder.
+//
+// The ID in it makes sure that no two topics ever have the same folder. A new
+// topic cannot run into what is left of an old one with its name. And "Orders"
+// and "orders" stay apart on a computer that does not tell upper and lower case
+// apart in file names.
+//
+// A file name can have 255 characters at most. Of a very long topic name only
+// the beginning is used, and the ID still makes the folder's name unique.
+func (t *topic) folder() string {
+	return t.name[:min(len(t.name), 200)] + "-" + t.id.String()
 }
 
-// topicStore keeps the topics, in memory and on disk. On disk a topic is a
-// folder with a file for its ID and one log file per partition:
+// topicStore keeps the topics. On disk a topic is a folder in the data folder,
+// with a log file for every partition that has messages:
 //
 //	data/
-//	  orders/
-//	    id
+//	  orders-U0y8XYjNSeSI0zgHnZabaA/
 //	    0.log
 //	    1.log
-//	  payments/
-//	    id
+//	  payments-gbTG7JsPRpmTtGdvWQs1jw/
 //	    0.log
 //
-// Every connection runs in its own goroutine, so two clients can try to create
-// the same topic at the same moment. The mutex makes them take turns: only the
-// goroutine holding it may read or change the map.
+// The folders only hold the messages. Which topics there are, what their IDs
+// are and how many partitions they have is in the journal and in the
+// checkpoint, like everything else that the broker has to remember.
+//
+// Every connection runs in its own goroutine, and all of them look topics up.
+// The mutex makes them take turns: only the goroutine holding it may read or
+// change the maps.
 type topicStore struct {
-	dir        string
-	syncWrites bool // wait for the disk to confirm each change
+	dir     string
+	journal *journal
 
 	mu     sync.Mutex
 	topics map[string]*topic
 	byID   map[topicID]*topic // the same topics, to look one up by its ID
 }
 
-// openTopicStore loads the topics stored in dir. The folder is created if it
-// does not exist yet.
-func openTopicStore(dir string, syncWrites bool) (*topicStore, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+func newTopicStore(dir string, j *journal) *topicStore {
+	return &topicStore{
+		dir:     dir,
+		journal: j,
+		topics:  make(map[string]*topic),
+		byID:    make(map[topicID]*topic),
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-
-	s := &topicStore{
-		dir:        dir,
-		syncWrites: syncWrites,
-		topics:     make(map[string]*topic),
-		byID:       make(map[topicID]*topic),
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasSuffix(name, unfinishedSuffix) {
-			// The broker stopped while it was creating this topic. No client
-			// was told that the topic exists, so it is removed.
-			if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
-				s.close()
-				return nil, err
-			}
-			continue
-		}
-		if !entry.IsDir() || checkTopicName(name) != "" {
-			continue // not something the broker put there
-		}
-
-		t, err := s.load(name)
-		if err != nil {
-			s.close()
-			return nil, err
-		}
-		if other, taken := s.byID[t.id]; taken {
-			// Somebody copied a topic's folder. Two topics with one ID would
-			// make every request that names a topic by ID ambiguous.
-			t.close()
-			s.close()
-			return nil, fmt.Errorf("the topics %q and %q have the same ID; delete the file %q in one of the two folders to give that topic a new one",
-				other.name, name, topicIDFile)
-		}
-		s.topics[name] = t
-		s.byID[t.id] = t
-	}
-	return s, nil
 }
 
-// load opens a topic that is already on disk. The number of log files in its
-// folder is its number of partitions.
-func (s *topicStore) load(name string) (*topic, error) {
-	files, err := os.ReadDir(filepath.Join(s.dir, name))
-	if err != nil {
-		return nil, err
-	}
-	partitions := 0
-	for _, file := range files {
-		if strings.HasSuffix(file.Name(), ".log") {
-			partitions++
-		}
-	}
-	if partitions == 0 {
-		return nil, fmt.Errorf("the folder of topic %q holds no partition files", name)
-	}
-
-	id, err := s.loadID(name)
-	if err != nil {
-		return nil, err
-	}
-	return s.openPartitions(name, id, partitions)
-}
-
-// loadID reads the ID of a topic from the file in its folder.
-//
-// A topic that was created before topics had IDs has no such file. It is
-// given an ID now, and keeps it from then on.
-func (s *topicStore) loadID(name string) (topicID, error) {
-	folder := filepath.Join(s.dir, name)
-	path := filepath.Join(folder, topicIDFile)
-
-	contents, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		id := newTopicID()
-		if err := s.storeID(folder, id); err != nil {
-			return noTopicID, fmt.Errorf("giving topic %q an ID: %w", name, err)
-		}
-		log.Printf("topic %q had no ID yet and was given %s", name, id)
-		return id, nil
-	}
-	if err != nil {
-		return noTopicID, err
-	}
-
-	id, err := parseTopicID(strings.TrimSpace(string(contents)))
-	if err != nil {
-		// Making up a new ID here would quietly turn the topic into a
-		// different one for every client that knows the old ID. That is for
-		// a person to decide.
-		return noTopicID, fmt.Errorf("%s should hold the ID of topic %q, but it holds %q (%v); delete the file to give the topic a new ID",
-			path, name, contents, err)
-	}
-	return id, nil
-}
-
-// storeID writes a topic's ID into the topic's folder. The ID goes into a new
-// file first, which is then renamed, so the file is never half written.
-func (s *topicStore) storeID(folder string, id topicID) error {
-	path := filepath.Join(folder, topicIDFile)
-	unfinished := path + unfinishedSuffix
-	contents := []byte(id.String() + "\n")
-
-	if !s.syncWrites {
-		if err := os.WriteFile(unfinished, contents, 0o644); err != nil {
-			return err
-		}
-		return os.Rename(unfinished, path)
-	}
-	if err := writeAndSync(unfinished, contents); err != nil {
-		return err
-	}
-	if err := os.Rename(unfinished, path); err != nil {
-		return err
-	}
-	return syncDir(folder)
-}
-
-// openPartitions opens the log files 0.log, 1.log and so on of a topic.
-func (s *topicStore) openPartitions(name string, id topicID, partitions int) (*topic, error) {
-	t := &topic{name: name, id: id}
-	for i := 0; i < partitions; i++ {
-		partition, err := openPartitionLog(filepath.Join(s.dir, name, partitionFile(i)), s.syncWrites)
-		if err != nil {
-			t.close()
-			return nil, err
-		}
-		t.partitions = append(t.partitions, partition)
-	}
-	return t, nil
+// partitionPath returns where the log file of a partition is.
+func (s *topicStore) partitionPath(t *topic, partition int) string {
+	return filepath.Join(s.dir, t.folder(), partitionFile(partition))
 }
 
 func partitionFile(partition int) string {
 	return strconv.Itoa(partition) + ".log"
 }
+
+// ---- creating topics ----
 
 // create adds a topic, unless one with that name already exists. With
 // checkOnly set it does everything except add the topic.
@@ -213,74 +92,162 @@ func partitionFile(partition int) string {
 // It returns a Kafka error code and a message for the client. The code is
 // errorNone when all went well.
 func (s *topicStore) create(name string, partitions int, checkOnly bool) (int16, string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var err error
+	if _, exists := s.get(name); exists {
+		err = errTopicExists
+	} else if !checkOnly {
+		var change writer
+		change.int8(changeNewTopic)
+		change.string(name)
+		change.uuid(newTopicID())
+		change.int32(int32(partitions))
+		_, err = s.journal.add(change.buf).wait()
+	}
 
-	if _, exists := s.topics[name]; exists {
+	switch {
+	case err == errTopicExists:
 		return errorTopicAlreadyExists, fmt.Sprintf("topic %q already exists", name)
-	}
-	if checkOnly {
-		return errorNone, ""
-	}
-
-	t, err := s.createOnDisk(name, partitions)
-	if err != nil {
+	case err != nil:
 		log.Printf("creating topic %q: %v", name, err)
 		return errorKafkaStorage, "the broker could not store the topic on its disk"
 	}
-	s.topics[name] = t
-	s.byID[t.id] = t
 	return errorNone, ""
 }
 
-// createOnDisk makes the folder of a new topic, with its ID and an empty log
-// file for each partition.
-//
-// The folder is built under a temporary name and renamed at the end. A rename
-// happens in one step, so the topic is either there and complete or not there
-// at all. A crash on the way leaves only a folder with the temporary name,
-// which openTopicStore removes.
-func (s *topicStore) createOnDisk(name string, partitions int) (*topic, error) {
-	folder := filepath.Join(s.dir, name)
-	unfinished := folder + unfinishedSuffix
-	id := newTopicID()
-
-	err := s.buildFolder(unfinished, id, partitions)
-	if err == nil {
-		err = os.Rename(unfinished, folder)
-	}
-	if err == nil && s.syncWrites {
-		err = syncDir(s.dir)
-	}
-	if err != nil {
-		os.RemoveAll(unfinished)
-		return nil, err
+// carryOutNewTopic creates a topic. There is nothing to do on the disk: a
+// partition gets its file when its first messages arrive.
+func (s *topicStore) carryOutNewTopic(fields *reader) outcome {
+	name, id, partitions := fields.string(), topicID(fields.uuid()), int(fields.int32())
+	if _, exists := s.get(name); exists {
+		// Two clients asked for the topic at the same moment, and this is
+		// the second one.
+		return outcome{refused: errTopicExists}
 	}
 
-	t, err := s.openPartitions(name, id, partitions)
-	if err != nil {
-		os.RemoveAll(folder)
-		return nil, err
+	t := &topic{name: name, id: id}
+	for i := 0; i < partitions; i++ {
+		t.partitions = append(t.partitions, newPartitionLog(s.partitionPath(t, i)))
 	}
-	return t, nil
+	s.put(t)
+	return outcome{}
 }
 
-// buildFolder creates a folder holding a topic's ID and one empty log file per
-// partition.
-func (s *topicStore) buildFolder(folder string, id topicID, partitions int) error {
-	if err := os.RemoveAll(folder); err != nil { // left over from an earlier failure
-		return err
+// put adds a topic to the maps.
+func (s *topicStore) put(t *topic) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.topics[t.name] = t
+	s.byID[t.id] = t
+}
+
+// ---- adding messages ----
+
+// addBatch hands a batch of messages for a partition to the journal. The batch
+// must have passed checkBatch. What comes back from the journal is the offset
+// that the first message got.
+func (s *topicStore) addBatch(t *topic, partition int32, batch []byte) *pendingChange {
+	change := writer{buf: make([]byte, 0, 1+len(t.id)+4+len(batch))}
+	change.int8(changeBatch)
+	change.uuid(t.id)
+	change.int32(partition)
+	change.buf = append(change.buf, batch...)
+	return s.journal.add(change.buf)
+}
+
+// carryOutBatch adds a batch to the log of its partition.
+func (s *topicStore) carryOutBatch(fields *reader) (outcome, error) {
+	id, partition := topicID(fields.uuid()), int(fields.int32())
+	batch := fields.buf // the rest of the change
+
+	t, found := s.getByID(id)
+	if !found || partition < 0 || partition >= len(t.partitions) {
+		return outcome{}, fmt.Errorf("there is a batch for partition %d of the topic with the ID %s, and no such partition", partition, id)
 	}
-	if err := os.Mkdir(folder, 0o755); err != nil {
-		return err
+	info, err := checkBatch(batch)
+	if err != nil {
+		return outcome{}, err
 	}
-	for i := 0; i < partitions; i++ {
-		if err := os.WriteFile(filepath.Join(folder, partitionFile(i)), nil, 0o644); err != nil {
-			return err
+
+	offset, err := t.partitions[partition].append(batch, info)
+	if err == errOutOfOrderSequence || err == errOldProducerEpoch {
+		return outcome{refused: err}, nil
+	}
+	return outcome{number: offset}, err
+}
+
+// ---- checkpoints ----
+
+// writeTo writes the topics into a checkpoint, with the length of every
+// partition's file.
+func (s *topicStore) writeTo(fields *writer) {
+	topics := s.all()
+	fields.arrayLength(len(topics))
+	for _, t := range topics {
+		fields.string(t.name)
+		fields.uuid(t.id)
+		fields.arrayLength(len(t.partitions))
+		for _, partition := range t.partitions {
+			fields.int64(partition.length())
 		}
 	}
-	return s.storeID(folder, id) // with syncWrites, this also syncs the folder
 }
+
+// readFrom reads the topics back from a checkpoint, and opens their files.
+func (s *topicStore) readFrom(fields *reader) error {
+	topicCount := fields.arrayLength()
+	for i := 0; i < topicCount && fields.err == nil; i++ {
+		t := &topic{name: fields.string(), id: fields.uuid()}
+		s.put(t)
+		partitionCount := fields.arrayLength()
+		for j := 0; j < partitionCount && fields.err == nil; j++ {
+			partition, err := openPartitionLog(s.partitionPath(t, j), fields.int64())
+			if err != nil {
+				return err
+			}
+			t.partitions = append(t.partitions, partition)
+		}
+	}
+	return nil
+}
+
+// cutOff removes whatever is in the files of the partitions behind their last
+// batches.
+func (s *topicStore) cutOff() error {
+	for _, t := range s.all() {
+		for _, partition := range t.partitions {
+			if err := partition.cutOff(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// makeSafe waits until the disk has all messages that are in the files of the
+// partitions. This is for checkpoints. The rest of the time nobody has to
+// wait for these files, because the journal has the messages too.
+func (s *topicStore) makeSafe() error {
+	for _, t := range s.all() {
+		somethingNew := false
+		for _, partition := range t.partitions {
+			synced, err := partition.makeSafe()
+			if err != nil {
+				return err
+			}
+			somethingNew = somethingNew || synced
+		}
+		if somethingNew {
+			// One of the files may be new, and then the folder has to know it.
+			if err := syncDir(filepath.Join(s.dir, t.folder())); err != nil {
+				return err
+			}
+		}
+	}
+	return syncDir(s.dir) // and one of the folders may be new
+}
+
+// ---- finding topics ----
 
 // get looks a topic up by name.
 func (s *topicStore) get(name string) (*topic, bool) {
@@ -315,11 +282,10 @@ func (s *topicStore) all() []*topic {
 
 // close closes the files of every topic.
 func (s *topicStore) close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for _, t := range s.topics {
-		t.close()
+	for _, t := range s.all() {
+		for _, partition := range t.partitions {
+			partition.close()
+		}
 	}
 }
 
