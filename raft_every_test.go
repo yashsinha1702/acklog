@@ -1,0 +1,466 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"hash/maphash"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The games in raft_game_test.go find what they stumble over. This file leaves
+// nothing to chance. It visits every situation that three brokers can get into
+// until a certain number of elections, and checks in each of them that Raft
+// keeps its promises.
+//
+// # What can happen
+//
+//   - A broker stands for election, even if there is a leader. In raft.go it
+//     asks the others first, but that only makes elections rarer.
+//   - The leader adds a change.
+//   - A broker hears something that another one has said, in any term.
+//   - A broker is killed and started again: at rest, or in the middle of its
+//     work.
+//
+// Each time the real code in raft.go decides what comes of it. The test begins
+// with three new brokers and lets everything happen that can happen. That gives
+// some new situations, and in each of those everything can happen again, until
+// there is nothing new any more.
+//
+// # Messages
+//
+// Messages get lost, come late, twice and in another order. So whatever was
+// said once can be heard at any later time, or never. The test does not keep
+// single messages. It remembers what was said in each term.
+//
+// # What makes no difference
+//
+// There would still be far too many situations. Two of them are taken for one
+// if they differ only in this:
+//
+//   - The numbers of the brokers: 1 leads and 2 follows, or the other way round.
+//   - What a follower thinks that counts. That is checked, and then forgotten,
+//     as if the broker had been started again.
+//   - What was said in a term that is over for everyone, or to a broker that
+//     does not wait for it any more.
+//
+// And that a broker has heard of a newer term is only told when it does
+// something in that term. Until then it is as if the message were still under
+// way.
+
+var (
+	raftTerms = flag.Int64("raft-terms", 0, "how many terms TestRaftInEverySituation goes through")
+	raftAdds  = flag.Int("raft-adds", 0, "how many changes clients add in TestRaftInEverySituation, besides the one that every leader adds")
+)
+
+// To go further than usual:
+//
+//	go test -run TestRaftInEverySituation -v . -raft-terms 4
+func TestRaftInEverySituation(t *testing.T) {
+	if *raftTerms > 0 {
+		visitEverySituation(t, *raftTerms, *raftAdds)
+		return
+	}
+	for _, c := range []struct {
+		terms int64
+		adds  int
+		want  int // how many situations there are
+	}{{1, 2, 874}, {2, 1, 21086}, {3, 0, 83191}} {
+		if got := visitEverySituation(t, c.terms, c.adds); got != c.want {
+			t.Errorf("there are %d situations, and there used to be %d. Were the rules meant to change?", got, c.want)
+		}
+	}
+}
+
+// visitEverySituation returns how many situations there are.
+func visitEverySituation(t *testing.T, terms int64, adds int) int {
+	first := &situation{said: []*said{{}}}
+	for id := int32(1); id <= 3; id++ {
+		first.brokers = append(first.brokers, startIn(id, 0, nobody, nil))
+	}
+
+	// The situations that were seen, each with the one that it came from.
+	cameFrom := map[uint64]uint64{first.key(): 0}
+	steps, counting := 0, 0
+	for level := []*situation{first}; len(level) > 0; {
+		var next []*situation
+		for _, s := range level {
+			s.everythingThatCanHappen(terms, adds, func(what func() string, after *situation, wrong string) {
+				steps++
+				if wrong != "" {
+					t.Fatalf("%s\nThis is how it came to that:\n%s%s", wrong, s.whatLedTo(first, cameFrom, terms, adds), what())
+				}
+				key := after.key()
+				if _, seen := cameFrom[key]; seen {
+					return
+				}
+				cameFrom[key] = s.key()
+				next = append(next, after)
+				if len(after.counted()) > 0 {
+					counting++
+				}
+			})
+		}
+		level = next
+	}
+	t.Logf("%d terms, %d changes from clients: %d situations, in %d of them something counts, and %d things happened",
+		terms, adds, len(cameFrom), counting, steps)
+	return len(cameFrom)
+}
+
+// situation is how three brokers stand at some moment.
+type situation struct {
+	brokers []*raft // these are never changed; what a broker knows is also on its disk
+	said    []*said // what was said in term 0, 1, 2 and so on; these are not changed either
+	added   int     // how many changes clients have added
+}
+
+// said is what the brokers have said in one term.
+type said struct {
+	votes     [3]int32 // whom each of them gave its vote; 0 is nobody
+	leader    int32    // who leads; 0 is nobody
+	journal   []entry  // what the leader has in its journal
+	committed int64    // how much of that counts
+	has       [3]int64 // how much of it each of them has, as it has told the leader
+}
+
+// ---- what can happen ----
+
+// everythingThatCanHappen lets everything happen that can happen next, as long
+// as there are not more terms and changes than this. For each it calls then
+// with a function that says what it is, with the situation after it, and with
+// what is wrong there, or "".
+func (s *situation) everythingThatCanHappen(terms int64, adds int, then func(what func() string, after *situation, wrong string)) {
+	newest := int64(len(s.said) - 1)
+	for i, r := range s.brokers {
+		if r.role != following {
+			after := s.with(i, startIn(r.id, r.term, r.votedFor, r.entries))
+			then(func() string { return fmt.Sprintf("broker %d is killed and started again", r.id) }, after, "")
+		}
+
+		if r.role != leading {
+			for term := r.term; term <= newest && term < terms; term++ {
+				what := func() string { return fmt.Sprintf("broker %d stands for election in term %d", r.id, term+1) }
+				s.happens(i, what, func(r *raft) {
+					// It has heard of the term before that.
+					r.receive(message{from: r.others[0].id, to: r.id, term: term, body: voteAnswer{}})
+					r.stand()
+				}, then)
+			}
+		}
+
+		if r.role == leading && s.added < adds {
+			what := func() string { return fmt.Sprintf("broker %d adds a change", r.id) }
+			s.happens(i, what, func(r *raft) { r.add([]byte("x")) }, func(what func() string, after *situation, wrong string) {
+				after.added++
+				then(what, after, wrong)
+			})
+		}
+
+		for term := range s.said {
+			for _, m := range s.canHear(r, int64(term)) {
+				s.happens(i, m.String, func(r *raft) { r.receive(m) }, then)
+			}
+		}
+	}
+}
+
+// canHear returns the messages from one term that a broker can still get. Some
+// answers are missing: those that say no. All that they do is to tell a broker
+// about a newer term.
+func (s *situation) canHear(r *raft, term int64) []message {
+	var messages []message
+	hears := func(from int32, body any) {
+		messages = append(messages, message{from: from, to: r.id, term: term, body: body})
+	}
+	said := s.said[term]
+	for _, p := range r.others {
+		other := s.brokers[p.id-1]
+
+		// Someone stands for election, and asks for its vote.
+		if other.role == standing && other.term == term {
+			hears(p.id, voteRequest{lastNumber: other.last(), lastTerm: other.termOf(other.last())})
+		}
+		// Someone votes for it, or did so once.
+		if said.votes[p.id-1] == r.id {
+			hears(p.id, voteAnswer{yes: true})
+		}
+		// Someone has part of its journal, or had it once.
+		if said.leader == r.id && said.has[p.id-1] > 0 {
+			hears(p.id, appendAnswer{fits: true, has: said.has[p.id-1]})
+		}
+	}
+	// The leader sends some part of its journal, one change at a time.
+	if said.leader != 0 && said.leader != r.id {
+		for i, e := range said.journal {
+			request := appendRequest{after: int64(i), entries: []entry{e}, committed: said.committed}
+			if i > 0 {
+				request.afterTerm = said.journal[i-1].term
+			}
+			hears(said.leader, request)
+		}
+	}
+	return messages
+}
+
+// happens lets something happen to a broker. After that the broker does its
+// work, or it is killed on the way and started again.
+func (s *situation) happens(i int, what func() string, happen func(*raft), then func(func() string, *situation, string)) {
+	old := s.brokers[i]
+	r := copyOfRaft(old)
+	happen(r)
+	requests := r.takeRequests()
+	unsaved := r.unsaved()
+
+	// If it is killed, it has sent the requests, but no answers.
+	killed := func(when string, term int64, votedFor int32, journal []entry) {
+		after := s.with(i, startIn(r.id, term, votedFor, journal))
+		wrong := after.hearFrom(r, requests)
+		if wrong == "" {
+			wrong = after.whatIsWrong()
+		}
+		then(func() string { return what() + ", and it is killed " + when }, after, wrong)
+	}
+	if unsaved.newVote || len(unsaved.entries) > 0 {
+		killed("before anything is on the disk", old.term, old.votedFor, old.entries)
+	}
+	if unsaved.newVote && len(unsaved.entries) > 0 {
+		killed("when the vote is on the disk", unsaved.term, unsaved.votedFor, old.entries)
+	}
+	if unsaved.after < old.last() {
+		killed("when the end of the journal is cut off", unsaved.term, unsaved.votedFor, old.entries[:unsaved.after])
+	}
+
+	r.saved()
+	r.takeCommitted()
+	after := s.with(i, r)
+	wrong := after.hearFrom(r, slices.Concat(requests, r.takeAnswers()))
+	if wrong == "" {
+		wrong = after.whatIsWrong()
+	}
+	forgetWhatMakesNoDifference(r)
+	then(what, after, wrong)
+}
+
+// with returns the situation with another broker in one place.
+func (s *situation) with(i int, r *raft) *situation {
+	after := &situation{brokers: slices.Clone(s.brokers), said: slices.Clone(s.said), added: s.added}
+	after.brokers[i] = r
+	return after
+}
+
+// startIn starts a broker with this on its disk.
+func startIn(id int32, term int64, votedFor int32, journal []entry) *raft {
+	others := slices.DeleteFunc([]int32{1, 2, 3}, func(other int32) bool { return other == id })
+	return newRaft(id, others, term, votedFor, slices.Clone(journal), func(int) int { return 0 })
+}
+
+func copyOfRaft(r *raft) *raft {
+	c := *r
+	c.entries = slices.Clone(r.entries)
+	c.others = nil
+	for _, p := range r.others {
+		other := *p
+		c.others = append(c.others, &other)
+	}
+	return &c
+}
+
+// forgetWhatMakesNoDifference makes a broker the same as others that will do
+// the same from now on. Time does not count here, because everything can happen
+// at any time.
+func forgetWhatMakesNoDifference(r *raft) {
+	r.leader, r.silence = nobody, 0
+	if r.role != leading {
+		r.committed, r.carriedOut = 0, 0
+	}
+	for _, p := range r.others {
+		// A leader that waits for an answer sends nothing by itself. What it can
+		// send is in canHear.
+		*p = peer{id: p.id, saysYes: p.saysYes && r.role == standing, has: p.has, waiting: true}
+		if r.role != leading {
+			p.has = 0
+		}
+	}
+}
+
+// ---- what was said ----
+
+// hearFrom remembers what a broker has said. It returns what is wrong with it,
+// or "".
+func (s *situation) hearFrom(r *raft, messages []message) string {
+	for int64(len(s.said)) <= r.term {
+		s.said = append(s.said, &said{})
+	}
+	now := *s.said[r.term] // a copy, because other situations have the same one
+	s.said[r.term] = &now
+
+	for _, m := range messages {
+		if m.term != r.term {
+			continue // it says no in a term that it has left since
+		}
+		switch body := m.body.(type) {
+		case voteAnswer:
+			if voted := now.votes[r.id-1]; body.yes && voted != 0 && voted != m.to {
+				return fmt.Sprintf("broker %d votes for broker %d in term %d, and it had voted for broker %d", r.id, m.to, m.term, voted)
+			}
+			if body.yes {
+				now.votes[r.id-1] = m.to
+			}
+		case appendAnswer:
+			if body.fits {
+				now.has[r.id-1] = max(now.has[r.id-1], body.has)
+			}
+		}
+	}
+
+	if r.role != leading {
+		return ""
+	}
+	if now.leader != 0 && now.leader != r.id {
+		return fmt.Sprintf("brokers %d and %d both lead in term %d", now.leader, r.id, r.term)
+	}
+	if r.committed > now.committed {
+		copies := 0
+		for _, other := range s.brokers {
+			if other.last() >= r.committed && same(other.entries[r.committed-1], r.entries[r.committed-1]) {
+				copies++
+			}
+		}
+		if copies < 2 {
+			return fmt.Sprintf("change %d counts for broker %d, and nobody else has it", r.committed, r.id)
+		}
+	}
+	now.leader, now.journal, now.committed = r.id, r.entries, r.committed
+	return ""
+}
+
+// ---- what has to be true ----
+
+// whatIsWrong checks what Raft promises: whatever counts in one term is in the
+// journal of every later leader, and no broker thinks that anything else
+// counts.
+func (s *situation) whatIsWrong() string {
+	var counted []entry
+	for term, said := range s.said {
+		if said.leader == 0 {
+			continue
+		}
+		if len(said.journal) < len(counted) || !slices.EqualFunc(said.journal[:len(counted)], counted, same) {
+			return fmt.Sprintf("broker %d leads in term %d with the journal %q, and %q counts since an earlier term",
+				said.leader, term, showAll(said.journal), showAll(counted))
+		}
+		if said.committed > int64(len(counted)) {
+			counted = said.journal[:said.committed]
+		}
+	}
+	for _, r := range s.brokers {
+		if r.committed > int64(len(counted)) || !slices.EqualFunc(r.entries[:r.committed], counted[:r.committed], same) {
+			return fmt.Sprintf("broker %d thinks that %q counts, and it is %q", r.id, showAll(r.entries[:r.committed]), showAll(counted))
+		}
+	}
+	return ""
+}
+
+// counted returns everything that counts.
+func (s *situation) counted() []entry {
+	var counted []entry
+	for _, said := range s.said {
+		if said.committed > int64(len(counted)) {
+			counted = said.journal[:said.committed]
+		}
+	}
+	return counted
+}
+
+// whatLedTo tells how the first situation became this one, step by step.
+func (s *situation) whatLedTo(first *situation, cameFrom map[uint64]uint64, terms int64, adds int) string {
+	var keys []uint64
+	for key := s.key(); key != first.key(); key = cameFrom[key] {
+		keys = append(keys, key)
+	}
+	slices.Reverse(keys)
+
+	var story strings.Builder
+	now := first
+	for _, key := range keys {
+		var next *situation
+		now.everythingThatCanHappen(terms, adds, func(what func() string, after *situation, _ string) {
+			if next == nil && after.key() == key {
+				next = after
+				fmt.Fprintln(&story, what())
+			}
+		})
+		now = next
+	}
+	return story.String()
+}
+
+// ---- comparing situations ----
+
+var (
+	hashSeed = maphash.MakeSeed()
+	orders   = [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
+)
+
+// key returns a number that is the same for two situations if there is no
+// difference between them that matters. To do so it writes a situation down as
+// a row of bytes, in each order of the three brokers, and takes the hash of
+// each. The key is the smallest one.
+func (s *situation) key() uint64 {
+	oldest := min(s.brokers[0].term, s.brokers[1].term, s.brokers[2].term)
+	smallest := ^uint64(0)
+	var space [512]byte
+	for _, order := range orders {
+		var place [4]byte // which place a broker has in this order; 0 is for nobody
+		for i, broker := range order {
+			place[broker+1] = byte(i + 1)
+		}
+		k := append(space[:0], byte(s.added))
+		addJournal := func(entries []entry) {
+			k = append(k, byte(len(entries)))
+			for _, e := range entries {
+				k = append(k, byte(e.term), byte(len(e.change)))
+			}
+		}
+
+		for _, i := range order {
+			r := s.brokers[i]
+			k = append(k, byte(r.term), place[max(r.votedFor, 0)], byte(r.role), byte(r.committed))
+			addJournal(r.entries)
+			for _, other := range order {
+				if p := r.peer(int32(other + 1)); p != nil {
+					k = append(k, byte(p.has))
+					if p.saysYes {
+						k = append(k, 255)
+					}
+				}
+			}
+		}
+		for term, said := range s.said {
+			k = append(k, place[said.leader], byte(said.committed))
+			if int64(term) < oldest {
+				addJournal(said.journal[:said.committed]) // nobody can hear the rest any more
+				continue
+			}
+			addJournal(said.journal)
+			for _, i := range order {
+				vote, has := said.votes[i], said.has[i]
+				if vote != 0 {
+					if c := s.brokers[vote-1]; c.term != int64(term) || c.role != standing {
+						vote = 0 // it does not stand for election any more
+					}
+				}
+				if said.leader != 0 {
+					if l := s.brokers[said.leader-1]; l.term != int64(term) || l.role != leading {
+						has = 0 // it does not lead any more
+					}
+				}
+				k = append(k, place[vote], byte(has))
+			}
+		}
+		smallest = min(smallest, maphash.Bytes(hashSeed, k))
+	}
+	return smallest
+}
