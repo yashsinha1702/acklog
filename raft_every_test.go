@@ -464,3 +464,89 @@ func (s *situation) key() uint64 {
 	}
 	return smallest
 }
+
+// ---- repairing a journal ----
+
+// The test above is about safety: nothing that counts gets lost. It does not
+// notice if a leader sends nothing at all, or waits for ever. This one does,
+// for the part of the rules where that is easiest to get wrong.
+//
+// A leader does not know what another broker has in its journal. It finds out
+// from the answers, and those can come late or in another order, so what it
+// thinks can be out of date. This test goes through all pairs of short journals
+// that there can be, and through everything that a leader could think about the
+// other one. Each time the leader has to bring the other journal in line.
+func TestEveryRepair(t *testing.T) {
+	repairs := 0
+	for _, mine := range shortJournals(3) {
+		for _, theirs := range shortJournals(3) {
+			common, possible := compareJournals(mine, theirs)
+			if !possible {
+				continue
+			}
+			for committed := range common + 1 { // how much of it broker 3 knows to count
+				for has := range common + 1 { // what broker 3 has confirmed so far
+					for next := has + 1; next <= len(mine)+2; next++ { // what the leader wants to send it next
+						for _, waiting := range []bool{false, true} {
+							repairs++
+							c := newCluster(t, 3)
+							c.maxAppend = 1
+							for i, journal := range [][]entry{mine, mine, theirs} {
+								b := c.brokers[i]
+								b.term, b.journal = 3, slices.Clone(journal)
+								c.start(b.id)
+							}
+							c.stand(1)
+							c.deliverVotes()
+							follower := c.broker(3).raft
+							follower.committed, follower.carriedOut, c.broker(3).carriedOut = int64(committed), int64(committed), int64(committed)
+							*c.broker(1).raft.peer(3) = peer{id: 3, has: int64(has), next: int64(next), waiting: waiting}
+
+							c.pass(2)
+							if got, want := showAll(c.broker(3).journal), showAll(c.broker(1).journal); got != want {
+								t.Fatalf("the leader had %q, and broker 3 had %q and knew that %d of it count. The leader thought that broker 3 has %d, wanted to send it %d next, and waited for an answer: %t. In the end broker 3 has %q",
+									showAll(mine), showAll(theirs), committed, has, next, waiting, got)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d repairs", repairs)
+}
+
+// shortJournals returns all journals with up to this many changes from the
+// terms 1 to 3.
+func shortJournals(length int) [][]entry {
+	all := [][]entry{nil}
+	for i := 0; i < len(all); i++ {
+		journal := all[i]
+		if len(journal) == length {
+			continue
+		}
+		newest := int64(1)
+		if len(journal) > 0 {
+			newest = journal[len(journal)-1].term
+		}
+		for term := newest; term <= 3; term++ {
+			all = append(all, append(slices.Clone(journal), entry{number: int64(len(journal) + 1), term: term}))
+		}
+	}
+	return all
+}
+
+// compareJournals returns how many changes two journals have in common. Not
+// every two journals can exist next to each other: if they have the same change
+// somewhere, they are the same up to there.
+func compareJournals(a, b []entry) (common int, possible bool) {
+	for common < min(len(a), len(b)) && same(a[common], b[common]) {
+		common++
+	}
+	for i := common; i < min(len(a), len(b)); i++ {
+		if same(a[i], b[i]) {
+			return 0, false
+		}
+	}
+	return common, true
+}
