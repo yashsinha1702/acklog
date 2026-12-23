@@ -421,11 +421,17 @@ func (r *raft) most() int {
 
 // nextAppend returns what a broker is sent next: the changes that it does not
 // have yet, as many as fit.
+//
+// If the last request was not answered yet, it is sent no changes. Maybe it is
+// still busy with the last ones, and sending them again and again would only
+// make that worse. This request is just a sign of life. If the last one got
+// lost, the answer to this one tells: there is nothing new in it. Then the
+// changes are sent again.
 func (r *raft) nextAppend(p *peer) appendRequest {
 	after := p.next - 1
 	count, size := 0, 0
 	for _, e := range r.entries[after:] {
-		if size >= r.maxAppend {
+		if p.waiting || size >= r.maxAppend {
 			break
 		}
 		size += len(e.change) + 16 // and its number and its term
@@ -529,8 +535,7 @@ func (r *raft) countCopies() {
 // A broker is not sent more changes before it has answered. While it writes the
 // last ones to its disk, new ones get in line, and they all go out together
 // with the next request. This is the same idea as in the journal: the busier it
-// gets, the more changes share a trip. If the request or the answer got lost,
-// the next tick sends it again.
+// gets, the more changes share a trip.
 func (r *raft) takeRequests() []message {
 	if r.role == leading {
 		for _, p := range r.others {

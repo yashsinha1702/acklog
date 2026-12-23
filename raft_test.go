@@ -850,6 +850,51 @@ func TestLostMessages(t *testing.T) {
 	}
 }
 
+// A broker is slow, and does not answer for a while. The leader does not send
+// it the same changes again and again, only signs of life.
+func TestASlowBroker(t *testing.T) {
+	c := newCluster(t, 3)
+	c.elect(1)
+	c.add(1, "a", "b")
+	var slow []message // what broker 3 has not read yet
+	c.watch = func(m message) {
+		if m.to == 3 {
+			slow = append(slow, m)
+		}
+	}
+	first := c.underWay[1]
+	if first.to != 3 {
+		t.Fatalf("the message is %q, want one to broker 3", first)
+	}
+	c.underWay = c.underWay[:1]
+	c.blocked[route{1, 3}] = true
+	c.pass(electionTicks / 2)
+	c.add(1, "c")
+	c.pass(electionTicks / 2)
+	if len(slow) != electionTicks {
+		t.Errorf("the leader sent %d messages in %d ticks", len(slow), electionTicks)
+	}
+	for _, m := range slow {
+		if entries := m.body.(appendRequest).entries; len(entries) > 0 {
+			t.Errorf("the leader sent %q before there was an answer to the last request", showAll(entries))
+		}
+	}
+
+	// Now broker 3 reads all of it, and its answers arrive. The leader sends
+	// the rest, and only once.
+	c.heal()
+	late := append([]message{first}, slow...)
+	slow = nil
+	for _, m := range late {
+		c.arrive(m)
+	}
+	c.deliver()
+	c.expect(3, "-1 a1 b1 c1", 4)
+	if len(slow) != 1 {
+		t.Errorf("the leader sent %q, want one message with the last change", slow)
+	}
+}
+
 // A broker that has nothing yet gets a long journal in several pieces.
 func TestALongJournalIsSentInPieces(t *testing.T) {
 	c := newCluster(t, 3)
@@ -912,9 +957,9 @@ func TestOnlyWhatIsMissingIsSent(t *testing.T) {
 	}
 	c.pass(1)
 	c.expect(3, "-1 a1 b1 c1 d1 e1 -2", 7)
-	// The leader begins with the last change. Broker 3 says that there is
+	// First the leader only gives a sign of life. Broker 3 says that there is
 	// something missing before that, and from where on.
-	if want := []string{"-2", "d1 e1 -2"}; !slices.Equal(sent, want) {
+	if want := []string{"", "d1 e1 -2"}; !slices.Equal(sent, want) {
 		t.Errorf("broker 3 was sent %q, want %q", sent, want)
 	}
 }
