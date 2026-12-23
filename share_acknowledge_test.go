@@ -730,6 +730,104 @@ func TestAConsumerClosesWithShareAcknowledgeAndDisconnects(t *testing.T) {
 
 // ---- reading requests ----
 
+// These requests were recorded from librdkafka 2.16.0: a share consumer
+// whose program calls commit_sync and then closes, and one that acknowledges
+// message by message and closes. Only the topic ID and the correlation ID are
+// the test's own. The answers are compared byte for byte with the ones that
+// acklog gave at the time, which the client took without complaint.
+func TestShareAcknowledgeRequestsOfARealClient(t *testing.T) {
+	server, orders := serverWithOrders(t, 5)
+	server.topics.create("payments", 1, false)
+	payments, _ := server.topics.get("payments")
+	produceTo(t, server, "payments", 0, 6)
+
+	// Every request starts the same way: ShareAcknowledge, version 1,
+	// correlation ID 7, the client ID "rdkafka", no tagged fields. Then the
+	// group, and the member ID that the client made up.
+	header := []byte{0, 79, 0, 1, 0, 0, 0, 7, 0, 7, 'r', 'd', 'k', 'a', 'f', 'k', 'a', 0}
+	group := append([]byte{22}, "share-ack-sync-f89409"...)
+	member := append([]byte{23}, "gW7vm1jtQRKXHiLWYyH4ZQ"...)
+
+	// What the broker answers when all went well for partition 0 of a topic:
+	// no error for the request, no error for the partition, led by broker 1.
+	allWell := func(topic *topic) []byte {
+		return slices.Concat([]byte{0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 2}, topic.id[:],
+			[]byte{2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 255, 255, 0, 0, 0, 1, 0})
+	}
+	// And the answer to a request that named no partitions.
+	nothingToSay := []byte{0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0}
+
+	ask := func(want []byte, parts ...[]byte) {
+		t.Helper()
+		got, err := server.handleRequestOn(1, slices.Concat(parts...))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("got  %v\nwant %v", got, want)
+		}
+	}
+
+	// The consumer has been handed five messages. commit_sync says that all
+	// five are processed: one acknowledgement for offsets 0 to 4, of type 1.
+	shareFetch(t, server, 1, shareFetchFor("share-ack-sync-f89409", "gW7vm1jtQRKXHiLWYyH4ZQ", 0, of(orders, 0)))
+	ask(allWell(orders), header, group, member, []byte{0, 0, 0, 1}, []byte{2}, orders.id[:], []byte{
+		2,          // partitions: 1
+		0, 0, 0, 0, // ...partition 0
+		2,                      // ...acknowledgements: 1
+		0, 0, 0, 0, 0, 0, 0, 0, // ......from offset 0
+		0, 0, 0, 0, 0, 0, 0, 4, // ......to offset 4
+		2, 1, // ......one type for all of them: 1, "processed"
+		0, // ......no tagged fields
+		0, // ...no tagged fields
+		0, // no tagged fields
+		0, // no tagged fields
+	})
+	if got := stateOf(server, "share-ack-sync-f89409", orders, 0); got != "5|" {
+		t.Errorf("after commit_sync the partition is %q, want %q", got, "5|")
+	}
+
+	// Then it closes: epoch -1, and no topics.
+	ask(nothingToSay, header, group, member, []byte{255, 255, 255, 255}, []byte{1, 0})
+	if sessions := len(server.shares.sessions); sessions != 0 {
+		t.Errorf("%d sessions are left after the closing request", sessions)
+	}
+
+	// The second consumer acknowledges message by message, and closes with
+	// what it has said so far: offsets 0 to 2 processed (type 1), offset 3
+	// to be given to someone else (type 2), offset 4 cannot be processed
+	// (type 3). It was handed six messages, and says nothing about the last.
+	group = append([]byte{26}, "share-ack-explicit-f89409"...)
+	member = append([]byte{23}, "xbTTNpI/QMajrFfwooSUmA"...)
+	shareFetch(t, server, 1, shareFetchFor("share-ack-explicit-f89409", "xbTTNpI/QMajrFfwooSUmA", 0, of(payments, 0)))
+	ask(allWell(payments), header, group, member, []byte{255, 255, 255, 255}, []byte{2}, payments.id[:], []byte{
+		2,          // partitions: 1
+		0, 0, 0, 0, // ...partition 0
+		4,                      // ...acknowledgements: 3
+		0, 0, 0, 0, 0, 0, 0, 0, // ......from offset 0
+		0, 0, 0, 0, 0, 0, 0, 2, // ......to offset 2
+		2, 1, // ......type 1
+		0,
+		0, 0, 0, 0, 0, 0, 0, 3, // ......offset 3
+		0, 0, 0, 0, 0, 0, 0, 3,
+		2, 2, // ......type 2
+		0,
+		0, 0, 0, 0, 0, 0, 0, 4, // ......offset 4
+		0, 0, 0, 0, 0, 0, 0, 4,
+		2, 3, // ......type 3
+		0,
+		0, // ...no tagged fields
+		0, // no tagged fields
+		0, // no tagged fields
+	})
+
+	// Offsets 3 and 5 are free for the next consumer, as they were at the
+	// time. The others are done.
+	if got := stateOf(server, "share-ack-explicit-f89409", payments, 0); got != "3|.x." {
+		t.Errorf("after the closing request the partition is %q, want %q", got, "3|.x.")
+	}
+}
+
 // The parts of a request that acklog does not use are stepped over, not
 // tripped over.
 func TestShareAcknowledgeStepsOverTaggedFields(t *testing.T) {
