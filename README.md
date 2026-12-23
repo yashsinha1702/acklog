@@ -632,107 +632,121 @@ know how things stand, only the last one about a partition counts.
 
 ## How fast it is
 
-Measured on 20 Dec 2026 on a small cloud machine: 2 CPU cores, shared by the
-broker and the program that measures it, and a disk that confirms a write in
-about 0.1 ms. Read these as rough numbers, and measure on your own machine
-(see "Run it" below).
+Measured on 23 Dec 2026 on a small cloud machine: 2 CPU cores, shared by the
+broker and the program that measures it, and a disk that confirms a small
+write in about 0.16 ms. Read these as rough numbers, and measure on your own
+machine (see "Run it" below). Every number is the middle of at least four
+runs.
 
 **Sending.** Every producer has its own connection, sends a request with 10
 messages of 100 bytes, and waits for the answer before it sends the next one.
-All producers send to the same partition. Messages per second, the middle of
-three runs:
+All producers send to the same partition. Messages per second:
 
 | | 1 producer | 8 producers | 64 producers |
 |---|---|---|---|
-| not waiting for the disk (`-fsync=false`) | 1,170,000 | 1,210,000 | 1,280,000 |
-| waiting for the disk, one sync for every request | 82,000 | 76,000 | 75,000 |
-| waiting for the disk, producers share syncs | 77,000 | 227,000 | 528,000 |
-
-"One sync for every request" is how the broker worked before syncs were
-shared, measured on that older code. More producers did not help then: they
-queued up for the disk one by one. Now 64 producers get 7 times as much
-through.
-
-That disk is fast. Many disks need a millisecond or more to confirm a write,
-and then sharing matters much more. The same benchmark with a pretended disk
-that takes 2 ms (it waits 2 ms in place of the sync):
-
-| | 1 producer | 8 producers | 64 producers |
-|---|---|---|---|
-| one sync for every request | 4,400 | 4,400 | 4,400 |
-| producers share syncs | 4,400 | 17,500 | 123,000 |
+| not waiting for the disk (`-fsync=false`) | 368,000 | 671,000 | 679,000 |
+| waiting for the disk | 22,000 | 78,000 | 327,000 |
+| requests covered by each sync | 1 | 4 | 25 |
+| waiting for a pretended disk that takes 2 ms | 4,100 | 15,900 | 110,000 |
 | requests covered by each sync | 1 | 4 | 32 |
 
-Each sync covers half of the producers, not all of them. The producers that
-one sync answered send their next request while the next sync is already
+Many disks need a millisecond or more to confirm a write, so the last two
+rows pretend to have one: the broker waits 2 ms in the place of the sync. Such
+a disk confirms 500 writes a second at best. Without sharing syncs that would
+be 5,000 messages a second, no matter how many producers there are.
+
+Each sync covers half of the producers there, not all of them. The producers
+that one sync answered send their next request while the next sync is already
 running, so the producers take turns in two halves.
 
-**Reading.** One consumer that asks for 1 MB at a time gets about 4,100,000
-messages a second, 470 MB a second.
+**What the journal is good for, and what it costs.** Before the journal, every
+partition had only its own file, and its own syncs. The version just before it
+(commit `e5f72f5`) was measured in turns with this one. Messages per second,
+waiting for the disk:
+
+| | without the journal | with the journal |
+|---|---|---|
+| 64 producers, 1 partition | 292,000 | 304,000 |
+| 64 producers, 8 partitions | 54,000 | 321,000 |
+| 64 producers, 64 partitions | 55,000 | 321,000 |
+| 1 producer, 1 partition | 29,000 | 22,000 |
+| 8 producers, 8 partitions, 1,000 messages in a batch | 2,620,000 | 1,830,000 |
+
+One sync now covers whatever is waiting, for any partition. That makes sending
+to many partitions six times as fast. It has two prices:
+
+- **Every message is written twice**, into the journal and into the file of its
+  partition. With small batches that hardly matters. With big ones the disk is
+  the limit, and 200 MB a second are left of 290.
+- **Every request is handed to the journal's goroutine and back.** A lone
+  producer notices that, because nobody shares the trip with it. Without
+  waiting for the disk it notices it most: 368,000 messages a second, where it
+  was 899,000.
+
+**Reading.** One consumer that asks for 1 MB at a time gets about 3,900,000
+messages a second, 450 MB a second. The journal has no part in reading.
 
 **With a real client.** `compat/bench_librdkafka.py` drives librdkafka from
 Python, with the broker waiting for the disk:
 
 - One producer sends a million 100-byte messages as fast as it can: about
-  1,100,000 a second. The client packs thousands of messages into each
-  request, so one sync covers all of them.
-- Producers send one message at a time and wait for each answer. Messages per
-  second, and how long half of the messages took to be confirmed:
+  800,000 a second. The client packs thousands of messages into each request,
+  so one sync covers all of them.
+- Producers send one message at a time and wait for each answer:
 
   | | 1 producer | 8 producers | 32 producers |
   |---|---|---|---|
-  | one sync for every request | 4,500, 0.20 ms | 6,600, 1.20 ms | 7,300, 4.26 ms |
-  | producers share syncs | 4,900, 0.18 ms | 14,600, 0.43 ms | 27,300, 0.96 ms |
+  | messages per second | 2,200 | 8,900 | 15,700 |
+  | half of them were confirmed within | 0.36 ms | 0.70 ms | 1.75 ms |
 
-- One consumer reads everything back at 300,000 to 450,000 messages a second.
+- One consumer reads everything back at 230,000 to 260,000 messages a second.
   Here the Python client is the limit, not the broker.
+
+Without the journal these numbers were the same, give or take 10 %. That is
+no more than two runs of the same version differ.
 
 **Share groups, one message at a time.** This is a share group used as a
 queue of jobs. Every consumer has its own connection and one message. When it
 is done with it, it says so in the same request that asks for the next one.
 All of them take messages from the same partition. Messages finished per
-second, the middle of three runs on 23 Dec 2026 (the machine was slower on
-that day: one producer that waits for the disk got 27,000 messages a second,
-not 77,000, so do not compare this table with the ones for sending):
+second:
 
 | | 1 consumer | 8 consumers | 64 consumers |
 |---|---|---|---|
-| not waiting for the disk (`-fsync=false`) | 53,000 | 59,000 | 29,000 |
-| waiting for the disk | 3,400 | 11,000 | 24,000 |
-| requests covered by each sync | 1 | 3.5 | 16 |
-| waiting for a pretended disk that takes 2 ms | 400 | 1,600 | 11,600 |
+| not waiting for the disk (`-fsync=false`) | 32,000 | 51,000 | 41,000 |
+| waiting for the disk | 2,800 | 10,400 | 26,000 |
+| requests covered by each sync | 1 | 3.5 | 19 |
+| waiting for a pretended disk that takes 2 ms | 400 | 1,600 | 11,700 |
 | requests covered by each sync | 1 | 4 | 31 |
 
 Sharing the wait is what makes this usable. A disk that takes 2 ms can
-confirm 500 writes a second at best, and 64 consumers finish 11,600 messages
+confirm 500 writes a second at best, and 64 consumers finish 11,700 messages
 on it. The first row shows a limit of a different kind: without the wait, 64
-consumers get less done than one. The state of all share groups is behind a
+consumers get less done than 8. The state of all share groups is behind a
 single lock, and they queue up for it.
 
 **Share groups with a real client.** `compat/bench_share_librdkafka.py` lets
 one librdkafka share consumer work through 200,000 messages of 100 bytes, and
 an ordinary consumer read the same messages, with the broker waiting for the
-disk. Messages per second, the middle of three runs on 23 Dec 2026:
+disk. Messages per second:
 
 | Messages in a batch | The consumer takes | Share consumer | Ordinary consumer |
 |---|---|---|---|
-| 100 | 500 at a time | 412,000 | 1,264,000 |
-| about 9,000 | 500 at a time | 77,000 | 1,508,000 |
-| about 9,000 | 50 at a time | 8,700 | 1,236,000 |
+| 100 | 500 at a time | 329,000 | 1,000,000 |
+| about 9,000 | 500 at a time | 74,000 | 1,030,000 |
+| about 9,000 | 50 at a time | 8,600 | 1,060,000 |
 
 The first row is what handing out one message at a time costs: the locking,
 the acknowledging, and a request and a wait for the disk for every 500
-messages. (Before the state was kept on disk, it was 520,000 on the same
-day.) The other two rows show the price of never taking a batch apart. A
+messages. The other two rows show the price of never taking a batch apart. A
 batch of 9,000 of these messages is a megabyte, the most the client puts into
 one. A consumer that takes 500 at a time is sent that megabyte 18 times, and
 one that takes 50 at a time 180 times. Kafka would lock the whole batch for
 the first consumer that asks. That is fast, and it is 18 or 180 times what
 the consumer asked for.
 
-What these numbers leave out: more than one partition, other message sizes,
-a client on another machine, several share consumers at once, and a
-comparison with Kafka itself.
+What these numbers leave out: a client on another machine, several share
+consumers at once with a real client, and a comparison with Kafka itself.
 
 ## Run it
 

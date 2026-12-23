@@ -77,6 +77,24 @@ func BenchmarkProduce(b *testing.B) {
 	}
 }
 
+// BenchmarkProduceToManyPartitions is BenchmarkProduce with fsync on, and with
+// 64 producers that send to different partitions.
+func BenchmarkProduceToManyPartitions(b *testing.B) {
+	for _, partitions := range []int{1, 8, 64} {
+		b.Run(fmt.Sprintf("partitions=%d", partitions), func(b *testing.B) {
+			benchmarkProduce(b, sending{syncWrites: true, producers: 64, partitions: partitions, messages: 10})
+		})
+	}
+}
+
+// BenchmarkProduceBigBatches sends 1,000 messages with every request, from 8
+// producers to 8 partitions. What counts here is how many bytes the disk can
+// take, and the broker writes every message twice: into the journal, and into
+// the file of its partition.
+func BenchmarkProduceBigBatches(b *testing.B) {
+	benchmarkProduce(b, sending{syncWrites: true, producers: 8, partitions: 8, messages: 1000})
+}
+
 // BenchmarkProduceOnASlowDisk is BenchmarkProduce with fsync on and a disk
 // that takes 2 ms to confirm a write. Many laptop disks need a millisecond or
 // more. The disk is pretended: the sync is replaced by a 2 ms wait. It shows
