@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -82,7 +84,8 @@ func TestALaterCommitReplacesAnEarlierOne(t *testing.T) {
 
 // One request can commit several partitions, with a note on each.
 func TestOneCommitCanCoverSeveralPartitions(t *testing.T) {
-	store := openOffsets(t, filepath.Join(t.TempDir(), offsetsFileName))
+	path := filepath.Join(t.TempDir(), offsetsFileName)
+	store := openOffsets(t, path)
 
 	err := store.commit("billing", []offsetCommit{
 		{topic: "payments", partition: 0, committedOffset: committedOffset{offset: 7, metadata: "up to invoice 7"}},
@@ -94,19 +97,18 @@ func TestOneCommitCanCoverSeveralPartitions(t *testing.T) {
 	}
 
 	// Everything the group committed, sorted by topic and partition.
-	got := store.all("billing")
 	want := []offsetCommit{
 		{topic: "orders", partition: 0, committedOffset: committedOffset{offset: 3}},
 		{topic: "orders", partition: 1, committedOffset: committedOffset{offset: 5}},
 		{topic: "payments", partition: 0, committedOffset: committedOffset{offset: 7, metadata: "up to invoice 7"}},
 	}
-	if len(got) != len(want) {
-		t.Fatalf("the group has %d offsets, want %d", len(got), len(want))
+	if got := store.all("billing"); !reflect.DeepEqual(got, want) {
+		t.Errorf("the group has committed %+v, want %+v", got, want)
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("offset %d is %+v, want %+v", i, got[i], want[i])
-		}
+	store.close()
+	store = openOffsets(t, path)
+	if got := store.all("billing"); !reflect.DeepEqual(got, want) {
+		t.Errorf("after a restart the group has committed %+v, want %+v", got, want)
 	}
 	if others := store.all("shipping"); len(others) != 0 {
 		t.Errorf("a group that committed nothing has %d offsets", len(others))
@@ -134,12 +136,13 @@ func TestOffsetEntryBytes(t *testing.T) {
 	}
 	want = append(want, fields...)
 
-	got := encodeOffsetEntry(key, value)
+	got := encodeOffset(key, value)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("entry bytes\n got: %v\nwant: %v", got, want)
 	}
 
-	gotKey, gotValue, used := decodeOffsetEntry(got)
+	entry, used := decodeEntry(got)
+	gotKey, gotValue := readOffset(entry)
 	if gotKey != key || gotValue != value || used != len(got) {
 		t.Errorf("reading the entry back gave %+v %+v using %d bytes, want %+v %+v using %d",
 			gotKey, gotValue, used, key, value, len(got))
@@ -170,7 +173,7 @@ func TestAHalfWrittenOffsetEntryIsCutOff(t *testing.T) {
 	whole := fileSize(t, path)
 
 	// Add the first 9 bytes of another entry.
-	entry := encodeOffsetEntry(committedPartition{group: "billing", topic: "orders"}, committedOffset{offset: 99})
+	entry := encodeOffset(committedPartition{group: "billing", topic: "orders"}, committedOffset{offset: 99})
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatalf("opening the file: %v", err)
@@ -220,6 +223,22 @@ func TestADamagedOffsetEntryIsCutOffWithEverythingAfterIt(t *testing.T) {
 	}
 }
 
+// An entry can be whole and still have too few fields. Nothing of it may be
+// taken in.
+func TestAnOffsetEntryWithTooFewFieldsIsNotTakenIn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), offsetsFileName)
+	var fields writer
+	fields.string("billing")
+	fields.string("orders")
+	fields.int32(0)
+	fields.int64(99) // and no note
+	good := encodeOffset(committedPartition{group: "billing", topic: "orders"}, committedOffset{offset: 10})
+	if err := os.WriteFile(path, append(good, encodeEntry(fields.buf)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	expectOffset(t, openOffsets(t, path), "billing", 0, 10)
+}
+
 // ---- dropping old entries ----
 
 // A commit only adds to the file, so old entries pile up. At startup the file
@@ -259,9 +278,9 @@ func TestOldOffsetEntriesAreDroppedAtStartup(t *testing.T) {
 func TestOldOffsetEntriesAreDroppedWhileRunning(t *testing.T) {
 	path := filepath.Join(t.TempDir(), offsetsFileName)
 	store := openOffsets(t, path)
-	store.tidyAbove = 10
 	commitOffset(t, store, "billing", 1, 500)
 	oneEntry := fileSize(t, path)
+	store.journal.tidyAbove = 10 * oneEntry
 
 	for offset := int64(0); offset < 100; offset++ {
 		commitOffset(t, store, "billing", 0, offset)
@@ -279,13 +298,50 @@ func TestOldOffsetEntriesAreDroppedWhileRunning(t *testing.T) {
 	expectOffset(t, reopened, "billing", 1, 500)
 }
 
+// ---- waiting for the disk ----
+
+// A consumer may count on a committed offset from the moment that the commit
+// is reported as stored. So the disk must have it by then.
+func TestACommitWaitsForTheDisk(t *testing.T) {
+	store, err := openOffsetStore(filepath.Join(t.TempDir(), offsetsFileName), true)
+	if err != nil {
+		t.Fatalf("opening the offset store: %v", err)
+	}
+	t.Cleanup(store.close)
+	syncs := 0
+	store.journal.waitForDisk = func(*os.File) error {
+		syncs++
+		return nil
+	}
+
+	commitOffset(t, store, "billing", 0, 10)
+	if syncs != 1 {
+		t.Errorf("one commit led to %d syncs, want 1", syncs)
+	}
+	three := []offsetCommit{{topic: "orders", partition: 0}, {topic: "orders", partition: 1}, {topic: "payments", partition: 0}}
+	if err := store.commit("billing", three); err != nil {
+		t.Fatalf("committing: %v", err)
+	}
+	if syncs != 2 {
+		t.Errorf("a commit of three partitions led to %d syncs, want 1", syncs-1)
+	}
+	if err := store.commit("billing", nil); err != nil || syncs != 2 {
+		t.Errorf("a commit of nothing: %v, and %d syncs, want none", err, syncs-2)
+	}
+
+	store.journal.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+	if err := store.commit("billing", three); err == nil {
+		t.Error("a commit that the disk did not confirm was reported as stored")
+	}
+}
+
 // ---- when the disk fails ----
 
 func TestOffsetStoreStopsTakingCommitsAfterAFailure(t *testing.T) {
 	store := openOffsets(t, filepath.Join(t.TempDir(), offsetsFileName))
 	commitOffset(t, store, "billing", 0, 10)
 
-	store.file.Close() // from now on every write fails
+	store.journal.file.Close() // from now on every write fails
 	failing := offsetCommit{topic: "orders", partition: 0, committedOffset: committedOffset{offset: 11}}
 	if err := store.commit("billing", []offsetCommit{failing}); err == nil {
 		t.Fatalf("a commit to a closed file was reported as stored")
@@ -300,11 +356,11 @@ func TestOffsetStoreStopsTakingCommitsAfterAFailure(t *testing.T) {
 
 	// Even when the disk works again, the store stays shut until a restart:
 	// after a failed write nobody knows what the end of the file looks like.
-	file, err := os.OpenFile(store.path, os.O_RDWR, 0o644)
+	file, err := os.OpenFile(store.journal.path, os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatalf("opening the file again: %v", err)
 	}
-	store.file = file
+	store.journal.file = file
 	if err := store.commit("billing", []offsetCommit{failing}); err == nil {
 		t.Errorf("a commit was stored after an earlier one had failed")
 	}
