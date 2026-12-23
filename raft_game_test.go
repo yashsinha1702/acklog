@@ -375,3 +375,116 @@ func (g *raftGame) addTo(totals map[string]int) {
 	totals["change replaced on a disk"] += g.replaced
 	totals["election won"] += len(g.leaders)
 }
+
+// ---- broken networks ----
+
+// A connection can break in one direction only: broker 1 still hears broker 2,
+// and broker 2 does not hear broker 1 any more. Three brokers have six routes
+// between them, so there are 64 ways in which some are broken. This test tries
+// all of them, with each of the brokers as the leader before it happens.
+//
+// Two of three are enough. So if there are two brokers that hear each other,
+// changes have to count, and one leader has to stay the leader. If there are
+// not, nobody may go on as if it still led.
+func TestEveryBrokenNetworkOfThree(t *testing.T) {
+	var routes []route
+	for from := int32(1); from <= 3; from++ {
+		for to := int32(1); to <= 3; to++ {
+			if from != to {
+				routes = append(routes, route{from, to})
+			}
+		}
+	}
+	for network := range 1 << len(routes) {
+		for before := int32(1); before <= 3; before++ {
+			c := newCluster(t, 3)
+			c.elect(before)
+			for i, r := range routes {
+				if network&(1<<i) != 0 {
+					c.blocked[r] = true
+				}
+			}
+			c.note("broker %d led, and then these routes broke: %v", before, c.blocked)
+			c.liveWithIt()
+		}
+	}
+}
+
+// Five brokers have 20 routes, and there are a million ways to break them. This
+// test tries some.
+func TestBrokenNetworksOfFive(t *testing.T) {
+	random := rand.New(rand.NewSource(1))
+	enough := 0
+	for range 1000 {
+		c := newCluster(t, 5)
+		c.random = random.Intn
+		c.elect(int32(1 + random.Intn(5)))
+		broken := random.Intn(60) // percent
+		for from := int32(1); from <= 5; from++ {
+			for to := int32(1); to <= 5; to++ {
+				if from != to && random.Intn(100) < broken {
+					c.blocked[route{from, to}] = true
+				}
+			}
+		}
+		c.note("these routes broke: %v", c.blocked)
+		if c.liveWithIt() {
+			enough++
+		}
+	}
+	if enough < 300 || enough > 900 {
+		t.Errorf("in %d of 1000 networks most of the brokers heard each other, too few or too many for this test to mean much", enough)
+	}
+}
+
+// liveWithIt checks that the brokers get along with the network as it is. It
+// returns whether most of them hear each other.
+func (c *cluster) liveWithIt() bool {
+	c.t.Helper()
+	c.pass(10 * electionTicks)
+	leader := c.leader()
+
+	if !c.mostHearEachOther() {
+		// Maybe there is a leader that is in touch with enough others, even if
+		// those do not hear each other. But then it has to get something done.
+		if leader == nobody {
+			return false
+		}
+	} else if leader == nobody {
+		c.failf("most of the brokers hear each other, and there is no leader")
+	}
+
+	term := c.broker(leader).raft.term
+	c.add(leader, "a")
+	c.pass(2)
+	if r := c.broker(leader).raft; r.committed != r.last() {
+		c.failf("broker %d leads, and a new change does not count", leader)
+	}
+	c.pass(20 * electionTicks)
+	if r := c.broker(leader).raft; r.role != leading || r.term != term {
+		c.failf("broker %d led in term %d, and did not stay the leader", leader, term)
+	}
+	return c.mostHearEachOther()
+}
+
+// mostHearEachOther returns whether there is a group of most of the brokers in
+// which everyone hears everyone.
+func (c *cluster) mostHearEachOther() bool {
+	var grow func(group []int32, next int32) bool
+	grow = func(group []int32, next int32) bool {
+		if len(group) > len(c.brokers)/2 {
+			return true
+		}
+		for id := next; id <= int32(len(c.brokers)); id++ {
+			hearsAll := true
+			for _, other := range group {
+				hearsAll = hearsAll && !c.blocked[route{id, other}] && !c.blocked[route{other, id}]
+			}
+			if hearsAll && grow(append(group, id), id+1) {
+				return true
+			}
+		}
+		return false
+	}
+	return grow(nil, 1)
+}
