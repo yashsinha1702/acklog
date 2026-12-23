@@ -63,64 +63,18 @@ type shareFetchRequest struct {
 	maxBytes   int           // the most bytes of record batches the answer may carry
 	maxRecords int           // the most messages to lock
 
-	// The partitions that the request names. The answer is written into the
-	// same list, and partitions that only the answer is about are added to
-	// it.
-	partitions shareFetchPartitions
+	// The partitions that the request names (see share_requests.go). The
+	// answer is written into the same list, and partitions that only the
+	// answer is about are added to it.
+	partitions requestedPartitions
 	forgotten  []partitionID // the partitions to take out of the session
 }
 
-// partitionID names a partition the way these requests do: by the ID of its
-// topic.
-type partitionID struct {
-	topic topicID
-	index int32
-}
-
-// shareFetchPartition is one partition in a ShareFetch request or in its
-// answer: what the consumer says about it, and what the broker says back.
-type shareFetchPartition struct {
-	topic topicID
-	index int32
-	at    topicPartition // the partition itself, once it has been looked up
-
-	// From the consumer: what became of messages it was handed earlier.
-	acks []acknowledgement
-
-	// From the broker.
-	errorCode    int16         // why no messages can be taken from the partition
-	ackErrorCode int16         // why the acknowledgements were not taken in
-	batches      []byte        // record batches, exactly as they are in the log file
-	ranges       []lockedRange // the messages in those batches that are locked for the consumer
-}
-
-// inAnswer says whether the answer has something to say about the partition:
-// an error, what happened to its acknowledgements, or messages.
-func (p *shareFetchPartition) inAnswer() bool {
+// inAnswer says whether the answer to a ShareFetch request has something to
+// say about a partition: an error, what happened to its acknowledgements, or
+// messages.
+func (p *requestedPartition) inAnswer() bool {
 	return p.errorCode != errorNone || len(p.acks) > 0 || len(p.ranges) > 0
-}
-
-// shareFetchPartitions is a list of partitions in which each partition is
-// only once, however often it comes up.
-type shareFetchPartitions struct {
-	inOrder []*shareFetchPartition
-	byID    map[partitionID]*shareFetchPartition
-}
-
-// find returns the entry of a partition. A partition that has none yet is
-// given one, at the end of the list.
-func (list *shareFetchPartitions) find(topic topicID, index int32) *shareFetchPartition {
-	id := partitionID{topic, index}
-	p := list.byID[id]
-	if p == nil {
-		if list.byID == nil {
-			list.byID = make(map[partitionID]*shareFetchPartition)
-		}
-		p = &shareFetchPartition{topic: topic, index: index}
-		list.byID[id] = p
-		list.inOrder = append(list.inOrder, p)
-	}
-	return p
 }
 
 func (s *Server) handleShareFetch(connection connectionID, header requestHeader, r *reader) ([]byte, error) {
@@ -142,17 +96,7 @@ func (s *Server) handleShareFetch(connection connectionID, header requestHeader,
 			// A request can name a partition twice: once to take messages
 			// from it and once to acknowledge. Here that becomes one entry.
 			p := req.partitions.find(topic, r.int32())
-
-			ackCount := r.arrayLength()
-			for k := 0; k < ackCount && r.err == nil; k++ {
-				ack := acknowledgement{first: r.int64(), last: r.int64()}
-				typeCount := r.arrayLength()
-				for l := 0; l < typeCount && r.err == nil; l++ {
-					ack.types = append(ack.types, r.int8())
-				}
-				r.skipTaggedFields()
-				p.acks = append(p.acks, ack)
-			}
+			p.acks = append(p.acks, readAcknowledgements(r)...)
 			r.skipTaggedFields()
 		}
 		r.skipTaggedFields()
@@ -178,11 +122,17 @@ func (s *Server) handleShareFetch(connection connectionID, header requestHeader,
 	}
 
 	// A request that is refused as a whole has an answer without partitions.
-	// In any other answer the partitions are grouped by topic.
-	var topics [][]*shareFetchPartition
+	// Any other answer has the partitions that there is something to say
+	// about.
+	var inAnswer []*requestedPartition
 	if errorCode == errorNone {
-		topics = byTopic(req.partitions.inOrder)
+		for _, p := range req.partitions.inOrder {
+			if p.inAnswer() {
+				inAnswer = append(inAnswer, p)
+			}
+		}
 	}
+	topics := byTopic(inAnswer)
 
 	w := newResponse(header)
 	w.int32(0) // throttle time
@@ -199,12 +149,7 @@ func (s *Server) handleShareFetch(connection connectionID, header requestHeader,
 			w.nullableString("") // no error message
 			w.int16(p.ackErrorCode)
 			w.nullableString("") // no error message
-
-			// The broker that leads the partition: always us.
-			w.int32(nodeID)
-			w.int32(noLeaderEpoch)
-			w.noTaggedFields()
-
+			writeLeader(w)
 			w.bytes(p.batches)
 			w.arrayLength(len(p.ranges))
 			for _, locked := range p.ranges {
@@ -220,27 +165,6 @@ func (s *Server) handleShareFetch(connection connectionID, header requestHeader,
 	w.arrayLength(0) // where partitions have moved to: ours never move
 	w.noTaggedFields()
 	return w.buf, nil
-}
-
-// byTopic picks the partitions that an answer says something about and
-// sorts them into one list per topic, because that is how the response is
-// laid out. The topics stay in the order in which they first come up.
-func byTopic(partitions []*shareFetchPartition) [][]*shareFetchPartition {
-	var topics [][]*shareFetchPartition
-	position := make(map[topicID]int) // where the list of each topic is in topics
-	for _, p := range partitions {
-		if !p.inAnswer() {
-			continue
-		}
-		i, seen := position[p.topic]
-		if !seen {
-			i = len(topics)
-			position[p.topic] = i
-			topics = append(topics, nil)
-		}
-		topics[i] = append(topics[i], p)
-	}
-	return topics
 }
 
 // shareFetch does what a ShareFetch request asks for, and writes what there
@@ -289,16 +213,7 @@ func (s *Server) shareFetch(connection connectionID, req *shareFetchRequest) (er
 
 	// The acknowledgements come first. A message that the consumer gives
 	// back can be handed out again by this same request.
-	for _, p := range req.partitions.inOrder {
-		switch {
-		case len(p.acks) == 0:
-			// nothing to take in
-		case p.errorCode != errorNone:
-			p.ackErrorCode = p.errorCode // the partition does not exist
-		default:
-			p.ackErrorCode = s.shares.acknowledge(req.group, req.memberID, p.at, p.acks)
-		}
-	}
+	s.takeInAcknowledgements(req.group, req.memberID, req.partitions.inOrder)
 
 	if req.epoch == closeSessionEpoch {
 		s.shares.leave(req.group, req.memberID)
@@ -325,18 +240,6 @@ func (s *Server) shareFetch(connection connectionID, req *shareFetchRequest) (er
 		p.batches, p.ranges = batches, piece.ranges
 	}
 	return errorNone, "", nil
-}
-
-// findPartition looks up a partition by the ID of its topic.
-func (s *Server) findPartition(id topicID, index int32) (topicPartition, int16) {
-	t, found := s.topics.getByID(id)
-	if !found {
-		return topicPartition{}, errorUnknownTopicID
-	}
-	if index < 0 || int(index) >= len(t.partitions) {
-		return topicPartition{}, errorUnknownTopicOrPartition
-	}
-	return topicPartition{topic: t, index: index}, errorNone
 }
 
 // handOutOrWait locks messages for the consumer. If there are none to hand

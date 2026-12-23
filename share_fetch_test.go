@@ -656,12 +656,13 @@ func TestShareFetchFromPartitionsThatDoNotExist(t *testing.T) {
 	if answer.errorCode != errorNone {
 		t.Fatalf("the whole request was refused: error %d", answer.errorCode)
 	}
-	if p := answer.partition(noSuchTopic, 0); p == nil || p.errorCode != errorUnknownTopicID {
-		t.Errorf("a topic that does not exist: %+v, want error %d", p, errorUnknownTopicID)
+	// Nothing was acknowledged in them, so there is no error about that.
+	if p := answer.partition(noSuchTopic, 0); p == nil || p.errorCode != errorUnknownTopicID || p.ackErrorCode != errorNone {
+		t.Errorf("a topic that does not exist: %+v, want error %d and no acknowledgement error", p, errorUnknownTopicID)
 	}
 	for _, index := range []int32{3, -1} {
-		if p := answer.partition(orders, index); p == nil || p.errorCode != errorUnknownTopicOrPartition {
-			t.Errorf("partition %d of a topic with 3: %+v, want error %d", index, p, errorUnknownTopicOrPartition)
+		if p := answer.partition(orders, index); p == nil || p.errorCode != errorUnknownTopicOrPartition || p.ackErrorCode != errorNone {
+			t.Errorf("partition %d of a topic with 3: %+v, want error %d and no acknowledgement error", index, p, errorUnknownTopicOrPartition)
 		}
 	}
 	// The partition that does exist is served as usual.
