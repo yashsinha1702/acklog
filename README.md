@@ -283,6 +283,12 @@ What the broker promises:
   get an error for every change until the broker is started again. What was
   stored before can still be read.
 
+`compat/power_cut.py` checks these promises from the outside. It records every
+system call of a broker while real clients work with it. Then it plays "the
+power is cut right now" at many moments: it works out what the disk may look
+like, starts a broker on that, and checks that everything that a client was
+told is there.
+
 ### Topic IDs
 
 A name is not enough to tell topics apart for good: in Kafka a topic can be
@@ -767,6 +773,7 @@ python groups_kafka_python.py
 python share_join_librdkafka.py      # a share consumer gets into a share group and out again
 python share_queue_librdkafka.py     # share consumers take messages, commit and close: each message once, and again if it is not finished
 python share_restart_librdkafka.py ../acklog     # kills the broker again and again while share consumers work (see below)
+python power_cut.py ../acklog        # cuts the power of a broker at many moments, on paper (see below)
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>-<ID>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
@@ -785,6 +792,14 @@ python share_queue_librdkafka.py 127.0.0.1:9092 3
 `share_restart_librdkafka.py` kills the broker the hard way, so it starts one
 of its own, with a data folder that it deletes at the end. Build the program
 first, with `go build -o acklog .`
+
+`power_cut.py` starts its own brokers too, and needs Linux and `strace`. More
+power cuts, other moments, and a broker that does not wait for the disk:
+
+```
+python power_cut.py ../acklog 500 7              # 500 power cuts; 7 picks other moments than 1, 2 or 3
+python power_cut.py ../acklog 500 7 no-fsync
+```
 
 To see what happens when answers get lost, start the broker so that it sends
 its clients through a proxy. Each check starts the proxy itself, lets it
