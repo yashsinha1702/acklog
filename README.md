@@ -828,6 +828,7 @@ it.
 | `offset_commit.go`, `offset_fetch.go` | the requests that store and read back how far a group has read |
 | `offsets.go` | the committed offsets of consumer groups, in memory and in a journal |
 | `journal.go` | the kind of file that keeps what the broker has to remember besides messages: adding entries, sharing the wait for the disk, reading them back at startup, and dropping old ones |
+| `files.go` | making sure that the disk has a file or a folder |
 | `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, producers and consumers waiting for the disk, group members waiting for a rebalance, share consumers waiting for a message to come free |
 | `topics.go` | the topics the broker keeps, as folders on disk, and the rules for topic names |
 | `topic_id.go` | the permanent ID of a topic: making one up, and writing it as text |

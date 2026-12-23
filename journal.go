@@ -306,23 +306,6 @@ func (j *journal) close() {
 	j.file.Close()
 }
 
-// writeAndSync creates a file with the given contents and waits for the disk
-// to confirm them.
-func writeAndSync(path string, contents []byte) error {
-	file, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(contents)
-	if err == nil {
-		err = file.Sync()
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	return err
-}
-
 // encodeEntry makes an entry out of its fields.
 func encodeEntry(fields []byte) []byte {
 	var entry writer

@@ -6,7 +6,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -281,23 +280,6 @@ func (s *topicStore) buildFolder(folder string, id topicID, partitions int) erro
 		}
 	}
 	return s.storeID(folder, id) // with syncWrites, this also syncs the folder
-}
-
-// syncDir waits until the disk has recorded which files a folder holds.
-//
-// Saving a file's contents is not enough to survive a power cut. A new or
-// renamed file also has to be in the folder's own list of files, and that list
-// is written to the disk separately.
-func syncDir(dir string) error {
-	if runtime.GOOS == "windows" {
-		return nil // Windows does not offer this for folders
-	}
-	folder, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer folder.Close()
-	return folder.Sync()
 }
 
 // get looks a topic up by name.
