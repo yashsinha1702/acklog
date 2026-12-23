@@ -885,9 +885,22 @@ Stage 2, share groups (KIP-932):
 - [x] what a share group has done with its messages is kept on disk, so that
       it carries on after a restart
 
+Stage 3, several brokers that keep copies of everything. One of them leads and
+talks to the clients. It copies its journal to the others, and a change counts
+when most of the brokers have it. If the leader dies, another broker carries on
+from the same journal:
+
+- [ ] one journal on one broker, which every change goes through
+- [ ] the rules of Raft on their own, without network, disk or clock: who
+      leads, and which changes count
+- [ ] three brokers that choose a leader and copy the journal
+- [ ] clients find the leader, and carry on when it is killed
+- [ ] a broker that was away, or that has lost its disk, catches up
+- [ ] trying to break it: killed brokers, cut networks, slow disks, and how
+      fast three brokers are
+
 After that:
 
-3. several brokers, kept in sync with Raft
 4. a verification stage that reports what was tested and what was not
 5. running it like a real service: metrics, dashboards, load tests
 6. a queue layer on top (retries, delays, dead letters) with a TypeScript SDK
