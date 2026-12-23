@@ -18,7 +18,7 @@ partitions out between them, shares them out again when a consumer joins or
 goes away, and remembers how far the group has read. And a producer can
 number its batches, so that a batch it has to send twice is stored once.
 
-**Stage 2, share groups, is under way.** Four of its five steps are in:
+**Stage 2, share groups, is done.**
 
 - The broker reads and writes Kafka's newer request format, every topic has
   a permanent ID, and `Metadata` tells clients those IDs. The requests of
@@ -34,9 +34,9 @@ number its batches, so that a batch it has to send twice is stored once.
   for more: when its program wants the broker's answer before it goes on,
   and when it closes. What it still holds when it closes goes to the other
   consumers at once.
-
-One step is missing. The broker keeps track of a share group's messages in
-memory only: after a restart, every share group is handed everything again.
+- A share group carries on where it was when the broker restarts, even if
+  the broker was killed in the middle of its work. What a consumer was told
+  is done stays done, and what was out at that moment comes again.
 
 It answers seventeen requests:
 
@@ -94,17 +94,17 @@ Not supported yet. These are refused with an error, not quietly ignored:
   members), and Kafka's newer group protocol (KIP-848)
 - listing, describing and deleting groups
 
-Share groups work for a consumer from joining to closing. librdkafka's share
-consumer (a preview in 2.16.0) joins its group, is handed messages,
-acknowledges them with its next request or with `commit_sync` and
-`commit_async`, and closes its share session. What is missing:
+Share groups work for a consumer from joining to closing, and across restarts
+of the broker. librdkafka's share consumer (a preview in 2.16.0) joins its
+group, is handed messages, acknowledges them with its next request or with
+`commit_sync` and `commit_async`, and closes its share session. What is
+missing:
 
-- Keeping track across a restart. Which messages of a share group are done
-  is kept in memory. After a restart of the broker, every share group starts
-  again from the first message of its topics.
 - Version 2 of `ShareFetch` and `ShareAcknowledge`. It lets a consumer ask
   for more time for a message and, in `ShareFetch`, choose how its limit on
   the number of messages is read.
+- Looking at a share group from outside, to see how far it has got, and
+  moving it to another place in its topics. Kafka has requests for both.
 
 Where it behaves differently from Kafka:
 
@@ -180,6 +180,11 @@ Where it behaves differently from Kafka:
   are Kafka's settings out of the box. `-lock-time` changes the first one,
   for the whole broker; the other two are fixed. Kafka can set all three for
   each group.
+- That a message was handed out is written down at that moment, so the count
+  is right even if the broker is killed right after. Kafka writes the count
+  when the message comes back, and does not count a time that was cut short
+  by a crash of the broker. The other side of it: a message that is out for
+  the fifth time when the broker goes down is given up on.
 - `ShareFetch` answers as soon as it has one message to hand out. The least
   number of bytes that the consumer names only decides between "wait for
   something" and "answer at once".
@@ -196,12 +201,15 @@ data/
     0.log
     1.log
   ~offsets
+  ~shares
   ~producer-ids
 ```
 
 (`id` holds the topic's ID; see "Topic IDs" below. `~offsets` holds what
-consumer groups have committed; see "How consumer groups work". `~producer-ids`
-is a count; see "How a batch that is sent twice is stored once".)
+consumer groups have committed; see "How consumer groups work". `~shares`
+holds what share groups have done with their messages; see "After a
+restart". `~producer-ids` is a count; see "How a batch that is sent twice is
+stored once".)
 
 A producer sends messages packed into a *record batch*. The broker checks the
 batch's checksum, writes the next free offset into its header and adds the
@@ -515,8 +523,6 @@ are dropped from it and the start moves on. The list holds 2,000 messages at
 most, so a message that is stuck at the front holds up the ones far behind
 it, until its lock runs out or it is given up on.
 
-All of this is kept in memory for now.
-
 ### Acknowledging without asking for more
 
 Mostly a member says what became of its messages when it asks for the next
@@ -556,6 +562,50 @@ consumer                                                broker
 - **Every partition gets its own answer.** Something wrong in one partition
   does not hold up the others. Within one partition it is all or nothing, as
   it is in `ShareFetch`.
+
+### After a restart
+
+The broker works with the state that it has in memory, and keeps a copy of
+it in the file `~shares`. That file is a journal: the broker only ever adds
+entries at the end. An entry has the whole state of one partition for one
+share group, so to know how things stand, only the last entry about a
+partition counts.
+
+| When | What is written | Does the broker wait for the disk? |
+|---|---|---|
+| messages are handed out | that they are locked, and how many times each of them has been handed out | no |
+| a member says what became of its messages | that they are done, or free again | yes, before it answers |
+| a lock runs out, or a member goes away | nothing | |
+
+- **What a consumer was told is done stays done.** The broker answers only
+  when the disk has it, so not even a power cut brings the message back
+  (unless the broker runs with `-fsync=false`). Members that finish messages
+  at the same moment share one wait for the disk.
+- **What was out comes again.** When the broker starts, no consumer is
+  connected, so no lock can be left. The messages that were locked are given
+  back, by the same rules as when a consumer disconnects. That is why
+  nothing has to be written when a lock ends.
+- **A message that was handed out before does not look like a new one.** Its
+  count goes on where it was, even if the broker was killed right after
+  handing it out. Only a power cut can take away the last few counts,
+  because nobody waits for the disk there. Such a message then comes with a
+  count that is too low.
+- **No message goes round for ever.** One that is out every time the broker
+  goes down is given up on after the fifth time, like any other.
+- **If the file cannot be written, share groups stop.** Consumers are told
+  that their acknowledgements were not stored, and nobody is handed anything
+  until the broker is started again. Then it goes by what is on the disk.
+- **A log can lose its end** in a power cut, if the broker does not wait for
+  the disk (`-fsync=false`). New messages then get offsets that a share group
+  has already seen. The broker notices that when it starts, writes a line in
+  its log, and hands out the new messages like any others.
+- **The file does not grow for ever.** When it is longer than 4 MB, and four
+  times as long as it was at the last time, the broker writes a new one that
+  has only the entries that count, and puts it in the place of the old one
+  in one step.
+
+The committed offsets of consumer groups are in a journal too, with the same
+format around each entry. `journal.go` has the part that both share.
 
 ## How fast it is
 
@@ -614,25 +664,48 @@ Python, with the broker waiting for the disk:
 - One consumer reads everything back at 300,000 to 450,000 messages a second.
   Here the Python client is the limit, not the broker.
 
-**Share groups.** `compat/bench_share_librdkafka.py` lets one librdkafka
-share consumer work through 200,000 messages of 100 bytes, and an ordinary
-consumer read the same messages. Messages per second, the middle of three
-runs on 22 Dec 2026:
+**Share groups, one message at a time.** This is a share group used as a
+queue of jobs. Every consumer has its own connection and one message. When it
+is done with it, it says so in the same request that asks for the next one.
+All of them take messages from the same partition. Messages finished per
+second, the middle of three runs on 23 Dec 2026 (the machine was slower on
+that day: one producer that waits for the disk got 27,000 messages a second,
+not 77,000, so do not compare this table with the ones for sending):
+
+| | 1 consumer | 8 consumers | 64 consumers |
+|---|---|---|---|
+| not waiting for the disk (`-fsync=false`) | 53,000 | 59,000 | 29,000 |
+| waiting for the disk | 3,400 | 11,000 | 24,000 |
+| requests covered by each sync | 1 | 3.5 | 16 |
+| waiting for a pretended disk that takes 2 ms | 400 | 1,600 | 11,600 |
+| requests covered by each sync | 1 | 4 | 31 |
+
+Sharing the wait is what makes this usable. A disk that takes 2 ms can
+confirm 500 writes a second at best, and 64 consumers finish 11,600 messages
+on it. The first row shows a limit of a different kind: without the wait, 64
+consumers get less done than one. The state of all share groups is behind a
+single lock, and they queue up for it.
+
+**Share groups with a real client.** `compat/bench_share_librdkafka.py` lets
+one librdkafka share consumer work through 200,000 messages of 100 bytes, and
+an ordinary consumer read the same messages, with the broker waiting for the
+disk. Messages per second, the middle of three runs on 23 Dec 2026:
 
 | Messages in a batch | The consumer takes | Share consumer | Ordinary consumer |
 |---|---|---|---|
-| 100 | 500 at a time | 564,000 | 1,035,000 |
-| about 9,000 | 500 at a time | 87,000 | 1,064,000 |
-| about 9,000 | 50 at a time | 9,700 | 1,115,000 |
+| 100 | 500 at a time | 412,000 | 1,264,000 |
+| about 9,000 | 500 at a time | 77,000 | 1,508,000 |
+| about 9,000 | 50 at a time | 8,700 | 1,236,000 |
 
 The first row is what handing out one message at a time costs: the locking,
-the acknowledging, and a request for every 500 messages. The other two rows
-show the price of never taking a batch apart. A batch of 9,000 of these
-messages is a megabyte, the most the client puts into one. A consumer that
-takes 500 at a time is sent that megabyte 18 times, and one that takes 50 at
-a time 180 times. Kafka would lock the whole batch for the first consumer
-that asks. That is fast, and it is 18 or 180 times what the consumer asked
-for.
+the acknowledging, and a request and a wait for the disk for every 500
+messages. (Before the state was kept on disk, it was 520,000 on the same
+day.) The other two rows show the price of never taking a batch apart. A
+batch of 9,000 of these messages is a megabyte, the most the client puts into
+one. A consumer that takes 500 at a time is sent that megabyte 18 times, and
+one that takes 50 at a time 180 times. Kafka would lock the whole batch for
+the first consumer that asks. That is fast, and it is 18 or 180 times what
+the consumer asked for.
 
 What these numbers leave out: more than one partition, other message sizes,
 a client on another machine, several share consumers at once, and a
@@ -645,7 +718,7 @@ You need [Go](https://go.dev/dl/) 1.24 or newer.
 ```
 go run .           # start the broker on 127.0.0.1:9092, storing data in ./data
 go test ./...      # run the tests
-go test -run NONE -bench . -benchtime 2s     # run the benchmarks (about half a minute)
+go test -run NONE -bench . -benchtime 2s     # run the benchmarks (about a minute)
 ```
 
 To try it with real clients, keep the broker running and use a second
@@ -676,6 +749,7 @@ python groups_librdkafka.py          # consumers in a group: join, rebalance, le
 python groups_kafka_python.py
 python share_join_librdkafka.py      # a share consumer gets into a share group and out again
 python share_queue_librdkafka.py     # share consumers take messages, commit and close: each message once, and again if it is not finished
+python share_restart_librdkafka.py ../acklog     # kills the broker again and again while share consumers work (see below)
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
@@ -690,6 +764,10 @@ and `share_queue_librdkafka.py` also checks that a lock runs out:
 go run . -lock-time 3s
 python share_queue_librdkafka.py 127.0.0.1:9092 3
 ```
+
+`share_restart_librdkafka.py` kills the broker the hard way, so it starts one
+of its own, with a data folder that it deletes at the end. Build the program
+first, with `go build -o acklog .`
 
 To see what happens when answers get lost, start the broker so that it sends
 its clients through a proxy. Each check starts the proxy itself, lets it
@@ -746,9 +824,11 @@ it.
 | `share_requests.go` | what `ShareFetch` and `ShareAcknowledge` have in common: the partitions a request names, the acknowledgements it carries, and how those are taken in |
 | `share_sessions.go` | the share sessions, which remember a member's partitions and end with its connection, and the store that locks messages for members |
 | `share_partitions.go` | what a share group knows about one partition: which messages are free, locked or done, and how often each was handed out |
+| `share_journal.go` | keeping that on disk: what is written when, and how a share group carries on after a restart |
 | `offset_commit.go`, `offset_fetch.go` | the requests that store and read back how far a group has read |
-| `offsets.go` | the file that keeps the committed offsets |
-| `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, producers waiting for the disk, group members waiting for a rebalance, share consumers waiting for a message to come free |
+| `offsets.go` | the committed offsets of consumer groups, in memory and in a journal |
+| `journal.go` | the kind of file that keeps what the broker has to remember besides messages: adding entries, sharing the wait for the disk, reading them back at startup, and dropping old ones |
+| `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, producers and consumers waiting for the disk, group members waiting for a rebalance, share consumers waiting for a message to come free |
 | `topics.go` | the topics the broker keeps, as folders on disk, and the rules for topic names |
 | `topic_id.go` | the permanent ID of a topic: making one up, and writing it as text |
 | `log.go` | the file behind one partition: adding batches, sharing the wait for the disk, reading batches back from an offset on or for a run of offsets, and checking the file at startup |
@@ -758,7 +838,7 @@ it.
 | `producer_ids.go` | the count of producer IDs, kept in a file so that no ID is handed out twice |
 | `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
-| `bench_test.go` | the benchmarks: how fast sending and reading are |
+| `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
 | `compat/` | scripts that run real clients against the broker |
 
 The broker uses only Go's standard library.
@@ -802,7 +882,8 @@ Stage 2, share groups (KIP-932):
       who accepts, releases or rejects it with its next `ShareFetch`
 - [x] `ShareAcknowledge`: a consumer acknowledges without asking for more
       messages, which it needs to commit and to close
-- [ ] the locks and delivery counts are kept on disk
+- [x] what a share group has done with its messages is kept on disk, so that
+      it carries on after a restart
 
 After that:
 
