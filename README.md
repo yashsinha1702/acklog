@@ -636,6 +636,84 @@ know how things stand, only the last one about a partition counts.
   that their acknowledgements were not stored, and nobody is handed anything
   until the broker is started again. Then it goes by what is on the disk.
 
+## How several brokers agree
+
+Nothing uses this yet. The next step of the plan is to let three brokers work
+together, and `raft.go` has the rules for that. The rules are called
+[Raft](https://raft.github.io).
+
+All brokers keep a copy of the same journal. The rules say who may add
+something to it, and from when on a change counts:
+
+- **One broker leads.** Only the leader adds changes to the journal, and it
+  sends them to the others. To lead, a broker needs the votes of most of the
+  brokers: two of three, or three of five. Time is cut into *terms*, and every
+  broker has one vote per term. So there are never two leaders in one term.
+- **A change counts when most of the brokers have it on their disks.** Only
+  then the client is told. From then on the change cannot get lost. Whoever
+  leads next needs the vote of at least one broker that has it, and a broker
+  only votes for someone whose journal is at least as good as its own.
+- **If the leader dies, another broker takes over.** The leader gives a sign of
+  life at every tick of the clock. A broker that has not heard from it for 10
+  to 19 ticks wants to lead itself; how many it is depends on chance, so that
+  not all of them want to lead at once. A tick is meant to be a tenth of a
+  second.
+
+Two more rules are not in the short version of Raft. Kafka has both of them,
+too:
+
+- **Ask first.** Before a broker begins an election, it asks the others whether
+  they would vote for it. They say no as long as they hear from a leader. (In
+  Kafka this is KIP-996, "Pre-Vote".)
+- **Stop when you are alone.** A leader that has not heard from most of the
+  brokers for 10 ticks stops leading. Nothing that it adds could count, and
+  its clients had better look for the new leader.
+
+It is worth having both. A connection can break in one direction only: broker 1
+still hears broker 2, and broker 2 does not hear broker 1 any more. So there are
+64 ways in which some connections between three brokers can be broken. In 37 of
+them two brokers still hear each other, and then there has to be a leader, and
+changes have to count. Without the first rule that fails in 15 of the 37: there
+is no leader, or it changes again and again. Without the second one there is a
+leader in 42 of the 64 that goes on for ever, and nothing that it adds counts.
+With both rules, all 64 are fine.
+
+### How this is tested
+
+The code in `raft.go` has no network, no disk and no clock. It is told what
+happens, and it says what to do. So the tests can put it into a world that they
+make up, and let everything go wrong there:
+
+1. **Stories.** For every rule there is a small one that shows what it is good
+   for. Two of them are from the Raft paper: brokers whose journals went
+   separate ways (figure 7), and a change that most of the brokers have and
+   that still gets lost (figure 8).
+2. **Random games.** Messages get lost, come late, twice or in another order,
+   connections break in one direction or in both, clocks run at different
+   speeds, and brokers are killed between any two steps of their work. After
+   every step the test checks that there are not two leaders in a term, that no
+   change is lost that counts, and so on. Every run of the tests plays 1,000
+   games. A game that goes wrong can be played again by its number.
+3. **Every situation.** Until there have been three elections, three brokers can
+   get into 83,191 different situations. (If two situations differ only in the
+   numbers of the brokers, for example, they count as one.) The test visits all
+   of them, and checks each. Up to the fourth election there are 1,709,745, and
+   that takes about two minutes.
+4. **Every repair.** A leader has to bring the journals of the others in line
+   with its own, and it only knows about them what their answers say, which can
+   be out of date. This test goes through all pairs of short journals, and
+   through everything that a leader could think about the other one: 7,664
+   repairs.
+
+Would the third one notice a mistake? To find out, I took out the rule that
+figure 8 is about, which is half a line of code. The test found the trap on its
+own, and printed the shortest way into it: 16 steps, with four elections, and
+with a broker killed at just the wrong moment three times.
+
+What all this does not say: whether real networks and disks behave like the
+ones in the tests, and how long an election takes on real computers. That comes
+with the next steps.
+
 ## How fast it is
 
 Measured on 23 Dec 2026 on a small cloud machine: 2 CPU cores, shared by the
@@ -762,6 +840,8 @@ You need [Go](https://go.dev/dl/) 1.24 or newer.
 go run .           # start the broker on 127.0.0.1:9092, storing data in ./data
 go test ./...      # run the tests
 go test -run NONE -bench . -benchtime 2s     # run the benchmarks (about a minute)
+go test -run TestRaftGames . -raft-games 100000              # play more random games (about four minutes)
+go test -run TestRaftInEverySituation -v . -raft-terms 4     # visit more situations (about two minutes)
 ```
 
 To try it with real clients, keep the broker running and use a second
@@ -883,6 +963,7 @@ it.
 | `storage.go` | everything that is stored, held together: the kinds of changes, and how it all comes back at startup |
 | `checkpoint.go` | how everything stands after a certain change, so that the journal does not grow for ever |
 | `files.go` | replacing a file in one go, and making sure that the disk has a file or a folder |
+| `raft.go` | the rules by which several brokers are going to agree on one journal: who leads, and which changes count (nothing uses it yet) |
 | `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, group members waiting for a rebalance, share consumers waiting for a message to come free |
 | `topics.go` | the topics the broker keeps, adding batches to their partitions, and the rules for topic names |
 | `topic_id.go` | the permanent ID of a topic: making one up, and writing it as text |
@@ -893,6 +974,7 @@ it.
 | `producer_ids.go` | the count of producer IDs, so that no ID is handed out twice |
 | `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
+| `raft_test.go`, `raft_game_test.go`, `raft_every_test.go` | the tests for `raft.go`: a small story for every rule, random games, and every situation that three brokers can get into |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
 | `compat/` | scripts that run real clients against the broker |
 
