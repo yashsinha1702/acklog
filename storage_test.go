@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -798,5 +800,334 @@ func TestMessagesStayHiddenUntilTheDiskHasThem(t *testing.T) {
 			t.Errorf("in the end the log ends at offset %d, want 3: the batch is stored once", end)
 		}
 		st.journal.waitForDisk = (*os.File).Sync
+	}
+}
+
+// ---- crashes ----
+
+// Clients do all kinds of things, and the broker keeps crashing. After every
+// crash the storage has to be exactly what it was after some change: every
+// change up to that one is there, and nothing of those after it. And that has
+// to be at least as far as somebody was told.
+//
+// To check that, the test keeps a list of all changes. It carries out the
+// first of them once more, in an empty storage, and compares the two.
+func TestEverythingFitsTogetherAfterACrash(t *testing.T) {
+	captureLog(t)
+	totals := make(map[string]int)
+	for seed := int64(1); seed <= 15; seed++ {
+		g := &crashGame{t: t, random: rand.New(rand.NewSource(seed)), totals: totals}
+		g.play(250)
+		if t.Failed() {
+			t.Fatalf("this was game %d", seed)
+		}
+	}
+	for _, what := range []string{"topic", "batch", "batch again", "batch out of order", "commit", "hand-out", "acknowledgement", "producer ID",
+		"crash", "lost changes", "damaged changes", "crash during a checkpoint", "messages behind the checkpoint", "partition that starts over"} {
+		if totals[what] < 10 {
+			t.Errorf("%q came up %d times, too few for this test to mean much", what, totals[what])
+		}
+	}
+	t.Logf("in all games together: %v", totals)
+}
+
+type crashGame struct {
+	t      *testing.T
+	random *rand.Rand
+	totals map[string]int
+
+	st      *storage
+	changes [][]byte // everything that was carried out, in order
+
+	// What was stored when somebody was last told so.
+	toldChanges int64
+	toldFile    string
+	toldSize    int64
+
+	beforeCheckpoint string           // a copy of the folder from just before the last checkpoint took the place of the one before
+	sequences        map[string]int32 // the next sequence number of producer 7 in each partition
+}
+
+// open starts the broker in a folder.
+func (g *crashGame) open(dir string) {
+	st := openTestStorage(g.t, dir, true)
+	st.journal.waitForDisk = func(*os.File) error { return nil } // the disk is pretended here
+	st.journal.checkpointAfter = int64(1000 + g.random.Intn(5000))
+	st.journal.carryOut = func(change []byte) (outcome, error) {
+		g.changes = append(g.changes, bytes.Clone(change))
+		return st.carryOut(change)
+	}
+	st.journal.takeCheckpoint = func(number int64) func() error {
+		store := st.takeCheckpoint(number)
+		return func() error {
+			g.beforeCheckpoint = copyFolder(g.t, dir)
+			return store()
+		}
+	}
+	g.st = st
+	g.beforeCheckpoint = ""
+}
+
+// told notes that somebody was told that the last change is stored.
+func (g *crashGame) told() {
+	g.toldFile, g.toldSize, g.toldChanges = endOfJournal(g.t, g.st)
+}
+
+func (g *crashGame) play(rounds int) {
+	g.sequences = make(map[string]int32)
+	g.open(g.t.TempDir())
+	mustCreate(g.t, g.st.topics, "orders", 3)
+	g.told()
+
+	for range rounds {
+		if g.random.Intn(12) == 0 {
+			g.crash()
+		} else {
+			g.doSomething()
+		}
+		if g.t.Failed() {
+			return
+		}
+	}
+	g.crash()
+}
+
+// doSomething is one request of some client. In half of the cases the client
+// gets its answer, and otherwise the next crash comes before.
+func (g *crashGame) doSomething() {
+	t, st := g.t, g.st
+	topics := st.topics.all()
+	topic := topics[g.random.Intn(len(topics))]
+	at := topicPartition{topic, int32(g.random.Intn(len(topic.partitions)))}
+	member := fmt.Sprint("member ", g.random.Intn(3))
+	getsAnswer := g.random.Intn(2) == 0
+
+	switch dice := g.random.Intn(100); {
+	case dice < 5:
+		g.totals["topic"]++
+		st.topics.create(fmt.Sprint("topic ", g.random.Intn(20)), 1+g.random.Intn(4), false)
+
+	case dice < 45:
+		batch := makeBatch(strings.Split(strings.Repeat("m", 1+g.random.Intn(8)), "")...)
+		where := fmt.Sprint(topic.name, at.index)
+		next := g.sequences[where]
+		what, wantOffset, wantError := "batch", at.log().end(), error(nil)
+		switch kind := g.random.Intn(10); {
+		case kind < 4:
+			batch = numbered(batch, 7, 0, next)
+			g.sequences[where] = next + int32(infoOf(batch).messages)
+		case kind < 5 && next > 0:
+			what = "batch again"
+			last := at.log().producers[7].batches
+			b := last[g.random.Intn(len(last))]
+			batch = numbered(makeBatch(strings.Split(strings.Repeat("m", int(b.lastSequence-b.firstSequence+1)), "")...), 7, 0, b.firstSequence)
+			wantOffset = b.baseOffset
+		case kind < 6:
+			what = "batch out of order"
+			batch = numbered(batch, 7, 0, next+3)
+			wantOffset, wantError = 0, errOutOfOrderSequence
+		}
+		g.totals[what]++
+		if offset, err := st.topics.addBatch(topic, at.index, batch).wait(); offset != wantOffset || err != wantError {
+			t.Errorf("%s: offset %d and error %v, want offset %d and error %v", what, offset, err, wantOffset, wantError)
+		}
+
+	case dice < 60:
+		g.totals["commit"]++
+		commits := []offsetCommit{{topic: topic.name, partition: at.index, committedOffset: committedOffset{offset: at.log().end()}}}
+		if err := st.offsets.commit(member, commits); err != nil {
+			t.Errorf("committing: %v", err)
+		}
+
+	case dice < 80:
+		pieces, _, err := st.shares.handOut("jobs", member, []topicPartition{at}, 1+g.random.Intn(5), maxFetchBytes)
+		if err != nil {
+			t.Errorf("handing out: %v", err)
+		}
+		g.totals["hand-out"] += len(pieces)
+		getsAnswer = false // nobody is told that this is stored
+
+	case dice < 97:
+		// Say something about the first message that this member has.
+		p := st.shares.partitionFor("jobs", at)
+		for i, m := range p.messages {
+			if m.state == messageLocked && m.owner == member {
+				g.totals["acknowledgement"]++
+				offset := p.start + int64(i)
+				change, code := st.shares.acknowledge("jobs", member, at, []acknowledgement{one(offset, offset, int8(1+g.random.Intn(3)))})
+				if code != errorNone {
+					t.Errorf("acknowledging: error %d", code)
+				} else if _, err := change.wait(); err != nil {
+					t.Errorf("acknowledging: %v", err)
+				}
+				break
+			}
+		}
+
+	default:
+		g.totals["producer ID"]++
+		if _, err := st.producerIDs.take(); err != nil {
+			t.Errorf("taking a producer ID: %v", err)
+		}
+	}
+	if getsAnswer {
+		g.told()
+	}
+}
+
+// crash stops the broker, damages its files in a way that a crash can, starts
+// a new broker, and checks what it finds.
+func (g *crashGame) crash() {
+	t := g.t
+	g.totals["crash"]++
+	dir := copyOf(t, g.st)
+	g.st.close()
+
+	// The crash may have come just before the last checkpoint took the place of
+	// the one before it. Then the old one is still there, and so is the old
+	// file of the journal.
+	if g.beforeCheckpoint != "" && g.random.Intn(2) == 0 {
+		g.totals["crash during a checkpoint"]++
+		os.Remove(filepath.Join(dir, checkpointFileName))
+		for _, first := range strings.Fields(journalFiles(t, g.beforeCheckpoint)) {
+			number, _ := strconv.ParseInt(first, 10, 64)
+			name := filepath.Base(newJournal(dir, true).pathOf(number))
+			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+				g.copyFile(g.beforeCheckpoint, dir, name)
+			}
+		}
+		if exists(filepath.Join(g.beforeCheckpoint, checkpointFileName)) {
+			g.copyFile(g.beforeCheckpoint, dir, checkpointFileName)
+		}
+		os.WriteFile(filepath.Join(dir, checkpointFileName+"~new"), []byte("half a chec"), 0o644)
+	}
+
+	// The end of the journal may be missing or damaged: everything that nobody
+	// was told about yet.
+	last := lastJournalFile(t, dir)
+	contents, err := os.ReadFile(last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	safe := 0
+	if filepath.Base(last) == g.toldFile {
+		safe = int(g.toldSize)
+	}
+	if safe < len(contents) {
+		place := safe + g.random.Intn(len(contents)-safe)
+		switch g.random.Intn(3) {
+		case 0:
+			g.totals["lost changes"]++
+			contents = contents[:place]
+		case 1:
+			g.totals["damaged changes"]++
+			contents[place] ^= 0xff
+		}
+		if err := os.WriteFile(last, contents, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	g.damagePartitions(dir)
+	g.open(dir)
+	recovered := g.st.journal.next - 1
+	if recovered < g.toldChanges || recovered > int64(len(g.changes)) {
+		t.Fatalf("after a crash there are %d changes, and %d were made, %d of them for sure", recovered, len(g.changes), g.toldChanges)
+	}
+	g.changes = g.changes[:recovered]
+
+	// Carry out the same changes in an empty storage.
+	again := openTestStorage(t, t.TempDir(), false)
+	for i, change := range g.changes {
+		if _, err := again.carryOut(bytes.Clone(change)); err != nil {
+			t.Fatalf("carrying out change %d: %v", i+1, err)
+		}
+	}
+	if got, want := contentsOf(t, g.st), contentsOf(t, again); got != want {
+		t.Fatalf("after a crash there is\n%s\nand the first %d changes give\n%s", got, recovered, want)
+	}
+	again.close()
+
+	// Nobody has a lock after a restart, and nothing that is done has come
+	// back.
+	for key, state := range g.st.shares.stored {
+		was := readSharedPartition(&reader{buf: state})
+		is := g.st.shares.partitions[key]
+		was.unlockAll("") // what is read back is locked for nobody in particular
+		if got, want := picture(is), picture(was); got != want {
+			t.Errorf("after a crash the partition is %q, want %q", got, want)
+		}
+	}
+
+	for _, topic := range g.st.topics.all() {
+		for i, partition := range topic.partitions {
+			where := fmt.Sprint(topic.name, i)
+			delete(g.sequences, where)
+			if producer := partition.producers[7]; producer != nil {
+				g.sequences[where] = producer.batches[len(producer.batches)-1].lastSequence + 1
+			}
+		}
+	}
+	g.told()
+}
+
+// damagePartitions puts anything at all behind the messages that the
+// checkpoint speaks for. That part of the files was never confirmed by the
+// disk.
+func (g *crashGame) damagePartitions(dir string) {
+	sizes := make(map[string]int64) // of the files that the checkpoint speaks for
+	st := &storage{dir: dir, journal: newJournal(dir, false)}
+	st.topics, st.offsets, st.shares, st.producerIDs = newTopicStore(dir, nil), newOffsetStore(nil), newShareStore(nil), &producerIDs{}
+	if _, err := st.loadCheckpoint(); err != nil {
+		g.t.Fatalf("reading the checkpoint: %v", err)
+	}
+	for _, topic := range st.topics.all() {
+		for i, partition := range topic.partitions {
+			sizes[st.topics.partitionPath(topic, i)] = partition.length()
+		}
+	}
+	st.topics.close()
+
+	// Reading the checkpoint has cut the files back, so they are copied once
+	// more.
+	paths, err := filepath.Glob(filepath.Join(g.st.dir, "*", "*.log"))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	for _, from := range paths {
+		contents, err := os.ReadFile(from)
+		if err != nil {
+			g.t.Fatal(err)
+		}
+		path := filepath.Join(dir, filepath.Base(filepath.Dir(from)), filepath.Base(from))
+		safe := int(sizes[path])
+		if safe == len(contents) {
+			continue
+		}
+		if safe == 0 {
+			g.totals["partition that starts over"]++
+		}
+		g.totals["messages behind the checkpoint"]++
+		switch behind := contents[safe:]; g.random.Intn(4) {
+		case 0:
+			contents = contents[:safe+g.random.Intn(len(behind))]
+		case 1:
+			clear(behind)
+		case 2:
+			g.random.Read(behind)
+		}
+		if err := os.WriteFile(path, contents, 0o644); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+}
+
+func (g *crashGame) copyFile(from, to, name string) {
+	contents, err := os.ReadFile(filepath.Join(from, name))
+	if err == nil {
+		err = os.WriteFile(filepath.Join(to, name), contents, 0o644)
+	}
+	if err != nil {
+		g.t.Fatalf("copying %s: %v", name, err)
 	}
 }
