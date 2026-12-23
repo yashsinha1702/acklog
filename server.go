@@ -58,14 +58,15 @@ type Server struct {
 }
 
 // newServer makes a server around what is stored on disk: the topics, the
-// committed offsets and the count of producer IDs. It is not listening yet.
-func newServer(topics *topicStore, offsets *offsetStore, ids *producerIDs) *Server {
+// committed offsets, what the share groups have done, and the count of
+// producer IDs. It is not listening yet.
+func newServer(topics *topicStore, offsets *offsetStore, shares *shareStore, ids *producerIDs) *Server {
 	closing := make(chan struct{})
 	return &Server{
 		topics:       topics,
 		offsets:      offsets,
 		groups:       newGroupStore(closing, topics.get),
-		shares:       newShareStore(),
+		shares:       shares,
 		producerIDs:  ids,
 		newMessages:  newSignal(),
 		maxFetchWait: time.Minute,
@@ -92,11 +93,18 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) 
 		topics.close()
 		return nil, fmt.Errorf("opening the committed offsets: %w", err)
 	}
+	shares, err := openShareStore(filepath.Join(dataDir, sharesFileName), topics, syncWrites)
+	if err != nil {
+		topics.close()
+		offsets.close()
+		return nil, fmt.Errorf("opening what the share groups have done: %w", err)
+	}
 
 	ids, err := openProducerIDs(filepath.Join(dataDir, producerIDsFileName))
 	if err != nil {
 		topics.close()
 		offsets.close()
+		shares.close()
 		return nil, fmt.Errorf("opening the producer IDs: %w", err)
 	}
 
@@ -104,6 +112,7 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) 
 	if err != nil {
 		topics.close()
 		offsets.close()
+		shares.close()
 		return nil, err
 	}
 
@@ -115,7 +124,7 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) 
 		host = "localhost"
 	}
 
-	server := newServer(topics, offsets, ids)
+	server := newServer(topics, offsets, shares, ids)
 	server.listener = listener
 	server.host = host
 	server.port = int32(listeningOn.Port)
@@ -176,6 +185,7 @@ func (s *Server) Close() error {
 	s.serving.Wait()
 	s.topics.close()
 	s.offsets.close()
+	s.shares.close()
 	return err
 }
 

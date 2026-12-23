@@ -27,8 +27,10 @@ import (
 // are for a consumer that is still connected but stuck.
 //
 // This file has the sessions, and the store that holds them together with
-// the state of the shared partitions (share_partitions.go). All of it is kept
-// in memory only.
+// the state of the shared partitions (share_partitions.go). The sessions are
+// kept in memory only: when the broker stops, every connection ends, and the
+// sessions end with them. The state of the partitions is also kept on disk
+// (share_journal.go).
 
 // connectionID tells the connections to the broker apart. The server numbers
 // them from 1.
@@ -102,12 +104,17 @@ type sharedPartitionKey struct {
 	index int32
 }
 
+func keyFor(group string, at topicPartition) sharedPartitionKey {
+	return sharedPartitionKey{group: group, topic: at.topic.id, index: at.index}
+}
+
 // shareStore keeps what the broker knows about handing out messages to share
 // groups: the share sessions, and the state of every shared partition.
 type shareStore struct {
 	mu         sync.Mutex
 	sessions   map[sessionKey]*shareSession
 	partitions map[sharedPartitionKey]*sharedPartition
+	journal    *journal // the state of the partitions, on disk
 
 	// A consumer that found nothing to take waits here. It is woken up when
 	// a partition that had no message to hand out has one again.
@@ -115,16 +122,6 @@ type shareStore struct {
 
 	lockTime time.Duration    // how long a message stays locked; shorter in tests
 	now      func() time.Time // the clock; tests put their own in its place
-}
-
-func newShareStore() *shareStore {
-	return &shareStore{
-		sessions:   make(map[sessionKey]*shareSession),
-		partitions: make(map[sharedPartitionKey]*sharedPartition),
-		freed:      newSignal(),
-		lockTime:   shareLockTime,
-		now:        time.Now,
-	}
 }
 
 // enter is where every ShareFetch request starts. It checks the request's
@@ -271,10 +268,10 @@ func (st *shareStore) endSession(key sessionKey) {
 // time it is asked for, there is none yet, and it is made: nothing handed
 // out, starting with the first message in the log.
 func (st *shareStore) partitionFor(group string, at topicPartition) *sharedPartition {
-	key := sharedPartitionKey{group, at.topic.id, at.index}
+	key := keyFor(group, at)
 	p := st.partitions[key]
 	if p == nil {
-		p = &sharedPartition{name: fmt.Sprintf("share group %q, topic %q partition %d", group, at.topic.name, at.index)}
+		p = &sharedPartition{name: sharedPartitionName(group, at)}
 		st.partitions[key] = p
 	}
 	return p
@@ -293,10 +290,19 @@ func (st *shareStore) wakeIfFreed(p *sharedPartition, logEnd int64, hadFree bool
 }
 
 // acknowledge takes in what a member says about messages of one partition
-// that it was handed. It returns an error code if they were not taken.
+// that it was handed, and writes it into the journal. It returns an error
+// code if they were not taken.
+//
+// The member may not be told yet that all is well. It has to wait until the
+// disk has what was written, and that is for the caller to see to, with
+// makeSafe (journal.go).
 func (st *shareStore) acknowledge(group, member string, at topicPartition, acks []acknowledgement) int16 {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+
+	if st.journal.check() != nil {
+		return errorKafkaStorage
+	}
 
 	p := st.partitionFor(group, at)
 	logEnd := at.log().end()
@@ -306,6 +312,11 @@ func (st *shareStore) acknowledge(group, member string, at topicPartition, acks 
 	// looked at the partition since.
 	p.unlockExpired(st.now())
 	errorCode := p.acknowledge(member, acks)
+	if errorCode == errorNone {
+		if err := st.journal.add(encodeSharedPartition(keyFor(group, at), p)); err != nil {
+			errorCode = errorKafkaStorage
+		}
+	}
 
 	st.wakeIfFreed(p, logEnd, hadFree)
 	return errorCode
@@ -324,12 +335,20 @@ type handedOut struct {
 // If there was nothing to hand out, unlockIn says how long it is until the
 // first lock in these partitions runs out, and with it the next chance of
 // there being something. It is 0 if nothing is locked.
-func (st *shareStore) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) (pieces []handedOut, unlockIn time.Duration) {
+//
+// An error means that the journal cannot be written. Then nothing is handed
+// out: what became of the messages could not be written down either.
+func (st *shareStore) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) (pieces []handedOut, unlockIn time.Duration, err error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	if err := st.journal.check(); err != nil {
+		return nil, 0, err
+	}
+
 	now := st.now()
 	var nextUnlock time.Time
+	var entries []byte // for the journal: the partitions that messages were taken from
 
 	for _, at := range partitions {
 		p := st.partitionFor(group, at)
@@ -350,6 +369,7 @@ func (st *shareStore) handOut(group, member string, partitions []topicPartition,
 			last = min(last, covered)
 			if last >= first {
 				ranges := p.lock(member, first, last, now.Add(st.lockTime))
+				entries = append(entries, encodeSharedPartition(keyFor(group, at), p)...)
 				pieces = append(pieces, handedOut{at: at, start: start, end: end, ranges: ranges})
 				maxRecords -= int(last - first + 1)
 				maxBytes -= int(end - start)
@@ -362,8 +382,13 @@ func (st *shareStore) handOut(group, member string, partitions []topicPartition,
 		}
 	}
 
-	if nextUnlock.IsZero() {
-		return pieces, 0
+	if len(entries) > 0 {
+		if err := st.journal.add(entries); err != nil {
+			return nil, 0, err
+		}
 	}
-	return pieces, nextUnlock.Sub(now)
+	if nextUnlock.IsZero() {
+		return pieces, 0, nil
+	}
+	return pieces, nextUnlock.Sub(now), nil
 }

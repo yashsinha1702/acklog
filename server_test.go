@@ -37,7 +37,14 @@ func startServerIn(t *testing.T, dataDir string) *Server {
 // a folder that is deleted when the test ends.
 func newTestServer(t testing.TB) *Server {
 	t.Helper()
-	dataDir := t.TempDir()
+	return openTestServer(t, t.TempDir())
+}
+
+// openTestServer makes such a server on a data folder that may have something
+// in it already. A test that opens the folder of another server sees what a
+// restart would.
+func openTestServer(t testing.TB, dataDir string) *Server {
+	t.Helper()
 	topics, err := openTopicStore(dataDir, false)
 	if err != nil {
 		t.Fatalf("opening the topic store: %v", err)
@@ -48,12 +55,17 @@ func newTestServer(t testing.TB) *Server {
 		t.Fatalf("opening the committed offsets: %v", err)
 	}
 	t.Cleanup(offsets.close)
+	shares, err := openShareStore(filepath.Join(dataDir, sharesFileName), topics, false)
+	if err != nil {
+		t.Fatalf("opening the share store: %v", err)
+	}
+	t.Cleanup(shares.close)
 	ids, err := openProducerIDs(filepath.Join(dataDir, producerIDsFileName))
 	if err != nil {
 		t.Fatalf("opening the producer IDs: %v", err)
 	}
 
-	server := newServer(topics, offsets, ids)
+	server := newServer(topics, offsets, shares, ids)
 	server.host = "127.0.0.1"
 	server.port = 9092
 	return server
@@ -312,11 +324,37 @@ func FuzzHandleRequest(f *testing.F) {
 
 		// And every request finds the same share session: one that has just
 		// been opened, with 5 messages handed out.
-		server.shares = newShareStore()
+		clear(server.shares.sessions)
+		clear(server.shares.partitions)
 		server.handleRequest(takeFive.bytes())
 
 		server.handleRequest(request)
 	})
+}
+
+// ---- what the broker is told on the command line ----
+
+// The flag -fsync holds for everything that the broker stores.
+func TestFsyncHoldsForEveryFile(t *testing.T) {
+	for _, syncWrites := range []bool{true, false} {
+		server, err := Listen("127.0.0.1:0", t.TempDir(), syncWrites, 0)
+		if err != nil {
+			t.Fatalf("starting server: %v", err)
+		}
+		server.topics.create("orders", 1, false)
+		orders, _ := server.topics.get("orders")
+		for what, waits := range map[string]bool{
+			"topics":                      server.topics.syncWrites,
+			"messages":                    orders.partitions[0].syncWrites,
+			"committed offsets":           server.offsets.journal.syncWrites,
+			"what share groups have done": server.shares.journal.syncWrites,
+		} {
+			if waits != syncWrites {
+				t.Errorf("with -fsync=%v, waiting for the disk is %v for the %s", syncWrites, waits, what)
+			}
+		}
+		server.Close()
+	}
 }
 
 // ---- the start of a response ----

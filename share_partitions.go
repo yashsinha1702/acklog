@@ -48,6 +48,9 @@ import (
 // The list cannot grow past a fixed length. A message that is stuck at the
 // front holds up the messages far behind it, but not for long: its lock runs
 // out, and after five hand-outs it is given up on.
+//
+// The state of every shared partition is also kept on disk, so that a share
+// group carries on where it was when the broker restarts (share_journal.go).
 
 // Kafka's numbers for shared partitions, as it comes out of the box.
 const (
@@ -56,13 +59,14 @@ const (
 	maxMessagesInPlay = 2000             // how long the list of one partition can get
 )
 
-// messageState is the state of a message in a shared partition.
+// messageState is the state of a message in a shared partition. These numbers
+// are also in the file on disk, so they have to stay what they are.
 type messageState int8
 
 const (
-	messageFree messageState = iota
-	messageLocked
-	messageDone
+	messageFree   messageState = 0
+	messageLocked messageState = 1
+	messageDone   messageState = 2
 )
 
 // sharedMessage is what a shared partition knows about one message.

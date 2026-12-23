@@ -220,9 +220,12 @@ func (s *Server) shareFetch(connection connectionID, req *shareFetchRequest) (er
 		return errorNone, "", nil
 	}
 
-	pieces, err := s.handOutOrWait(req, partitions, mayWait)
+	pieces, errorCode, err := s.handOutOrWait(req, partitions, mayWait)
 	if err != nil {
 		return errorNone, "", err
+	}
+	if errorCode != errorNone {
+		return errorCode, "the broker cannot store what becomes of messages, so it hands out none; its log says why", nil
 	}
 
 	// The reading is done here, after the messages are locked and outside the
@@ -245,7 +248,11 @@ func (s *Server) shareFetch(connection connectionID, req *shareFetchRequest) (er
 // handOutOrWait locks messages for the consumer. If there are none to hand
 // out and the request may wait, it waits until there are, but no longer than
 // the consumer wants.
-func (s *Server) handOutOrWait(req *shareFetchRequest, partitions []topicPartition, mayWait bool) ([]handedOut, error) {
+//
+// If the broker cannot hand out anything to anyone, handOutOrWait returns an
+// error code for the consumer. An error means that there is nobody to answer
+// any more.
+func (s *Server) handOutOrWait(req *shareFetchRequest, partitions []topicPartition, mayWait bool) ([]handedOut, int16, error) {
 	maxWait := min(req.maxWait, s.maxFetchWait)
 	deadline := time.Now().Add(maxWait)
 	maxBytes := min(req.maxBytes, maxFetchBytes)
@@ -256,10 +263,18 @@ func (s *Server) handOutOrWait(req *shareFetchRequest, partitions []topicPartiti
 		newMessages := s.newMessages.wait()
 		freed := s.shares.freed.wait()
 
-		pieces, unlockIn := s.shares.handOut(req.group, req.memberID, partitions, req.maxRecords, maxBytes)
+		errorCode := errorNone
+		pieces, unlockIn, err := s.shares.handOut(req.group, req.memberID, partitions, req.maxRecords, maxBytes)
+		if err != nil {
+			// The journal cannot be written, so there is nothing for anyone.
+			// The consumer hears about it, but not before its time is up: it
+			// asks again as soon as it has an answer, thousands of times a
+			// second if we let it.
+			errorCode = errorKafkaStorage
+		}
 		timeLeft := time.Until(deadline)
 		if len(pieces) > 0 || !mayWait || timeLeft <= 0 {
-			return pieces, nil
+			return pieces, errorCode, nil
 		}
 
 		// Look again when a message has arrived, when one has come free, when
@@ -276,7 +291,7 @@ func (s *Server) handOutOrWait(req *shareFetchRequest, partitions []topicPartiti
 		case <-timer.C:
 		case <-s.closing:
 			timer.Stop()
-			return nil, errors.New("the server is closing")
+			return nil, errorNone, errors.New("the server is closing")
 		}
 		timer.Stop()
 	}

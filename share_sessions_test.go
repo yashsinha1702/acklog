@@ -2,6 +2,8 @@ package main
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,15 +14,62 @@ import (
 // moves, and topics whose messages it can hand out.
 type testShares struct {
 	*shareStore
-	t      *testing.T
-	topics *topicStore
-	clock  time.Time
+	t       *testing.T
+	dataDir string
+	topics  *topicStore
+	clock   time.Time
 }
 
 func newTestShares(t *testing.T) *testShares {
-	ts := &testShares{shareStore: newShareStore(), t: t, topics: openStore(t, t.TempDir()), clock: after(0)}
+	t.Helper()
+	return openTestShares(t, t.TempDir())
+}
+
+// openTestShares opens the share store of a data folder, with its topics. A
+// test that opens the same folder twice sees what a restart would.
+func openTestShares(t *testing.T, dataDir string) *testShares {
+	t.Helper()
+	topics := openStore(t, dataDir)
+	store, err := openShareStore(filepath.Join(dataDir, sharesFileName), topics, false)
+	if err != nil {
+		t.Fatalf("opening the share store: %v", err)
+	}
+	t.Cleanup(store.close)
+
+	ts := &testShares{shareStore: store, t: t, dataDir: dataDir, topics: topics, clock: after(0)}
 	ts.now = func() time.Time { return ts.clock }
 	return ts
+}
+
+// restarted opens the same data folder once more, as if the broker had been
+// killed at this moment and started again. The test may not go on with the
+// old store: the new one has taken over the files.
+func (ts *testShares) restarted() *testShares {
+	ts.t.Helper()
+	again := openTestShares(ts.t, ts.dataDir)
+	again.clock = ts.clock
+	return again
+}
+
+// ifRestarted returns the store that a restart at this moment would give. It
+// works on a copy of the journal, so the test can go on with the old store.
+func (ts *testShares) ifRestarted() *testShares {
+	ts.t.Helper()
+	contents, err := os.ReadFile(ts.journal.path)
+	if err != nil {
+		ts.t.Fatal(err)
+	}
+	copied := filepath.Join(ts.t.TempDir(), sharesFileName)
+	if err := os.WriteFile(copied, contents, 0o644); err != nil {
+		ts.t.Fatal(err)
+	}
+	store, err := openShareStore(copied, ts.topics, false)
+	if err != nil {
+		ts.t.Fatalf("opening the copy: %v", err)
+	}
+	ts.t.Cleanup(store.close)
+	store.now = func() time.Time { return ts.clock }
+	return &testShares{shareStore: store, t: ts.t, topics: ts.topics, clock: ts.clock}
 }
 
 func (ts *testShares) advance(d time.Duration) {
@@ -61,6 +110,17 @@ func (ts *testShares) open(connection connectionID, group, member string, partit
 	if code != errorNone {
 		ts.t.Fatalf("opening a session for %s in %s: error %d (%s)", member, group, code, message)
 	}
+}
+
+// handOut hands out messages, and fails the test if the journal cannot be
+// written.
+func (ts *testShares) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) ([]handedOut, time.Duration) {
+	ts.t.Helper()
+	pieces, unlockIn, err := ts.shareStore.handOut(group, member, partitions, maxRecords, maxBytes)
+	if err != nil {
+		ts.t.Fatalf("handing out messages: %v", err)
+	}
+	return pieces, unlockIn
 }
 
 // picture draws the state of a partition for a group, see picture in
