@@ -142,39 +142,68 @@ func (st *shareStore) enter(connection connectionID, group, member string, epoch
 	defer st.mu.Unlock()
 
 	key := sessionKey{group, member}
-	session := st.sessions[key]
-	switch {
-	case epoch == openSessionEpoch:
+	if epoch == openSessionEpoch {
 		if hasAcknowledgements {
 			return nil, errorInvalidRequest, "the request that opens a share session cannot acknowledge anything"
 		}
 		// If the member still had a session, this one takes its place. What
 		// is locked for the member stays locked: it may be working on those
 		// messages, and can acknowledge them in the new session.
-		session = &shareSession{connection: connection}
+		session := &shareSession{connection: connection, epoch: nextSessionEpoch(epoch)}
 		st.sessions[key] = session
 		session.add(add)
+		return inTurn(session.partitions, epoch), errorNone, ""
+	}
 
+	session, errorCode, message := st.expected(key, epoch)
+	if errorCode != errorNone || epoch == closeSessionEpoch {
+		// Nothing is handed out to a request that closes its session. The
+		// session itself is ended by leave, once the request's
+		// acknowledgements have been taken in.
+		return nil, errorCode, message
+	}
+	session.add(add)
+	session.forget(forget)
+	return inTurn(session.partitions, epoch), errorNone, ""
+}
+
+// enterToAcknowledge is where every ShareAcknowledge request starts. Its
+// epoch is checked against the share session like that of a ShareFetch
+// request, with one difference: it cannot open a session. A session is a
+// list of partitions to take messages from, and a request that only
+// acknowledges takes none.
+func (st *shareStore) enterToAcknowledge(group, member string, epoch int32) (int16, string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if epoch == openSessionEpoch {
+		return errorInvalidShareSessionEpoch, "a share session is opened by asking for messages, not by acknowledging"
+	}
+	_, errorCode, message := st.expected(sessionKey{group, member}, epoch)
+	return errorCode, message
+}
+
+// expected checks that a request is the one that the share session of its
+// member expects next, and moves the session on to the request after it. The
+// request that closes a session is always expected.
+func (st *shareStore) expected(key sessionKey, epoch int32) (*shareSession, int16, string) {
+	session := st.sessions[key]
+	switch {
 	case session == nil:
 		return nil, errorShareSessionNotFound, "the member has no share session (any more); open one with epoch 0"
 
 	case epoch == closeSessionEpoch:
-		// Nothing is handed out to a request that closes its session. The
-		// session itself is ended by leave, once the request's
-		// acknowledgements have been taken in.
-		return nil, errorNone, ""
+		// The session is about to end, so there is no request after this one
+		// to move it on to.
 
 	case epoch != session.epoch:
 		return nil, errorInvalidShareSessionEpoch,
 			fmt.Sprintf("the share session expects epoch %d next, and the request has %d", session.epoch, epoch)
 
 	default:
-		session.add(add)
-		session.forget(forget)
+		session.epoch = nextSessionEpoch(epoch)
 	}
-
-	session.epoch = nextSessionEpoch(epoch)
-	return inTurn(session.partitions, epoch), errorNone, ""
+	return session, errorNone, ""
 }
 
 // nextSessionEpoch returns the number that follows an epoch. After the

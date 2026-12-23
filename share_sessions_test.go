@@ -310,6 +310,107 @@ func TestAClosingRequestIsGivenNoPartitions(t *testing.T) {
 	ts.leave("g", "a") // leaving twice is harmless
 }
 
+// A request that only acknowledges is counted like one that asks for
+// messages. What it cannot do is open a session.
+func TestARequestThatOnlyAcknowledgesIsCountedToo(t *testing.T) {
+	ts := newTestShares(t)
+	p0, p1 := ts.partition("orders", 0), ts.partition("orders", 1)
+	ts.open(1, "g", "a", p0, p1)
+
+	// The two kinds of request share one count.
+	if code, message := ts.enterToAcknowledge("g", "a", 1); code != errorNone || message != "" {
+		t.Fatalf("epoch 1: error %d (%s)", code, message)
+	}
+	if _, code, _ := ts.enter(1, "g", "a", 2, false, nil, nil); code != errorNone {
+		t.Fatalf("epoch 2, asking for messages: error %d", code)
+	}
+	if code, _ := ts.enterToAcknowledge("g", "a", 3); code != errorNone {
+		t.Fatalf("epoch 3: error %d", code)
+	}
+
+	// The session expects 4. Anything else is refused, with a message that
+	// says so, and does not count.
+	for _, epoch := range []int32{3, 1, 5, 99, -2, math.MinInt32} {
+		code, message := ts.enterToAcknowledge("g", "a", epoch)
+		if code != errorInvalidShareSessionEpoch || !strings.Contains(message, "expects epoch 4") {
+			t.Errorf("epoch %d when 4 is expected: error %d (%s), want error %d", epoch, code, message, errorInvalidShareSessionEpoch)
+		}
+	}
+	if code, _ := ts.enterToAcknowledge("g", "a", 4); code != errorNone {
+		t.Errorf("epoch 4 after refused requests: error %d", code)
+	}
+
+	// Acknowledging changes nothing about where the session takes messages
+	// from, or about whose connection it belongs to.
+	session := ts.sessions[sessionKey{"g", "a"}]
+	if !reflect.DeepEqual(session.partitions, []topicPartition{p0, p1}) || session.connection != 1 || session.epoch != 5 {
+		t.Errorf("the session is %+v, want partitions 0 and 1, connection 1 and epoch 5", session)
+	}
+}
+
+func TestARequestThatOnlyAcknowledgesCannotOpenASession(t *testing.T) {
+	ts := newTestShares(t)
+	p0 := ts.partition("orders", 0)
+
+	code, message := ts.enterToAcknowledge("g", "a", openSessionEpoch)
+	if code != errorInvalidShareSessionEpoch || message == "" {
+		t.Errorf("without a session: error %d (%s), want error %d and a message", code, message, errorInvalidShareSessionEpoch)
+	}
+	if len(ts.sessions) != 0 {
+		t.Error("the refused request opened a session")
+	}
+
+	// Nor does it start a session over that is there.
+	ts.open(1, "g", "a", p0)
+	ts.enter(1, "g", "a", 1, false, nil, nil)
+	if code, _ := ts.enterToAcknowledge("g", "a", openSessionEpoch); code != errorInvalidShareSessionEpoch {
+		t.Errorf("with a session: error %d, want %d", code, errorInvalidShareSessionEpoch)
+	}
+	if session := ts.sessions[sessionKey{"g", "a"}]; session.epoch != 2 || len(session.partitions) != 1 {
+		t.Errorf("after the refused request the session is %+v, want it untouched at epoch 2", session)
+	}
+
+	// Without a session there is nothing to acknowledge in, at any epoch.
+	for _, epoch := range []int32{1, 7, closeSessionEpoch, -5} {
+		if code, message := ts.enterToAcknowledge("g", "b", epoch); code != errorShareSessionNotFound || message == "" {
+			t.Errorf("epoch %d without a session: error %d (%s), want error %d and a message", epoch, code, message, errorShareSessionNotFound)
+		}
+	}
+}
+
+func TestARequestThatOnlyAcknowledgesCanBeTheLastOfItsSession(t *testing.T) {
+	ts := newTestShares(t)
+	ts.open(1, "g", "a", ts.partition("orders", 0))
+	ts.enterToAcknowledge("g", "a", 1)
+
+	// The closing request is accepted whatever the session expects next, and
+	// it is not counted. Until leave is called, the session is still there.
+	if code, _ := ts.enterToAcknowledge("g", "a", closeSessionEpoch); code != errorNone {
+		t.Fatalf("the closing request: error %d", code)
+	}
+	if session := ts.sessions[sessionKey{"g", "a"}]; session == nil || session.epoch != 2 {
+		t.Errorf("after a closing request the session is %+v, want it there, still at epoch 2", session)
+	}
+
+	ts.leave("g", "a")
+	if code, _ := ts.enterToAcknowledge("g", "a", 2); code != errorShareSessionNotFound {
+		t.Errorf("after leaving: error %d, want %d", code, errorShareSessionNotFound)
+	}
+}
+
+func TestTheEpochStartsAgainAfterTheLargestNumberForAcknowledgingToo(t *testing.T) {
+	ts := newTestShares(t)
+	ts.open(1, "g", "a", ts.partition("orders", 0))
+	ts.sessions[sessionKey{"g", "a"}].epoch = math.MaxInt32
+
+	if code, _ := ts.enterToAcknowledge("g", "a", math.MaxInt32); code != errorNone {
+		t.Fatalf("the largest epoch: error %d", code)
+	}
+	if code, _ := ts.enterToAcknowledge("g", "a", 1); code != errorNone {
+		t.Errorf("epoch 1 after the largest: error %d", code)
+	}
+}
+
 // ---- handing out ----
 
 func TestHandOutLocksAsManyMessagesAsTheConsumerAsksFor(t *testing.T) {
