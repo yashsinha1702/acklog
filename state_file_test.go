@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -75,14 +74,6 @@ func note(name string, number int64) []byte {
 	fields.string(name)
 	fields.int64(number)
 	return encodeEntry(fields.buf)
-}
-
-// captureLog collects what the broker logs, until the test ends.
-func captureLog(t *testing.T) *bytes.Buffer {
-	var lines bytes.Buffer
-	log.SetOutput(&lines)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	return &lines
 }
 
 func stateFilePath(t *testing.T) string {
