@@ -27,6 +27,9 @@ package main
 // Without that question a broker that was cut off from the others would begin
 // one term after another, and upset everyone when it comes back.
 //
+// And a leader that does not hear from most of the brokers any more stops
+// leading. Nothing that it adds could count.
+//
 // # Which changes count
 //
 // A change counts as soon as most of the brokers have it on their disks. (There
@@ -148,6 +151,7 @@ type peer struct {
 	next    int64 // the first change that it is sent with the next request
 	waiting bool  // it has not answered the last request yet
 	due     bool  // it gets a request now, even if there is nothing to say
+	silence int   // for how many ticks it has not answered
 }
 
 // message is what one broker sends to another. The body is one of the four
@@ -226,8 +230,19 @@ func (r *raft) tick() {
 		return
 	}
 
+	inTouch := 1 // with itself
 	for _, p := range r.others {
 		p.due = true
+		p.silence++
+		if p.silence < electionTicks {
+			inTouch++
+		}
+	}
+	if inTouch < r.most() {
+		// Nothing that this broker adds can count any more. Maybe the others
+		// have a new leader already. So it is better to stop, and to let the
+		// clients look for that one.
+		r.follow(nobody)
 	}
 }
 
@@ -474,6 +489,7 @@ func (r *raft) noteAnswer(from *peer, answer appendAnswer) {
 	if r.role != leading {
 		return
 	}
+	from.silence = 0
 	if answer.fits {
 		if answer.has < from.has {
 			return // this is about an older request

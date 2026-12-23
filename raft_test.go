@@ -708,6 +708,43 @@ func TestABrokerThatWasCutOffUpsetsNobody(t *testing.T) {
 	c.expect(3, "-1 a1", 2)
 }
 
+// A leader that does not hear from most of the others cannot do anything any
+// more. It stops, so that clients look for another one.
+func TestALeaderThatIsAloneStops(t *testing.T) {
+	c := newCluster(t, 5)
+	c.pass(electionTicks)
+	c.expectRole(1, leading, 1)
+	c.kill(4)
+	c.kill(5)
+	c.pass(5 * electionTicks)
+	c.expectRole(1, leading, 1) // three of five are enough
+
+	c.cutOff(1)
+	for range electionTicks - 1 {
+		c.tick(1)
+	}
+	c.expectRole(1, leading, 1)
+	c.tick(1)
+	c.expectRole(1, following, 1)
+	if leader := c.broker(1).raft.leader; leader != nobody {
+		t.Errorf("a broker that stopped leading says that broker %d leads", leader)
+	}
+	if _, ok := c.broker(1).raft.add([]byte("a")); ok {
+		t.Errorf("a broker that does not lead added a change")
+	}
+
+	// When it leads again, it has the same time as before to hear from them.
+	c.heal()
+	c.stand(1)
+	c.deliverVotes()
+	for range electionTicks - 1 {
+		c.tick(1)
+	}
+	c.expectRole(1, leading, 2)
+	c.tick(1)
+	c.expectRole(1, following, 2)
+}
+
 // Two brokers stand for election at the same moment, and the votes are split.
 // Nobody wins. Then one of them loses its patience before the other.
 func TestSplitVotes(t *testing.T) {
