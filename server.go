@@ -384,6 +384,8 @@ func (s *Server) handleRequestOn(connection connectionID, request []byte) ([]byt
 		return s.handleShareGroupHeartbeat(header, r)
 	case apiKeyShareFetch:
 		return s.handleShareFetch(connection, header, r)
+	case apiKeyShareAcknowledge:
+		return s.handleShareAcknowledge(header, r)
 	default:
 		return nil, fmt.Errorf("api key %d is in the supported list but has no handler", header.apiKey)
 	}

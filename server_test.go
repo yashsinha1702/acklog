@@ -296,6 +296,14 @@ func FuzzHandleRequest(f *testing.F) {
 	f.Add(forget.bytes())
 	f.Add(shareFetchFor("workers", "ana", closeSessionEpoch, of(shared, 0, one(0, 1, ackAccept))).bytes())
 
+	// The same consumer only acknowledges, in the middle of its session and
+	// to close it.
+	f.Add(shareAcknowledgeBytes("workers", "ana", 1, of(shared, 0, one(0, 4, ackAccept)), of(shared, 1)))
+	f.Add(shareAcknowledgeBytes("workers", "ana", 1, of(shared, 0, one(0, 0, ackRelease),
+		acknowledgement{first: 1, last: 3, types: []int8{ackReject, ackGap, ackAccept}}, one(9, 9, ackAccept))))
+	f.Add(shareAcknowledgeBytes("workers", "ana", closeSessionEpoch, of(shared, 0, one(0, 1, ackAccept))))
+	f.Add(shareAcknowledgeBytes("workers", "ana", closeSessionEpoch))
+
 	f.Fuzz(func(t *testing.T, request []byte) {
 		// A request to join a group can be held back until the group's other
 		// members have joined too. Here nobody else is going to, so every

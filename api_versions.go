@@ -59,6 +59,9 @@ var supportedAPIs = []supportedAPI{
 	// ShareFetch has a version 2 as well, which adds ways to ask for messages
 	// that acklog does not have.
 	{apiKey: apiKeyShareFetch, minVersion: 1, maxVersion: 1, flexibleFrom: 0},
+	// So does ShareAcknowledge: its version 2 can ask for more time for a
+	// message.
+	{apiKey: apiKeyShareAcknowledge, minVersion: 1, maxVersion: 1, flexibleFrom: 0},
 }
 
 // findAPI returns what the list above says about an operation.

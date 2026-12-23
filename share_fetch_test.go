@@ -1481,8 +1481,10 @@ func TestApiVersionsOffersShareFetch(t *testing.T) {
 // ---- a whole queue ----
 
 // Three consumers work through a topic together, each with its own habits.
-// At the end every message must have been processed exactly once, or be one
-// of those that were rejected.
+// Ana and Bo say what became of their messages when they ask for more. Cy
+// says it at once, with a ShareAcknowledge request of its own. At the end
+// every message must have been processed exactly once, or be one of those
+// that were rejected.
 func TestThreeConsumersWorkThroughATopic(t *testing.T) {
 	server, orders := serverWithOrders(t)
 	const total = 600
@@ -1550,10 +1552,34 @@ func TestThreeConsumersWorkThroughATopic(t *testing.T) {
 		if handed > int(request.maxRecords) {
 			t.Fatalf("round %d: %s asked for %d messages and was handed %d", round, c.name, request.maxRecords, handed)
 		}
+
+		if c.name == "cy" && len(c.pending) > 0 {
+			answer := shareAcknowledge(t, server, "workers", c.name, c.epoch, c.pending...)
+			if answer.errorCode != errorNone {
+				t.Fatalf("round %d: cy's acknowledgements were refused: error %d (%s)", round, answer.errorCode, answer.errorMessage)
+			}
+			for _, p := range answer.partitions {
+				if p.errorCode != errorNone {
+					t.Fatalf("round %d: cy's acknowledgements for partition %d: error %d", round, p.index, p.errorCode)
+				}
+			}
+			c.epoch++
+			c.pending = nil
+		}
 	}
 
-	// The last acknowledgements are still to be sent.
+	// The last acknowledgements are still to be sent. Ana closes her session
+	// with a ShareAcknowledge, like a real client. Bo and Cy use a ShareFetch.
 	for i, c := range consumers {
+		if c.name == "ana" {
+			answer := shareAcknowledge(t, server, "workers", c.name, closeSessionEpoch, c.pending...)
+			for _, p := range answer.partitions {
+				if p.errorCode != errorNone {
+					t.Errorf("ana closing: partition %d: error %d", p.index, p.errorCode)
+				}
+			}
+			continue
+		}
 		answer := shareFetch(t, server, connectionID(1+i), shareFetchFor("workers", c.name, closeSessionEpoch, c.pending...))
 		for _, p := range answer.partitions {
 			if p.ackErrorCode != errorNone {
