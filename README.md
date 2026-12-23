@@ -180,11 +180,12 @@ Where it behaves differently from Kafka:
   are Kafka's settings out of the box. `-lock-time` changes the first one,
   for the whole broker; the other two are fixed. Kafka can set all three for
   each group.
-- That a message was handed out is written down at that moment, so the count
-  is right even if the broker is killed right after. Kafka writes the count
-  when the message comes back, and does not count a time that was cut short
-  by a crash of the broker. The other side of it: a message that is out for
-  the fifth time when the broker goes down is given up on.
+- That a message was handed out is written down right away, though the consumer
+  is not kept waiting for it. So a time that was cut short by a crash of the
+  broker counts too, unless the crash comes in that very moment. Kafka writes
+  the count when the message comes back, and does not count such a time. The
+  other side of it: a message that is out for the fifth time when the broker
+  goes down is given up on.
 - `ShareFetch` answers as soon as it has one message to hand out. The least
   number of bytes that the consumer names only decides between "wait for
   something" and "answer at once".
@@ -192,47 +193,95 @@ Where it behaves differently from Kafka:
 
 ## How messages are stored
 
-A topic is a folder, and each of its partitions is one file:
+Everything that the broker stores goes into one list first: batches of
+messages, new topics, the offsets that consumer groups commit, and what share
+groups do with their messages. That list is the **journal**.
+
+```
+a batch for orders 0 ----+
+a batch for orders 1 ----+--> the journal --> the disk has it --> carried out,
+"I have read up to 17" --+                  (one wait for all)    then answered
+```
+
+1. A change is written at the end of the journal, which is a file.
+2. The broker waits until the disk has it (`fsync`). From then on it counts.
+3. The change is carried out. A batch gets its offset and goes into the file
+   of its partition, a topic goes into the list of topics, and so on. Then
+   the client gets its answer.
+
+Every message is written twice that way, once into the journal and once into
+the file of its partition. What is gained by it:
+
+- **One wait for the disk is enough for everything.** While the disk is busy,
+  more changes get in line, and the next wait covers all of them, whatever
+  they are and whichever partition they are for. Before there was a journal,
+  every partition waited for a file of its own.
+- **Everything fits together after a crash.** It is all in one order. So there
+  is no committed offset for a message that is gone, and no share group that
+  remembers one.
+- **It is what several brokers can share.** Brokers that carry out the same
+  list end up with the same data.
+
+Databases work this way too; they call it a *write-ahead log*. So do the
+replicated queues of RabbitMQ.
+
+On disk it looks like this:
 
 ```
 data/
-  orders/
-    id
+  ~checkpoint
+  ~journal-00000000000000184467
+  orders-U0y8XYjNSeSI0zgHnZabaA/
     0.log
     1.log
-  ~offsets
-  ~shares
-  ~producer-ids
 ```
 
-(`id` holds the topic's ID; see "Topic IDs" below. `~offsets` holds what
-consumer groups have committed; see "How consumer groups work". `~shares`
-holds what share groups have done with their messages; see "After a
-restart". `~producer-ids` is a count; see "How a batch that is sent twice is
-stored once".)
+A topic is a folder, and each of its partitions is one file. The file is made
+when the partition gets its first messages. It holds the *record batches* that
+producers sent, one after the other. The broker checks a batch's checksum and
+writes its offset into the header. The messages inside are never unpacked, so
+compressed batches are stored compressed. This is the same format that Kafka
+uses in its own log files.
 
-A producer sends messages packed into a *record batch*. The broker checks the
-batch's checksum, writes the next free offset into its header and adds the
-batch to the end of the partition's file. The messages inside are never
-unpacked, so compressed batches are stored compressed. This is the same
-format Kafka uses in its own log files.
+### Keeping the journal short
+
+A list that only grows would fill the disk one day. So when the journal has
+become long (64 MB), the broker makes a
+**checkpoint**. It writes down how everything stands after the last change so
+far: the topics, the committed offsets, what the share groups have done, and
+how long the file of each partition is. The changes up to there are not needed
+any more. The journal goes on in a new file, and once the disk has the
+checkpoint and all the messages it speaks for, the old file is deleted. Clients
+do not wait for any of that.
+
+### Starting again
+
+When the broker starts, it reads the checkpoint, reads every partition's file up
+to the length it had then, and carries out the journal from that point on. Then
+it is where it was. It does not matter what the end of a partition's file looks
+like after a power cut, because nobody reads it: those messages come again from
+the journal, and are written over it.
 
 What the broker promises:
 
-- **A write it confirmed is on disk.** By default it waits for the disk
-  (`fsync`) before it answers the producer. Start it with `-fsync=false` to
-  skip the wait: faster, but a power cut can lose the last messages.
-- **A consumer is only shown messages that are on disk.** A batch that is
-  written but that the disk has not confirmed yet stays hidden. So a consumer
-  never reads a message that a power cut then takes away.
-- **A crash cannot leave half a message behind.** At startup each file is
-  read from the start and every batch's checksum is checked. A piece of a
-  batch at the end is cut off; the producer was never told it was stored.
-  A batch with a wrong checksum is cut off too, with everything after it,
-  and the broker logs how many bytes it removed. Then it waits for the disk
-  once, so that everything left in the file is safe before anyone reads it.
-- **A crash cannot leave half a topic behind.** A new topic's folder is built
-  under a temporary name and renamed when it is complete.
+- **A change it confirmed is on disk.** By default it waits for the disk before
+  it answers. Start it with `-fsync=false` to skip the wait: faster, but a
+  power cut can lose the last changes. What is left still fits together: it is
+  how things were at one moment, a little earlier.
+- **A consumer is only shown messages that are on disk.** So it never reads a
+  message that a power cut then takes away.
+- **A crash cannot leave half of anything behind.** If the journal ends with a
+  piece of a change, the piece is cut off, and the broker logs how many bytes
+  it removed. Whoever asked for that change was never told that it is stored.
+- **Damage is not passed over in silence.** If the checkpoint or messages that
+  it speaks for are damaged or missing, the broker does not start, says which
+  file it is, and leaves all files as they are. A crash cannot cause that, only
+  a failing disk or a person can. The one place where damage looks like the
+  trace of a crash is the last file of the journal: a damaged change there is
+  cut off, with everything after it.
+- **If the disk fails while the broker runs, it stores nothing more.** Clients
+  get an error for every change until the broker is started again. What was
+  stored before can still be read.
 
 ### Topic IDs
 
@@ -242,31 +291,14 @@ ID when it is created, 16 random bytes that no other topic has. Kafka's newer
 requests say which topic they mean by its ID. Among them are the requests
 that hand out and acknowledge the messages of a share group.
 
-The ID is kept in the file `id` in the topic's folder, as the 22 characters
-that Kafka prints for it, like `U0y8XYjNSeSI0zgHnZabaA`. A topic has the same
-ID after a restart. From `Metadata` version 10 on a client is told the ID of
-each topic, and from version 12 on it can ask for a topic by its ID.
-
-- A topic from before there were IDs gets one when the broker starts, and
-  the broker logs which.
-- If the `id` file holds something else than an ID, or cannot be read, the
-  broker does not start. A new ID would quietly turn the topic into another
-  one for every client that knows the old ID, so that is left to a person:
-  deleting the file gives the topic a new ID.
-- Two topics with the same ID, as after copying a topic's folder, stop the
-  broker too.
+A topic keeps its ID for good, also across restarts. From `Metadata` version
+10 on a client is told the ID of each topic, and from version 12 on it can ask
+for a topic by its ID. The name of the topic's folder has the ID in it too, as
+the 22 characters that Kafka prints for it. So no two topics ever share a
+folder, not even "Orders" and "orders" on a computer that does not tell them
+apart in file names.
 
 librdkafka prints the same ID with `/` where Kafka prints `_`.
-
-### Sharing the wait for the disk
-
-Waiting for the disk is the slow part of storing a message, so producers
-share it. While one producer's batch waits for the disk, batches from other
-producers are written to the file straight away, and the next sync covers all
-of them at once. A producer is answered when a sync that began after its
-batch was written has finished. The busier a partition is, the more batches
-each sync covers. Databases do the same with their logs and call it *group
-commit*.
 
 ## How a batch that is sent twice is stored once
 
@@ -303,9 +335,8 @@ producer 7                                    broker
 
 - **It starts where the producer's last batch ended.** It is stored.
 - **It has the numbers of a batch that is remembered.** It was sent twice.
-  Nothing is written, and the producer gets the answer that the first copy
-  got. The answer waits, like any other, until the disk has confirmed that
-  first copy.
+  It is not written to the partition again, and the producer gets the answer
+  that the first copy got.
 - **Anything else.** A batch got lost on the way, or batches arrived in the
   wrong order. It is refused, and the producer sorts it out.
 
@@ -320,7 +351,7 @@ the batches, so at startup the broker reads them back from the log. A batch
 that arrived before a crash is still recognised after it.
 
 Producer IDs are counted up from 0, and the count must not start again after
-a restart. It is kept in `~producer-ids`. To save writes, the broker reserves
+a restart, so it goes through the journal. To save writes, the broker reserves
 a thousand IDs at a time, and after a restart it skips the ones it had
 reserved but not handed out.
 
@@ -391,9 +422,8 @@ partition and would have to hand most of them back a moment later.
 
 The list of members is kept in memory only. After a restart of the broker
 the consumers find that it has forgotten them, and they join again by
-themselves. The committed offsets are kept on disk, in `~offsets`, with the
-same care as messages: a commit is confirmed when the disk has it, and a
-half-written entry is cut off at startup.
+themselves. The committed offsets go through the journal like messages do: a
+commit is confirmed when the disk has it, and it is there after a restart.
 
 A message can be read twice. If a consumer reads it and loses the partition
 before it has committed, the next owner reads it again. Kafka's consumer
@@ -565,16 +595,14 @@ consumer                                                broker
 
 ### After a restart
 
-The broker works with the state that it has in memory, and keeps a copy of
-it in the file `~shares`. That file is a journal: the broker only ever adds
-entries at the end. An entry has the whole state of one partition for one
-share group, so to know how things stand, only the last entry about a
-partition counts.
+What a share group does with its messages goes through the journal as well.
+Such a change has the whole state of one partition for one share group, so to
+know how things stand, only the last one about a partition counts.
 
-| When | What is written | Does the broker wait for the disk? |
+| When | What is written | Does the consumer wait for the disk? |
 |---|---|---|
 | messages are handed out | that they are locked, and how many times each of them has been handed out | no |
-| a member says what became of its messages | that they are done, or free again | yes, before it answers |
+| a member says what became of its messages | that they are done, or free again | yes, before it gets its answer |
 | a lock runs out, or a member goes away | nothing | |
 
 - **What a consumer was told is done stays done.** The broker answers only
@@ -586,26 +614,15 @@ partition counts.
   back, by the same rules as when a consumer disconnects. That is why
   nothing has to be written when a lock ends.
 - **A message that was handed out before does not look like a new one.** Its
-  count goes on where it was, even if the broker was killed right after
-  handing it out. Only a power cut can take away the last few counts,
+  count goes on where it was. Only the very last counts can be missing, if
+  the broker is killed at that moment or if the power is cut soon after,
   because nobody waits for the disk there. Such a message then comes with a
   count that is too low.
 - **No message goes round for ever.** One that is out every time the broker
   goes down is given up on after the fifth time, like any other.
-- **If the file cannot be written, share groups stop.** Consumers are told
+- **If the journal cannot be written, share groups stop.** Consumers are told
   that their acknowledgements were not stored, and nobody is handed anything
   until the broker is started again. Then it goes by what is on the disk.
-- **A log can lose its end** in a power cut, if the broker does not wait for
-  the disk (`-fsync=false`). New messages then get offsets that a share group
-  has already seen. The broker notices that when it starts, writes a line in
-  its log, and hands out the new messages like any others.
-- **The file does not grow for ever.** When it is longer than 4 MB, and four
-  times as long as it was at the last time, the broker writes a new one that
-  has only the entries that count, and puts it in the place of the old one
-  in one step.
-
-The committed offsets of consumer groups are in a journal too, with the same
-format around each entry. `state_file.go` has the part that both share.
 
 ## How fast it is
 
@@ -751,7 +768,7 @@ python share_join_librdkafka.py      # a share consumer gets into a share group 
 python share_queue_librdkafka.py     # share consumers take messages, commit and close: each message once, and again if it is not finished
 python share_restart_librdkafka.py ../acklog     # kills the broker again and again while share consumers work (see below)
 python watch.py <topic>              # print a topic's messages as they arrive
-python read_log.py ../data/<topic>/0.log     # print the messages in a log file
+python read_log.py ../data/<topic>-<ID>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
 python bench_share_librdkafka.py     # measure a share consumer next to an ordinary one
 ```
@@ -824,20 +841,21 @@ it.
 | `share_requests.go` | what `ShareFetch` and `ShareAcknowledge` have in common: the partitions a request names, the acknowledgements it carries, and how those are taken in |
 | `share_sessions.go` | the share sessions, which remember a member's partitions and end with its connection, and the store that locks messages for members |
 | `share_partitions.go` | what a share group knows about one partition: which messages are free, locked or done, and how often each was handed out |
-| `share_journal.go` | keeping that on disk: what is written when, and how a share group carries on after a restart |
+| `share_journal.go` | what goes into the journal about share groups, and how a share group carries on after a restart |
 | `offset_commit.go`, `offset_fetch.go` | the requests that store and read back how far a group has read |
-| `offsets.go` | the committed offsets of consumer groups, in memory and in a journal |
-| `state_file.go` | the kind of file that keeps what the broker has to remember besides messages: adding entries, sharing the wait for the disk, reading them back at startup, and dropping old ones |
-| `journal.go` | a list that every change of the broker can go through (nothing uses it yet): writing changes down, sharing the wait for the disk, carrying them out in order, and reading them back at startup |
+| `offsets.go` | the committed offsets of consumer groups |
+| `journal.go` | the list that every change goes through: writing changes down, sharing the wait for the disk, carrying them out in order, and reading them back at startup |
+| `storage.go` | everything that is stored, held together: the kinds of changes, and how it all comes back at startup |
+| `checkpoint.go` | how everything stands after a certain change, so that the journal does not grow for ever |
 | `files.go` | replacing a file in one go, and making sure that the disk has a file or a folder |
-| `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, producers and consumers waiting for the disk, group members waiting for a rebalance, share consumers waiting for a message to come free |
-| `topics.go` | the topics the broker keeps, as folders on disk, and the rules for topic names |
+| `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, group members waiting for a rebalance, share consumers waiting for a message to come free |
+| `topics.go` | the topics the broker keeps, adding batches to their partitions, and the rules for topic names |
 | `topic_id.go` | the permanent ID of a topic: making one up, and writing it as text |
-| `log.go` | the file behind one partition: adding batches, sharing the wait for the disk, reading batches back from an offset on or for a run of offsets, and checking the file at startup |
+| `log.go` | the file behind one partition: adding batches, reading them back from an offset on or for a run of offsets, and checking the file at startup |
 | `batch.go` | the header of a record batch, the unit in which messages arrive |
 | `producers.go` | what a partition remembers about each producer, to tell a batch that is sent twice from a new one |
 | `init_producer_id.go` | the `InitProducerId` request: a producer asks for its ID |
-| `producer_ids.go` | the count of producer IDs, kept in a file so that no ID is handed out twice |
+| `producer_ids.go` | the count of producer IDs, so that no ID is handed out twice |
 | `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
@@ -859,6 +877,8 @@ The broker uses only Go's standard library.
 4. The api key picks the handler, for example `handleMetadata`. The handler
    reads the rest of the request and builds the response, starting with the
    same correlation ID, so the client can match the answer to its question.
+   If the request changes something, the handler hands the change to the
+   journal and waits until it has been carried out.
 5. `writeFrame` sends the response back with its length in front, and the
    loop waits for the next request.
 
