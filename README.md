@@ -246,7 +246,7 @@ uses in its own log files.
 ### Keeping the journal short
 
 A list that only grows would fill the disk one day. So when the journal has
-become long (64 MB), the broker makes a
+become long (64 MB, or whatever `-journal-size` says), the broker makes a
 **checkpoint**. It writes down how everything stands after the last change so
 far: the topics, the committed offsets, what the share groups have done, and
 how long the file of each partition is. The changes up to there are not needed
@@ -822,7 +822,7 @@ it.
 
 | File | What it does |
 |---|---|
-| `main.go` | reads the flags (`-addr`, `-advertise`, `-data`, `-fsync`, `-group-delay`, `-lock-time`) and starts the server |
+| `main.go` | reads the flags (`-addr`, `-advertise`, `-data`, `-fsync`, `-group-delay`, `-journal-size`, `-lock-time`) and starts the server |
 | `server.go` | accepts connections, reads one request at a time, sends the response, and says when a connection has ended |
 | `wire.go` | turns bytes into numbers and strings, and back, in both of Kafka's formats, the old one and the newer "flexible" one |
 | `api_versions.go` | the `ApiVersions` request and its response |
