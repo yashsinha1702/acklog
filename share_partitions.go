@@ -284,6 +284,20 @@ func (p *sharedPartition) dropDone() {
 	p.start += int64(done)
 }
 
+// cutOffAt forgets what is known about the messages from an offset on: the
+// offset where the log ends. It returns whether there was anything to forget.
+func (p *sharedPartition) cutOffAt(logEnd int64) bool {
+	if p.start+int64(len(p.messages)) <= logEnd {
+		return false
+	}
+	if p.start >= logEnd {
+		p.start, p.messages = logEnd, nil
+	} else {
+		p.messages = p.messages[:logEnd-p.start]
+	}
+	return true
+}
+
 // nextUnlock returns when the first lock in the partition runs out. If no
 // message is locked, anyLocked is false.
 func (p *sharedPartition) nextUnlock() (when time.Time, anyLocked bool) {
