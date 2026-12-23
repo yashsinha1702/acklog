@@ -114,7 +114,7 @@ func (d decodedShareFetch) partition(t *topic, index int32) *decodedSharePartiti
 	return nil
 }
 
-func decodeShareFetch(t *testing.T, response []byte) decodedShareFetch {
+func decodeShareFetch(t testing.TB, response []byte) decodedShareFetch {
 	t.Helper()
 	r := &reader{buf: response, flexible: true}
 	if correlationID := r.int32(); correlationID != 7 {
@@ -207,7 +207,7 @@ func decodeShareFetch(t *testing.T, response []byte) decodedShareFetch {
 }
 
 // offsetsIn returns the offsets of the messages in a run of record batches.
-func offsetsIn(t *testing.T, batches []byte) []int64 {
+func offsetsIn(t testing.TB, batches []byte) []int64 {
 	t.Helper()
 	var offsets []int64
 	for len(batches) > 0 {

@@ -148,6 +148,138 @@ func benchmarkProduce(b *testing.B, syncWrites bool, producers int, pretendSyncT
 	}
 }
 
+// BenchmarkShareGroup measures a share group that is used as a queue of jobs.
+// Every consumer has one message at a time. When it is done with it, it says
+// so in the same request that asks for the next one.
+//
+// With fsync on, the broker answers only when the disk has what the consumer
+// said.
+func BenchmarkShareGroup(b *testing.B) {
+	for _, syncWrites := range []bool{false, true} {
+		for _, consumers := range []int{1, 8, 64} {
+			name := fmt.Sprintf("fsync=%v/consumers=%d", syncWrites, consumers)
+			b.Run(name, func(b *testing.B) { benchmarkShareGroup(b, syncWrites, consumers, 0) })
+		}
+	}
+}
+
+// BenchmarkShareGroupOnASlowDisk is BenchmarkShareGroup with fsync on and a
+// pretended disk that takes 2 ms, see BenchmarkProduceOnASlowDisk.
+func BenchmarkShareGroupOnASlowDisk(b *testing.B) {
+	for _, consumers := range []int{1, 8, 64} {
+		name := fmt.Sprintf("consumers=%d", consumers)
+		b.Run(name, func(b *testing.B) { benchmarkShareGroup(b, true, consumers, 2*time.Millisecond) })
+	}
+}
+
+func benchmarkShareGroup(b *testing.B, syncWrites bool, consumers int, pretendSyncTakes time.Duration) {
+	server := benchServer(b, syncWrites)
+	topic, _ := server.topics.get("bench")
+
+	// One message in every batch, like a program sends them that has one job
+	// at a time to hand out. Sending is not what is measured here, so it does
+	// not wait for the disk.
+	partition := topic.partitions[0]
+	partition.syncWrites = false
+	batch := makeBatch(strings.Repeat("x", benchMessageSize))
+	info := infoOf(batch)
+	for i := 0; i < b.N+consumers; i++ {
+		if _, err := partition.append(append([]byte(nil), batch...), info); err != nil {
+			b.Fatalf("filling the partition: %v", err)
+		}
+	}
+
+	// All of that has to be on the disk before the clock starts. Otherwise the
+	// first syncs of the share journal have to wait for it.
+	if err := partition.waitForDisk(); err != nil {
+		b.Fatalf("filling the partition: %v", err)
+	}
+
+	// Count the disk syncs. For the slow disk, wait instead of syncing.
+	var syncs atomic.Int64
+	server.shares.journal.waitForDisk = func(file *os.File) error {
+		syncs.Add(1)
+		if pretendSyncTakes > 0 {
+			time.Sleep(pretendSyncTakes)
+			return nil
+		}
+		return file.Sync()
+	}
+
+	// ask sends one request and returns the offset of the message that the
+	// consumer was handed.
+	ask := func(conn net.Conn, member string, epoch int32, acks ...acknowledgement) (int64, error) {
+		request := shareFetchFor("workers", member, epoch, of(topic, 0, acks...))
+		request.maxRecords = 1
+		if err := writeFrame(conn, request.bytes()); err != nil {
+			return 0, err
+		}
+		response, err := readFrame(conn)
+		if err != nil {
+			return 0, err
+		}
+		p := decodeShareFetch(b, response).partition(topic, 0)
+		if p == nil || len(p.ranges) != 1 || p.ackErrorCode != errorNone {
+			return 0, fmt.Errorf("%s was answered %+v, want one message", member, p)
+		}
+		return p.ranges[0].first, nil
+	}
+
+	// Every consumer has its first message before the clock starts.
+	connections := make([]net.Conn, consumers)
+	has := make([]int64, consumers) // the offset of the message each one has
+	for i := range connections {
+		conn, err := net.Dial("tcp", server.Addr())
+		if err != nil {
+			b.Fatalf("connecting: %v", err)
+		}
+		defer conn.Close()
+		connections[i] = conn
+		if has[i], err = ask(conn, fmt.Sprint("consumer ", i), 0); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	// The consumers share out b.N messages between them.
+	remaining := int64(b.N)
+	var done sync.WaitGroup
+	b.ResetTimer()
+	for i, conn := range connections {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			member := fmt.Sprint("consumer ", i)
+			for epoch := int32(1); atomic.AddInt64(&remaining, -1) >= 0; epoch++ {
+				var err error
+				if has[i], err = ask(conn, member, epoch, one(has[i], has[i], ackAccept)); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	done.Wait()
+	b.StopTimer()
+
+	// Every message is done, except for the last one of each consumer.
+	server.shares.mu.Lock()
+	p := server.shares.partitionFor("workers", topicPartition{topic, 0})
+	finished := p.start
+	for _, m := range p.messages {
+		if m.state == messageDone {
+			finished++
+		}
+	}
+	server.shares.mu.Unlock()
+	if finished != int64(b.N) {
+		b.Fatalf("%d messages are done, want %d", finished, b.N)
+	}
+	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "messages/s")
+	if count := syncs.Load(); count > 0 {
+		b.ReportMetric(float64(b.N)/float64(count), "requests/sync")
+	}
+}
+
 func mustGetPartition(b *testing.B, server *Server) *partitionLog {
 	b.Helper()
 	t, found := server.topics.get("bench")
