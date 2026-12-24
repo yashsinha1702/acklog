@@ -188,7 +188,21 @@ type peer struct {
 	waiting bool  // it has not answered the last request yet
 	due     bool  // it gets a request now, even if there is nothing to say
 	silence int   // for how many ticks it has not answered
+	heard   bool  // it has answered since this broker leads
 	lost    bool  // it is too far behind, and has said so itself
+}
+
+// isInTouch says whether the leader has heard from this broker lately. A new
+// leader gives everyone the time to say something.
+func (p *peer) isInTouch() bool {
+	return p.silence < electionTicks
+}
+
+// isUp says whether this broker is running, as far as the leader knows. A new
+// leader only believes that when it has heard from the broker: after all, there
+// was an election because somebody is gone.
+func (p *peer) isUp() bool {
+	return p.heard && p.isInTouch()
 }
 
 // message is what one broker sends to another. The body is one of the four
@@ -275,7 +289,7 @@ func (r *raft) tick() {
 	for _, p := range r.others {
 		p.due = true
 		p.silence++
-		if p.silence < electionTicks {
+		if p.isInTouch() {
 			inTouch++
 		}
 	}
@@ -551,7 +565,7 @@ func (r *raft) noteAnswer(from *peer, answer appendAnswer) {
 	if r.role != leading {
 		return
 	}
-	from.silence = 0
+	from.heard, from.silence = true, 0
 	if answer.fits {
 		if answer.has < from.has {
 			return // this is about an older request

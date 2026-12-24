@@ -48,6 +48,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 )
@@ -113,13 +114,16 @@ type journal struct {
 	inLine          []*pendingChange // the changes that wait for the next round, in order
 	messages        []message        // what other brokers have sent, in order
 	closed          bool
-	leads           bool  // whether this broker leads, and has taken over
-	leader          int32 // who leads as of the last round, or nobody
-	carriedOut      int64 // the last change that was carried out as of the last round
-	broken          error // set when something went wrong, see fail
-	checkpointAfter int64 // how many bytes a file gets before it is time for a checkpoint
-	checkpointing   bool  // whether a checkpoint is being stored
-	oldest          int64 // the oldest change that is still in the files, as of the last checkpoint
+	leading         int64   // the term in which this broker leads and has taken over, or 0
+	leader          int32   // who leads as far as this broker knows, or nobody
+	up, inSync      []int32 // if this broker leads: which ones are running, and which of them keep up
+	carriedOut      int64   // the last change that was carried out as of the last round
+	broken          error   // set when something went wrong, see fail
+	checkpointAfter int64   // how many bytes a file gets before it is time for a checkpoint
+	checkpointing   bool    // whether a checkpoint is being stored
+	oldest          int64   // the oldest change that is still in the files, as of the last checkpoint
+
+	leaderChanged *signal // announced when leading or leader changes
 
 	// The files, the rules and the fields below belong to the goroutine in run.
 	// Nobody else uses them while it is running.
@@ -183,6 +187,9 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 		stopped:         make(chan struct{}),
 		checkpointAfter: journalSize * 1024 * 1024,
 		leader:          nobody,
+		up:              []int32{vote.id},
+		inSync:          []int32{vote.id},
+		leaderChanged:   newSignal(),
 		knownLeader:     nobody,
 		knownLost:       make(map[int32]bool),
 	}
@@ -323,6 +330,8 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked, la
 		p.number, p.term = number, j.raft.term
 		j.waiting = append(j.waiting, p)
 	}
+	j.noteLeader()
+	j.noteOthers()
 
 	err := j.work(somebodyWaits)
 	if err == nil {
@@ -335,8 +344,9 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked, la
 		j.waiting = nil
 		return
 	}
-	j.noteLeader()
-	j.noteLostBrokers()
+	j.mu.Lock()
+	j.carriedOut = j.raft.carriedOut
+	j.mu.Unlock()
 	j.forgetOldChanges()
 }
 
@@ -390,7 +400,7 @@ func (j *journal) carryOutEntry(e entry) error {
 		// This is the empty change that this broker began with as the leader. So
 		// everything from the leaders before it has been carried out by now.
 		if err = j.takeOver(); err == nil {
-			j.setLeads(true)
+			j.setLeading(e.term)
 		}
 	}
 	if err != nil {
@@ -403,18 +413,18 @@ func (j *journal) carryOutEntry(e entry) error {
 	return nil
 }
 
-// noteLeader looks who leads after a round. If it is not this broker any more,
-// everyone who still waits for a change here is told so.
+// noteLeader looks who leads now. If it is not this broker any more, everyone
+// who still waits for a change here is told so.
+//
+// This comes before the other brokers hear anything from this one. So when they
+// send somebody here, because this broker leads, it knows that too.
 func (j *journal) noteLeader() {
 	if j.raft.role != leading {
-		j.setLeads(false)
+		j.setLeading(0)
 		finishAll(j.waiting, errNotLeader)
 		j.waiting = nil
 	}
-
-	j.mu.Lock()
-	j.leader, j.carriedOut = j.raft.leader, j.raft.carriedOut
-	j.mu.Unlock()
+	j.setLeader(j.raft.leader)
 
 	if j.raft.leader == j.knownLeader && j.raft.term == j.knownTerm {
 		return
@@ -429,26 +439,74 @@ func (j *journal) noteLeader() {
 	j.knownLeader, j.knownTerm = j.raft.leader, j.raft.term
 }
 
-// noteLostBrokers writes a line in the log when another broker turns out to be
-// too far behind.
-func (j *journal) noteLostBrokers() {
+// noteOthers looks how the other brokers are doing, if this one leads. When one
+// of them turns out to be too far behind, there is a line in the log.
+func (j *journal) noteOthers() {
+	if len(j.raft.others) == 0 {
+		return
+	}
+	up, inSync := []int32{j.raft.id}, []int32{j.raft.id}
 	for _, p := range j.raft.others {
 		lost := j.raft.role == leading && p.lost
-		if lost == j.knownLost[p.id] {
-			continue
-		}
-		j.knownLost[p.id] = lost
-		if lost {
+		if lost && !j.knownLost[p.id] {
 			log.Printf("broker %d is too far behind: it needs change %d, and this broker only has the changes from %d on. "+
 				"It gets no copies of anything new until that changes", p.id, p.next, j.raft.entries[0].number+1)
 		}
+		j.knownLost[p.id] = lost
+		if p.isUp() {
+			up = append(up, p.id)
+			if !lost {
+				inSync = append(inSync, p.id)
+			}
+		}
+	}
+	slices.Sort(up)
+	slices.Sort(inSync)
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.up, j.inSync = up, inSync
+}
+
+// setLeading notes in which term this broker leads, or with 0 that it does not.
+func (j *journal) setLeading(term int64) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if term != j.leading {
+		j.leading = term
+		j.leaderChanged.announce()
 	}
 }
 
-func (j *journal) setLeads(leads bool) {
+func (j *journal) setLeader(leader int32) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.leads = leads
+	if leader != j.leader {
+		j.leader = leader
+		j.leaderChanged.announce()
+	}
+}
+
+// leads returns the term in which this broker leads, or 0 if it does not lead.
+// As soon as that is not true any more, the channel is closed.
+//
+// A new leader leads from the moment when it has carried out everything from
+// the leaders before it. A single broker always leads.
+func (j *journal) leads() (term int64, changed <-chan struct{}) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.leading, j.leaderChanged.wait()
+}
+
+// currentLeader returns who leads as far as this broker knows, or nobody. As
+// soon as that is not true any more, the channel is closed.
+//
+// A broker that has won an election is the leader right away, even if it still
+// has to carry out something before it leads.
+func (j *journal) currentLeader() (leader int32, changed <-chan struct{}) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.leader, j.leaderChanged.wait()
 }
 
 // ready returns why the journal does not take changes now, or nil if it does.
@@ -456,18 +514,25 @@ func (j *journal) ready() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
-	if j.broken == nil && !j.leads {
+	if j.broken == nil && j.leading == 0 {
 		return errNotLeader
 	}
 	return j.broken
 }
 
-// progress returns who leads as far as this broker knows, or nobody, and the
-// last change that this broker has carried out.
-func (j *journal) progress() (leader int32, carriedOut int64) {
+// progress returns the last change that this broker has carried out.
+func (j *journal) progress() int64 {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.leader, j.carriedOut
+	return j.carriedOut
+}
+
+// brokers returns the IDs of the brokers that are running, and of those that
+// also keep up with the leader. Only the leader knows that.
+func (j *journal) brokers() (up, inSync []int32) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.up, j.inSync
 }
 
 // fail records that something went wrong: with writing the journal, with
@@ -617,6 +682,7 @@ func (j *journal) open(others []int32, checkpoint entry) error {
 func (j *journal) start() error {
 	if len(j.raft.others) == 0 {
 		j.raft.ask()
+		j.noteLeader()
 		if err := j.work(true); err != nil {
 			return err
 		}

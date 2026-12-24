@@ -227,12 +227,12 @@ func (c *testCluster) waitForCopies(leader int32) {
 	c.t.Helper()
 	settle(c.t, c.storage(leader)) // a client gets its answer a moment before the journal says how far it is
 	eventually(c.t, fmt.Sprintf("the other brokers are where broker %d is", leader), func() bool {
-		_, want := c.storage(leader).journal.progress()
+		want := c.storage(leader).journal.progress()
 		for id := range c.all() {
 			if c.server(id) == nil {
 				continue
 			}
-			if leads, carriedOut := c.storage(id).journal.progress(); leads != leader || carriedOut != want {
+			if who, _ := c.storage(id).journal.currentLeader(); who != leader || c.storage(id).journal.progress() != want {
 				return false
 			}
 		}
@@ -884,7 +884,8 @@ func TestABrokerThatWasAwayForTooLong(t *testing.T) {
 	if err := c.storage(leader).journal.ready(); err != nil {
 		t.Errorf("the leader does not lead any more: %v", err)
 	}
-	if who, carriedOut := c.storage(away).journal.progress(); who != leader || carriedOut > 10 {
+	who, _ := c.storage(away).journal.currentLeader()
+	if carriedOut := c.storage(away).journal.progress(); who != leader || carriedOut > 10 {
 		t.Errorf("the broker thinks that broker %d leads and has carried out %d changes, want broker %d and only the first ones", who, carriedOut, leader)
 	}
 	if got := strings.Count(lines.String(), "is too far behind"); got != 1 {

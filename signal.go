@@ -5,11 +5,12 @@ import "sync"
 // signal lets any number of goroutines wait for something to happen, and lets
 // another goroutine tell all of them at once that it has.
 //
-// It is used in three places. Consumers that have read everything wait until
-// a producer announces new messages. Members of a consumer group wait until a
-// rebalance is decided, see groups.go. And consumers of a share group that
-// found nothing to take wait until a locked message comes free, see
-// share_sessions.go.
+// It is used in four places. Consumers that have read everything wait until a
+// producer announces new messages. Members of a consumer group wait until a
+// rebalance is decided, see groups.go. Consumers of a share group that found
+// nothing to take wait until a locked message comes free, see
+// share_sessions.go. And all of them stop waiting when the broker does not lead
+// any more, see journal.leads.
 //
 // The trick is a channel that is never sent on, only closed. Closing a channel
 // wakes up everyone who is waiting on it, all at the same moment. A closed

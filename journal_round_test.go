@@ -42,7 +42,15 @@ func (h *journalByHand) start(dir string) {
 		return nil
 	}
 	h.journal = newJournal(files, newVoteFile(dir, 1, 3))
-	h.send = func(m message) { h.note("to %d in term %d: %s", m.to, m.term, inShort(m)) }
+	h.send = func(m message) {
+		h.note("to %d in term %d: %s", m.to, m.term, inShort(m))
+		if _, leads := m.body.(appendRequest); leads {
+			// From now on the others can send their clients here.
+			if leader, _ := h.currentLeader(); leader != 1 {
+				h.t.Errorf("the others hear that broker 1 leads, and it does not know that itself yet")
+			}
+		}
+	}
 	h.carryOut = func(change []byte) (outcome, error) {
 		h.note("carries out %s", change)
 		return outcome{}, nil
@@ -301,6 +309,75 @@ func TestAnotherChangeInTheSamePlace(t *testing.T) {
 	if got, want := showAll(entriesIn(t, h.files.dir)), "-1 x1 -2 a2 b2"; got != want {
 		t.Errorf("the journal has %q, want %q", got, want)
 	}
+}
+
+// Clients wait for a new leader, or for the end of this one. They are woken up
+// when there is something new, and not before.
+func TestAChangeOfTheLeaderIsAnnounced(t *testing.T) {
+	h := newJournalByHand(t)
+	step := func(in input, wantLeader int32, wantTerm int64, wantNews bool) {
+		t.Helper()
+		_, changed := h.currentLeader()
+		_, over := h.leads()
+		h.journal.round(in.messages, in.changes, in.ticked, in.last)
+		leader, _ := h.currentLeader()
+		term, _ := h.leads()
+		if leader != wantLeader || term != wantTerm {
+			t.Errorf("broker %d is the leader, and broker 1 leads in term %d; want broker %d and term %d", leader, term, wantLeader, wantTerm)
+		}
+		if isClosed(changed) != wantNews || isClosed(over) != wantNews {
+			t.Errorf("there was news: %t (and %t for those who wait for the end of this leader), want %t", isClosed(changed), isClosed(over), wantNews)
+		}
+	}
+	tick := input{ticked: true}
+
+	step(tick, nobody, 0, false)
+	step(from(2, 1, appendRequest{entries: []entry{{number: 1, term: 1}}}), 2, 0, true)
+	step(from(2, 1, appendRequest{after: 1, afterTerm: 1}), 2, 0, false)
+	for h.raft.silence < h.raft.patience-1 {
+		step(tick, 2, 0, false)
+	}
+	step(tick, nobody, 0, true)
+	step(from(3, 1, voteAnswer{trial: true, yes: true}), nobody, 0, false)
+	step(from(3, 2, voteAnswer{yes: true}), 1, 0, true)
+	step(from(3, 2, appendAnswer{fits: true, has: 2}), 1, 2, true)
+	step(tick, 1, 2, false)
+	step(input{changes: []*pendingChange{changeOf("a", false)}}, 1, 2, false)
+	step(from(2, 5, voteRequest{lastNumber: 9, lastTerm: 4}), nobody, 0, true)
+}
+
+// A leader knows which brokers are up: those that it has heard from since it
+// leads, and lately. By the time when it takes over, it knows that already.
+func TestWhichBrokersAreUp(t *testing.T) {
+	h := newJournalByHand(t)
+	expect := func(want ...int32) {
+		t.Helper()
+		if up, inSync := h.brokers(); !slices.Equal(up, want) || !slices.Equal(inSync, want) {
+			t.Errorf("brokers %v are up, and %v keep up, want %v", up, inSync, want)
+		}
+	}
+	atTakeOver := []int32{}
+	h.takeOver = func() error {
+		atTakeOver, _ = h.brokers()
+		return nil
+	}
+	h.lead()
+	expect(1)
+	h.journal.round(from(2, 1, appendAnswer{fits: true, has: 1}).messages, nil, false, false)
+	expect(1, 2)
+	if !slices.Equal(atTakeOver, []int32{1, 2}) {
+		t.Errorf("when it took over, brokers %v were up, want 1 and 2", atTakeOver)
+	}
+	h.journal.round(from(3, 1, appendAnswer{fits: true, has: 1}).messages, nil, false, false)
+	expect(1, 2, 3)
+	for range electionTicks - 1 {
+		h.journal.round(from(2, 1, appendAnswer{fits: true, has: 1}).messages, nil, true, false)
+		expect(1, 2, 3)
+	}
+	h.journal.round(from(2, 1, appendAnswer{fits: true, has: 1}).messages, nil, true, false)
+	expect(1, 2)
+	h.journal.round(from(3, 1, appendAnswer{fits: true, has: 1}).messages, nil, false, false)
+	expect(1, 2, 3)
 }
 
 // A new leader finds changes in its journal from the leaders before it. It takes
