@@ -1,8 +1,8 @@
 """Checks that clients find the broker that leads, and that they carry on when it
-is killed, or cut off from the others. The client is librdkafka, through the
-confluent-kafka package.
+is killed, or cut off from the others, and when brokers lose their disks. The
+client is librdkafka, through the confluent-kafka package.
 
-It starts three brokers of its own (see three_brokers.py), and takes about three
+It starts three brokers of its own (see three_brokers.py), and takes about four
 minutes:
 
     go build -o acklog .                              in the folder above
@@ -10,6 +10,7 @@ minutes:
     python failover_librdkafka.py ../acklog 9292      other ports
 """
 import logging
+import os
 import sys
 import threading
 import time
@@ -22,6 +23,7 @@ from three_brokers import Brokers
 
 KILLS = 6
 CUTS = 4
+DISKS = 3
 failed = False
 
 # librdkafka logs that a broker is gone, and that its share consumer is a
@@ -178,6 +180,29 @@ def everything_in(topic):
     return found
 
 
+def send_a_lot(topic):
+    """Sends 20 MB, so that the brokers forget what was in their journals before."""
+    producer = Producer(settings())
+    for _ in range(20000):
+        producer.produce(topic, bytes(1000))
+        producer.poll(0)
+    if left := producer.flush(60):
+        check(False, f"{left} big messages were not stored within a minute")
+
+
+def wait_until(id, keeps_up):
+    """Waits until the leader says that a broker keeps up with it, or that it does
+    not any more. Returns how long it took."""
+    started = time.time()
+    while time.time() < started + 60:
+        partition = admin.list_topics("disks", timeout=10).topics["disks"].partitions[0]
+        if (id in partition.isrs) == keeps_up:
+            return time.time() - started
+        time.sleep(0.02)
+    check(False, f"broker {id} {'does not keep up' if keeps_up else 'is gone, and the leader does not notice'}")
+    return 60
+
+
 def expect_everything(clients, what):
     """Checks that nothing is missing, after the leader was gone for a while."""
     clients.stop()
@@ -198,7 +223,8 @@ def expect_everything(clients, what):
 
 if len(sys.argv) < 2:
     sys.exit(__doc__)
-brokers = Brokers(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 9192)
+# With a journal of only a megabyte, a broker is soon too far behind.
+brokers = Brokers(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 9192, "-journal-size", "1")
 try:
     # ---- finding the leader ----
     # This client is given one address, and it is not the one of the leader.
@@ -280,6 +306,41 @@ try:
 
     logged = brokers.logged()
     check(not logged, f"the brokers have nothing to complain about {logged[:5] or ''}")
+
+    # ---- one broker after the other loses its disk ----
+    # It comes back with an empty folder, and gets everything from the leader. Clients
+    # do not notice that. Then it is needed: the leader is killed.
+    admin.create_topics([NewTopic("disks", num_partitions=4, replication_factor=3)])["disks"].result(timeout=10)
+    admin.create_topics([NewTopic("ballast", num_partitions=1, replication_factor=3)])["ballast"].result(timeout=10)
+    clients = Clients("disks")
+    time.sleep(5)
+    getting, needing = [], []
+    for i in range(DISKS):
+        send_a_lot("ballast")
+        leader = brokers.leader()
+        victim = leader % 3 + 1
+        lost = time.time()
+        brokers.lose(victim)
+        wait_until(victim, keeps_up=False)
+        brokers.start()
+        getting.append((wait_until(victim, keeps_up=True), clients.pauses(lost)[0]))
+        killed = time.time()
+        brokers.kill(leader)
+        time.sleep(8)
+        needing.append(clients.pauses(killed))
+        brokers.start()
+        wait_until(leader, keeps_up=True)
+    size = sum(os.path.getsize(os.path.join(at, name)) for at, _, names in os.walk(brokers.data(1)) for name in names)
+    times, waits = zip(*getting)
+    check(max(times) < 30, f"a broker that has lost its disk had everything again after {min(times):.1f} to {max(times):.1f} seconds, "
+                           f"in the end that was {size / 1e6:.0f} MB")
+    check(max(waits) < 1.5, f"meanwhile, the producer had to wait for {min(waits):.2f} to {max(waits):.2f} seconds")
+    show_pauses("killed after that", needing, 8)
+    expect_everything(clients, f"{DISKS} brokers have lost their disks, and after each the leader was killed")
+    logged = brokers.logged()[len(logged):]
+    known = ("too far behind", "the copy was complete", "has started with an empty folder")
+    check(sum("the copy was complete" in line for line in logged) >= DISKS and all(any(k in line for k in known) for line in logged),
+          f"the brokers say so, and nothing else {[line for line in logged if not any(k in line for k in known)][:5] or ''}")
 finally:
     brokers.close()
 sys.exit(failed)

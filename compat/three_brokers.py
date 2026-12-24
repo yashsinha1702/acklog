@@ -13,6 +13,8 @@ It prints the addresses, and then it takes these commands, one per line:
     thaw      let it go on
     cut       cut the leader off from the other two; clients can still reach all three
     mend      put that right again
+    lose      kill a broker that does not lead, and delete everything that it has;
+              after "start" it gets it back from the leader
 
 At the end of the input (Ctrl-D) all of them are gone. The brokers keep their
 data in a temporary folder, which is deleted then.
@@ -77,8 +79,9 @@ class Wire:
 class Brokers:
     """Three brokers of our own. Their IDs are 1, 2 and 3."""
 
-    def __init__(self, program, port=9192):
+    def __init__(self, program, port=9192, *flags):
         self.program = os.path.abspath(program)
+        self.flags = flags
         self.ports = [port, port + 1, port + 2]
         self.addresses = [f"127.0.0.1:{p}" for p in self.ports]
         self.wires = {(a, b): Wire(self.ports[b - 1]) for a in (1, 2, 3) for b in (1, 2, 3) if a != b}
@@ -97,13 +100,21 @@ class Brokers:
             with open(os.path.join(self.folder, f"broker{id}.log"), "a") as log:
                 self.running[id] = subprocess.Popen(
                     [self.program, "-id", str(id), "-brokers", ",".join(brokers), "-advertise", ",".join(self.addresses),
-                     "-data", os.path.join(self.folder, f"data{id}")], stdout=log, stderr=log)
+                     "-data", self.data(id), *self.flags], stdout=log, stderr=log)
         return down
+
+    def data(self, id):
+        return os.path.join(self.folder, f"data{id}")
 
     def kill(self, id):
         broker = self.running.pop(id)
         broker.kill()
         broker.wait()
+
+    def lose(self, id):
+        """The computer of a broker is gone, and its disk with it."""
+        self.kill(id)
+        shutil.rmtree(self.data(id))
 
     def freeze(self, id):
         self.running[id].send_signal(signal.SIGSTOP)
@@ -159,7 +170,8 @@ class Brokers:
     def logged(self):
         """What the brokers have logged that is not part of the game."""
         usual = ("listening on", "telling clients to connect", "leads (term", "does not lead any more", "cannot be reached",
-                 "connected to broker", "connection reset by peer")  # the last one is a client that did not wait for its answer
+                 "connected to broker", "has an empty folder", "votes from now on",
+                 "connection reset by peer")  # this one is a client that did not wait for its answer
         lines = []
         for id in (1, 2, 3):
             with open(os.path.join(self.folder, f"broker{id}.log")) as log:
@@ -199,8 +211,12 @@ if __name__ == "__main__":
             elif command == "mend":
                 brokers.mend()
                 print("mended", flush=True)
+            elif command == "lose":
+                follower = next(id for id in brokers.running if id != brokers.leader())
+                brokers.lose(follower)
+                print("killed", follower, "and deleted its data", flush=True)
             elif command:
-                print("the commands are kill, start, freeze, thaw, cut and mend", flush=True)
+                print("the commands are kill, start, freeze, thaw, cut, mend and lose", flush=True)
         for line in brokers.logged()[:20]:
             print(line, flush=True)
     except KeyboardInterrupt:
