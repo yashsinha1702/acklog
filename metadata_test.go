@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"slices"
 	"strconv"
@@ -61,11 +62,13 @@ func metadataRequestFor(version int16, wanted []wantedTopic) []byte {
 
 // decodedMetadata holds the parts of a Metadata response that the tests check.
 type decodedMetadata struct {
-	host       string
+	host       string // of the last broker in the list, and in most tests there is only one
 	port       int32
+	brokers    []string // all of them: the ID and the address
 	controller int32
 	topics     []decodedTopic
-	errorCode  int16 // for the request as a whole; only from version 13 on
+	whoLeads   []whoLeads // about every partition of every topic, one after another
+	errorCode  int16      // for the request as a whole; only from version 13 on
 }
 
 type decodedTopic struct {
@@ -98,9 +101,10 @@ func decodeMetadataWithIDs(t *testing.T, version int16, response []byte) (decode
 
 	brokers := r.arrayLength()
 	for i := 0; i < brokers; i++ {
-		r.int32() // node ID
+		id := r.int32()
 		decoded.host = r.string()
 		decoded.port = r.int32()
+		decoded.brokers = append(decoded.brokers, fmt.Sprintf("%d %s:%d", id, decoded.host, decoded.port))
 		r.string() // rack
 		r.skipTaggedFields()
 	}
@@ -119,24 +123,26 @@ func decodeMetadataWithIDs(t *testing.T, version int16, response []byte) (decode
 		r.bool() // is internal
 		topic.partitions = r.arrayLength()
 		for j := 0; j < topic.partitions; j++ {
-			r.int16() // error code
-			r.int32() // partition index
-			r.int32() // leader
+			if code, index := r.int16(), r.int32(); code != errorNone || index != int32(j) {
+				t.Errorf("version %d: partition %d of %q has the number %d and error %d", version, j, topic.name, index, code)
+			}
+			who := whoLeads{leader: r.int32()}
 			if version >= 7 {
 				if epoch := r.int32(); epoch != -1 {
 					t.Errorf("version %d: partition %d of %q has leader epoch %d, want -1 for \"not known\"", version, j, topic.name, epoch)
 				}
 			}
-			for lists := 0; lists < 2; lists++ { // replicas, then in-sync replicas
+			brokers := func() (ids []int32) {
 				for k, n := 0, r.arrayLength(); k < n; k++ {
-					r.int32()
+					ids = append(ids, r.int32())
 				}
+				return ids
 			}
+			who.replicas, who.inSync = brokers(), brokers()
 			if version >= 5 {
-				for k, n := 0, r.arrayLength(); k < n; k++ { // offline replicas
-					r.int32()
-				}
+				who.offline = brokers()
 			}
+			decoded.whoLeads = append(decoded.whoLeads, who)
 			r.skipTaggedFields()
 		}
 		if version >= 8 {
@@ -361,7 +367,7 @@ func TestMetadataWritesATopicWithoutAName(t *testing.T) {
 	id := topicID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 
 	w := &writer{flexible: true}
-	writeTopicMetadata(w, 12, topicAnswer{errorCode: errorUnknownTopicID, id: id})
+	writeTopicMetadata(w, 12, topicAnswer{errorCode: errorUnknownTopicID, id: id}, whoLeads{})
 	want := []byte{
 		0, 100, // error: no topic has this ID
 		0,                                                     // name: none
@@ -376,7 +382,7 @@ func TestMetadataWritesATopicWithoutAName(t *testing.T) {
 	}
 
 	w = &writer{flexible: true}
-	writeTopicMetadata(w, 11, topicAnswer{errorCode: errorInvalidRequest, id: id})
+	writeTopicMetadata(w, 11, topicAnswer{errorCode: errorInvalidRequest, id: id}, whoLeads{})
 	want = []byte{
 		0, 42, // error: the request makes no sense
 		1,                                                     // name: empty (stored as 0 + 1)
@@ -409,7 +415,7 @@ func TestMetadataForAllTopics(t *testing.T) {
 		}
 		decoded, ids := decodeMetadataWithIDs(t, version, response)
 
-		if decoded.host != "127.0.0.1" || decoded.port != 9092 || decoded.controller != nodeID || decoded.errorCode != errorNone {
+		if decoded.host != "127.0.0.1" || decoded.port != 9092 || decoded.controller != 1 || decoded.errorCode != errorNone {
 			t.Errorf("version %d: broker is %s:%d, controller %d, error %d", version, decoded.host, decoded.port, decoded.controller, decoded.errorCode)
 		}
 		want := []decodedTopic{{errorNone, "orders", 3}, {errorNone, "payments", 1}}

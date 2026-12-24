@@ -146,6 +146,27 @@ func TestInitProducerIdWhenTheDiskFails(t *testing.T) {
 	}
 }
 
+// A producer asks for an ID, and just then the broker stops leading. The error
+// that it gets makes all clients try again. The usual one, that somebody else is
+// the coordinator, would not do: a producer without transactions has none, and
+// the Java client would go and look for one by a name that it does not have.
+func TestInitProducerIdWhenTheBrokerStopsLeading(t *testing.T) {
+	c, leader := startedCluster(t, 3)
+	server := c.server(leader%3 + 1) // it does not lead, and the request has come this far
+
+	r := &reader{buf: initProducerIDRequest(1, false, "")}
+	header := requestHeader{apiKey: r.int16(), apiVersion: r.int16(), correlationID: r.int32(), clientID: r.string()}
+	response, err := server.handle(1, header, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodeInitProducerID(t, response)
+	if got.errorCode != errorCoordinatorLoadInProgress || got.producerID != -1 || got.epoch != -1 {
+		t.Errorf("got error %d, producer ID %d, epoch %d; want error %d and no ID",
+			got.errorCode, got.producerID, got.epoch, errorCoordinatorLoadInProgress)
+	}
+}
+
 // ---- over the network, and across a restart ----
 
 // roundTrip sends a request and returns the response.

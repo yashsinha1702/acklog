@@ -45,7 +45,8 @@ func (h *journalByHand) start(dir string) {
 	h.send = func(m message) {
 		h.note("to %d in term %d: %s", m.to, m.term, inShort(m))
 		if _, leads := m.body.(appendRequest); leads {
-			// From now on the others can send their clients here.
+			// From now on the others can send their clients here (see ask in
+			// leader.go).
 			if leader, _ := h.currentLeader(); leader != 1 {
 				h.t.Errorf("the others hear that broker 1 leads, and it does not know that itself yet")
 			}

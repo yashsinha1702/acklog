@@ -417,7 +417,8 @@ func (j *journal) carryOutEntry(e entry) error {
 // who still waits for a change here is told so.
 //
 // This comes before the other brokers hear anything from this one. So when they
-// send somebody here, because this broker leads, it knows that too.
+// send a client's request here, because this broker leads, it knows that too
+// (see ask in leader.go).
 func (j *journal) noteLeader() {
 	if j.raft.role != leading {
 		j.setLeading(0)

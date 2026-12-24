@@ -173,7 +173,7 @@ func TestCreateTopicsRefusesWhatItCannotDo(t *testing.T) {
 	withAssignment.arrayLength(1) // one replica assignment
 	withAssignment.int32(0)       // ...for partition 0
 	withAssignment.arrayLength(1) // ...on one broker
-	withAssignment.int32(nodeID)  // ...this one
+	withAssignment.int32(1)       // ...this one
 	withAssignment.arrayLength(0) // no configs
 	withAssignment.int32(5000)
 	withAssignment.bool(false)

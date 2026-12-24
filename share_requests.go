@@ -138,7 +138,7 @@ func byTopic(partitions []*requestedPartition) [][]*requestedPartition {
 // writeLeader writes which broker leads a partition, for a response that has
 // room for that: always this one.
 func writeLeader(w *writer) {
-	w.int32(nodeID)
+	w.int32(1)
 	w.int32(noLeaderEpoch)
 	w.noTaggedFields()
 }

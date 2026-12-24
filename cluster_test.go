@@ -35,6 +35,7 @@ type testCluster struct {
 	syncWrites  bool
 	journalSize int64
 	tickTime    time.Duration
+	patient     bool // clients wait for a leader for as long as it takes, even if this computer is busy
 
 	mu      sync.Mutex
 	blocked map[route]bool // on these routes every message gets lost
@@ -128,6 +129,9 @@ func (c *testCluster) start(id int32) {
 		c.t.Fatalf("a tick of broker %d takes %v, want %v", id, got, c.tickTime)
 	}
 	server.storage.journal.setSize(c.journalSize)
+	if c.patient {
+		server.maxLeaderWait = time.Minute
+	}
 	go server.Serve()
 	c.servers[id-1] = server
 }
@@ -497,9 +501,6 @@ func TestABrokerThatDoesNotLeadRefusesChanges(t *testing.T) {
 	if code := commitOne(t, server, offsetCommitRequest(4, "new group", -1, "", "orders", 0, 1, "")); code != errorNotCoordinator {
 		t.Errorf("OffsetCommit: error %d, want %d", code, errorNotCoordinator)
 	}
-	if got := askForProducerID(t, server, initProducerIDRequest(1, false, "")); got.errorCode != errorNotCoordinator || got.producerID != -1 {
-		t.Errorf("InitProducerId: error %d and ID %d, want error %d and no ID", got.errorCode, got.producerID, errorNotCoordinator)
-	}
 	if got := shareFetch(t, server, 1, shareFetchFor("jobs", "bo", 0, of(orders, 0))); got.errorCode != errorNotLeader || !strings.Contains(got.errorMessage, "does not lead") {
 		t.Errorf("ShareFetch: error %d (%s), want %d", got.errorCode, got.errorMessage, errorNotLeader)
 	}
@@ -620,32 +621,18 @@ func TestALeaderThatIsCutOff(t *testing.T) {
 	orders, _ := server.topics.get("orders")
 	lost := server.topics.addBatch(orders, 0, makeBatch("lost"))
 	var clients sync.WaitGroup
-	for what, client := range map[string]struct {
-		ask  func() int16
-		want int16
-	}{
-		"Produce": {func() int16 {
-			return produceOne(t, server, 7, produceRequest(7, 1, "orders", 0, makeBatch("x"))).errorCode
-		}, errorNotLeader},
-		"CreateTopics": {func() int16 {
-			code, _ := server.topics.create("new", 1, false)
-			return code
-		}, errorNotController},
-		"OffsetCommit": {func() int16 {
-			return commitOne(t, server, offsetCommitRequest(4, "billing", -1, "", "orders", 0, 1, ""))
-		}, errorNotCoordinator},
-		"InitProducerId": {func() int16 {
-			return askForProducerID(t, server, initProducerIDRequest(1, false, "")).errorCode
-		}, errorNotCoordinator},
-		"ShareAcknowledge": {func() int16 {
-			return shareAcknowledge(t, server, "jobs", "ana", 1, of(orders, 0, one(0, 0, ackAccept))).partitions[0].errorCode
-		}, errorNotLeader},
+	for what, request := range map[string][]byte{
+		"Produce":          produceRequest(7, 1, "orders", 0, makeBatch("x")),
+		"CreateTopics":     createTopicsRequest(4, "new", 1, 1, false),
+		"OffsetCommit":     offsetCommitRequest(4, "billing", -1, "", "orders", 0, 1, ""),
+		"InitProducerId":   initProducerIDRequest(1, false, ""),
+		"ShareAcknowledge": shareAcknowledgeBytes("jobs", "ana", 1, of(orders, 0, one(0, 0, ackAccept))),
 	} {
 		clients.Add(1)
 		go func() {
 			defer clients.Done()
-			if got := client.ask(); got != client.want {
-				t.Errorf("%s: a client of the old leader got error %d, want %d", what, got, client.want)
+			if response, err := server.handleRequest(request); err != errNoLeader {
+				t.Errorf("%s: a client of the old leader got the answer %v and error %v, want %q", what, response, err, errNoLeader)
 			}
 		}()
 	}
@@ -890,6 +877,13 @@ func TestABrokerThatWasAwayForTooLong(t *testing.T) {
 	}
 	if got := strings.Count(lines.String(), "is too far behind"); got != 1 {
 		t.Errorf("that a broker is too far behind was logged %d times, want once", got)
+	}
+
+	// Clients can connect to it. But its copy is not up to date.
+	about := decodeMetadata(t, 6, c.ask(leader, metadataRequest(6, nil)))
+	others := slices.DeleteFunc([]int32{1, 2, 3}, func(id int32) bool { return id == away })
+	if who := about.whoLeads[0]; !slices.Equal(who.inSync, others) || who.offline != nil {
+		t.Errorf("clients are told %+v; want that %v have an up-to-date copy, and that nobody is down", who, others)
 	}
 }
 

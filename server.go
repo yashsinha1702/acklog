@@ -45,6 +45,9 @@ type Server struct {
 	// it asks for.
 	maxFetchWait time.Duration
 
+	// The longest a client is kept waiting for a leader, see leader.go.
+	maxLeaderWait time.Duration
+
 	// To stop cleanly, Close has to shut the open connections and wait for
 	// the goroutines that are serving them. So the server keeps track of both.
 	mu          sync.Mutex
@@ -63,18 +66,19 @@ type Server struct {
 func newServer(st *storage, all *cluster) *Server {
 	closing := make(chan struct{})
 	return &Server{
-		addresses:    all.addresses,
-		storage:      st,
-		topics:       st.topics,
-		offsets:      st.offsets,
-		shares:       st.shares,
-		producerIDs:  st.producerIDs,
-		groups:       newGroupStore(closing, st.topics.get, st.journal.leads),
-		cluster:      all,
-		newMessages:  newSignal(),
-		maxFetchWait: time.Minute,
-		connections:  make(map[net.Conn]bool),
-		closing:      closing,
+		addresses:     all.addresses,
+		storage:       st,
+		topics:        st.topics,
+		offsets:       st.offsets,
+		shares:        st.shares,
+		producerIDs:   st.producerIDs,
+		groups:        newGroupStore(closing, st.topics.get, st.journal.leads),
+		cluster:       all,
+		newMessages:   newSignal(),
+		maxFetchWait:  time.Minute,
+		maxLeaderWait: leaderTicks * all.tickTime,
+		connections:   make(map[net.Conn]bool),
+		closing:       closing,
 	}
 }
 
@@ -252,6 +256,9 @@ func (s *Server) handleConnection(conn net.Conn) {
 		}
 
 		response, err := s.handleRequestOn(connection, request)
+		if err == errNoLeader {
+			return // the client is going to try another broker, see leader.go
+		}
 		if err != nil {
 			// We could not make sense of the request. Like Kafka itself, we
 			// close the connection instead of guessing.
@@ -388,6 +395,21 @@ func (s *Server) handleRequestOn(connection connectionID, request []byte) ([]byt
 		return nil, fmt.Errorf("api key %d version %d is not supported", header.apiKey, header.apiVersion)
 	}
 
+	if isForAnyBroker(header.apiKey) {
+		if answer, err := s.askLeader(request); answer != nil || err != nil {
+			return answer, err
+		}
+	}
+	response, err := s.handle(connection, header, r)
+	if err == nil && !s.knowsLeader() {
+		return nil, errNoLeader // whatever the answer is, it is not from the leader
+	}
+	return response, err
+}
+
+// handle lets the right function do what a request asks for. By now the header
+// has been read, and r has the rest.
+func (s *Server) handle(connection connectionID, header requestHeader, r *reader) ([]byte, error) {
 	switch header.apiKey {
 	case apiKeyProduce:
 		return s.handleProduce(header, r)

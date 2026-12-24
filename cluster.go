@@ -78,6 +78,15 @@ func (c *cluster) size() int32 {
 	return int32(len(c.links)) + 1
 }
 
+// everyone returns the IDs of all brokers.
+func (c *cluster) everyone() []int32 {
+	var ids []int32
+	for id := int32(1); id <= c.size(); id++ {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // others returns the IDs of the other brokers.
 func (c *cluster) others() []int32 {
 	var others []int32
@@ -158,7 +167,8 @@ const (
 	// These are in ticks. sendTicks is how long it may take to connect to
 	// another broker, or to send it one message. retryTicks is how long a link
 	// waits before it tries to connect again. And quietTicks is how long nothing
-	// may come back on a connection before the broker gives it up (see link).
+	// may come back on a connection before the broker gives it up (see link, and
+	// ask in leader.go).
 	sendTicks  = 10
 	retryTicks = 3
 	quietTicks = 20

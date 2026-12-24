@@ -1,11 +1,17 @@
 package main
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 // Metadata is how a client learns the shape of the cluster: which brokers
 // there are, which topics exist, and which broker to talk to for each
 // partition of a topic. A client asks when it starts, and again whenever it
 // suspects that its picture is out of date.
+//
+// A broker that does not lead passes this question on (leader.go). So whoever
+// answers it is the leader.
 //
 // The request has grown over the years, and we answer versions 4 to 13:
 //
@@ -22,17 +28,13 @@ import "math"
 
 const apiKeyMetadata = 3
 
-// With a single broker there is not much shape to describe: we are the only
-// broker, and we are in charge of everything.
 const (
-	nodeID    int32 = 1        // our number in the cluster
-	clusterID       = "acklog" // the name of the cluster
+	clusterID = "acklog" // the name of the cluster
 
 	// noLeaderEpoch goes where a response has room for a partition's leader
 	// epoch. The leader epoch counts how often the leader of a partition has
-	// changed, and clients use it to notice a change they missed. With one
-	// broker the leader never changes, and we keep no such count: -1 means
-	// "not known".
+	// changed, and clients can use it to notice a change that they missed. We
+	// do not tell them: -1 means "not known".
 	noLeaderEpoch int32 = -1
 
 	// operationsNotReported goes where a response could list what the client
@@ -54,6 +56,26 @@ type topicAnswer struct {
 	name      string
 	id        topicID
 	topic     *topic // nil when there is an error and so nothing more to say
+}
+
+// whoLeads is what a Metadata response says about the brokers behind a
+// partition. Here that is the same for every partition of every topic, because
+// one broker leads for all of them, and all brokers have a copy of everything.
+type whoLeads struct {
+	leader   int32   // the broker that clients send messages to and read them from
+	replicas []int32 // the brokers that have a copy
+	inSync   []int32 // those whose copy is up to date, or nearly so
+	offline  []int32 // those that are down
+}
+
+// whoLeads returns what to say about the brokers. This broker leads, or it
+// would have passed the question on.
+func (s *Server) whoLeads() whoLeads {
+	up, inSync := s.storage.journal.brokers()
+	offline := slices.DeleteFunc(s.cluster.everyone(), func(id int32) bool {
+		return slices.Contains(up, id)
+	})
+	return whoLeads{leader: s.cluster.id, replicas: s.cluster.everyone(), inSync: inSync, offline: offline}
 }
 
 func (s *Server) handleMetadata(header requestHeader, r *reader) ([]byte, error) {
@@ -97,24 +119,30 @@ func (s *Server) handleMetadata(header requestHeader, r *reader) ([]byte, error)
 		answers = s.findTopics(version, wanted)
 	}
 
+	about := s.whoLeads()
+
 	w := newResponse(header)
 	w.int32(0) // throttle time: we never slow clients down
 
-	// The brokers in the cluster. There is one: us.
-	w.arrayLength(1)
-	us := s.addresses[s.cluster.id-1]
-	w.int32(nodeID)
-	w.string(us.host)
-	w.int32(us.port)
-	w.nullableString("") // rack (where in the data centre the broker sits): not set
-	w.noTaggedFields()
+	// All brokers, also those that are down. When the leader is gone, a client
+	// has to know where else it can ask. And the old leader has to stay in the
+	// list. Without it librdkafka puts away what it still had for that broker,
+	// and sometimes overlooks for a second who leads now.
+	w.arrayLength(len(s.addresses))
+	for i, address := range s.addresses {
+		w.int32(int32(i + 1))
+		w.string(address.host)
+		w.int32(address.port)
+		w.nullableString("") // rack (where in the data centre the broker sits): not set
+		w.noTaggedFields()
+	}
 
 	w.nullableString(clusterID)
-	w.int32(nodeID) // the controller, the broker that creates and deletes topics: us again
+	w.int32(about.leader) // the controller, which is the broker that creates topics
 
 	w.arrayLength(len(answers))
 	for _, answer := range answers {
-		writeTopicMetadata(w, version, answer)
+		writeTopicMetadata(w, version, answer, about)
 	}
 
 	if version >= 8 && version <= 10 {
@@ -171,7 +199,7 @@ func (s *Server) findTopics(version int16, wanted []wantedTopic) []topicAnswer {
 }
 
 // writeTopicMetadata describes one topic and each of its partitions.
-func writeTopicMetadata(w *writer, version int16, answer topicAnswer) {
+func writeTopicMetadata(w *writer, version int16, answer topicAnswer, about whoLeads) {
 	w.int16(answer.errorCode)
 	if version >= 12 {
 		w.nullableString(answer.name) // there is no name for an ID that no topic has
@@ -191,25 +219,14 @@ func writeTopicMetadata(w *writer, version int16, answer topicAnswer) {
 	for partition := range partitions {
 		w.int16(errorNone)
 		w.int32(int32(partition))
-
-		// The leader is the broker that clients must send this partition's
-		// messages to and read them from.
-		w.int32(nodeID)
+		w.int32(about.leader)
 		if version >= 7 {
 			w.int32(noLeaderEpoch)
 		}
-
-		// The replicas are all brokers that hold a copy of the partition.
-		w.arrayLength(1)
-		w.int32(nodeID)
-
-		// The in-sync replicas are those whose copy is up to date.
-		w.arrayLength(1)
-		w.int32(nodeID)
-
-		// Version 5 added the replicas that are currently down. None.
+		writeBrokers(w, about.replicas)
+		writeBrokers(w, about.inSync)
 		if version >= 5 {
-			w.arrayLength(0)
+			writeBrokers(w, about.offline)
 		}
 		w.noTaggedFields()
 	}
@@ -218,4 +235,11 @@ func writeTopicMetadata(w *writer, version int16, answer topicAnswer) {
 		w.int32(operationsNotReported) // what the client may do with the topic
 	}
 	w.noTaggedFields()
+}
+
+func writeBrokers(w *writer, ids []int32) {
+	w.arrayLength(len(ids))
+	for _, id := range ids {
+		w.int32(id)
+	}
 }

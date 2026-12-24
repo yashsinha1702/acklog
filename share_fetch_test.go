@@ -153,8 +153,8 @@ func decodeShareFetch(t testing.TB, response []byte) decodedShareFetch {
 			if message := r.string(); message != "" {
 				t.Errorf("partition %d has the acknowledgement error message %q, want none", p.index, message)
 			}
-			if leader, epoch := r.int32(), r.int32(); leader != nodeID || epoch != -1 {
-				t.Errorf("partition %d: leader %d at epoch %d, want us (%d) and no epoch (-1)", p.index, leader, epoch, nodeID)
+			if leader, epoch := r.int32(), r.int32(); leader != 1 || epoch != -1 {
+				t.Errorf("partition %d: leader %d at epoch %d, want us (1) and no epoch (-1)", p.index, leader, epoch)
 			}
 			r.skipTaggedFields()
 

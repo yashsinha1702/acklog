@@ -11,6 +11,7 @@ const (
 	errorNotLeader                   int16 = 6  // another broker leads this partition
 	errorMessageTooLarge             int16 = 10 // the batch is longer than the broker allows
 	errorOffsetMetadataTooLarge      int16 = 12 // the note attached to a committed offset is too long
+	errorCoordinatorLoadInProgress   int16 = 14 // the broker that can help is not ready yet; try again
 	errorNotCoordinator              int16 = 16 // another broker looks after this group
 	errorInvalidTopic                int16 = 17 // the topic name is not allowed
 	errorInvalidRequiredAcks         int16 = 21 // "acks" in a produce request is not 0, 1 or -1

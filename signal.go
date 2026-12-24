@@ -10,7 +10,7 @@ import "sync"
 // rebalance is decided, see groups.go. Consumers of a share group that found
 // nothing to take wait until a locked message comes free, see
 // share_sessions.go. And all of them stop waiting when the broker does not lead
-// any more, see journal.leads.
+// any more, see leader.go.
 //
 // The trick is a channel that is never sent on, only closed. Closing a channel
 // wakes up everyone who is waiting on it, all at the same moment. A closed
