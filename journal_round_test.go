@@ -584,3 +584,55 @@ func TestRoundsOfANewcomer(t *testing.T) {
 		t.Errorf("that the broker votes again was logged %d times, want once", got)
 	}
 }
+
+// A broker is too far behind, and gets a copy of everything up to change 70. The
+// newest term comes first, then the copy, and only then the leader hears of it.
+func TestRoundsOfABrokerThatGetsACopy(t *testing.T) {
+	h := newJournalByHand(t)
+	expect := func(when string, wantCopy bool) {
+		t.Helper()
+		if needsCopy, leader := h.isTooFarBehind(); needsCopy != wantCopy || leader != 2 {
+			t.Errorf("%s: it needs a copy: %t, and broker %d leads; want %t, and broker 2", when, needsCopy, leader, wantCopy)
+		}
+	}
+	h.round(from(2, 3, appendRequest{entries: wordsFrom(1, 3, "a", "b"), committed: 1}),
+		"writes down term 3 and vote -1",
+		"sync",
+		"to 2 in term 3: fits: true, I have 2",
+		"carries out a")
+	expect("at first", false)
+	h.round(from(2, 3, appendRequest{after: 50, afterTerm: 3, committed: 60}),
+		"to 2 in term 3: fits: false, I have 2")
+	expect("when something is missing", false)
+	h.round(from(2, 3, appendRequest{after: 50, afterTerm: 3, committed: 60, tooFarBehind: true}),
+		"to 2 in term 3: fits: false, I have 2")
+	expect("when the leader has forgotten it", true)
+
+	// Meanwhile somebody has begun term 5, and change 70 is from there.
+	h.did = nil
+	if err := h.startFrom(entry{number: 70, term: 5}, func() error { h.note("stores the copy"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"writes down term 5 and vote -1", `begins a new file with ""`, "stores the copy"}
+	if !slices.Equal(h.did, want) {
+		t.Errorf("the broker did %q, want %q", h.did, want)
+	}
+	h.noteProgress()
+	expect("with the copy", false)
+	if got := h.progress(); got != 70 {
+		t.Errorf("then it has carried out everything up to change %d, want 70", got)
+	}
+
+	// The old leader does not count any more, and the journal goes on.
+	h.round(from(2, 3, appendRequest{after: 2, afterTerm: 3, entries: wordsFrom(3, 3, "c"), committed: 3}),
+		"to 2 in term 5: fits: false, I have 0")
+	h.round(from(3, 5, appendRequest{after: 69, afterTerm: 5, entries: wordsFrom(70, 5, "x", "y"), committed: 71}),
+		"to 3 in term 5: fits: true, I have 70")
+	h.round(from(3, 5, appendRequest{after: 70, afterTerm: 5, entries: wordsFrom(71, 5, "y"), committed: 71}),
+		"sync",
+		"to 3 in term 5: fits: true, I have 71",
+		"carries out y")
+	if got, want := journalFileNames(t, h.files.dir)+": "+showAll(entriesIn(t, h.files.dir)), "71: y5"; got != want {
+		t.Errorf("the journal has %q, want %q", got, want)
+	}
+}

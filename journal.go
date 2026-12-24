@@ -123,11 +123,14 @@ type journal struct {
 	checkpointing   bool    // whether a checkpoint is being stored
 	oldest          int64   // the oldest change that is still in the files, as of the last checkpoint
 
+	needsCopy     bool          // whether this broker is too far behind
 	leaderChanged *signal       // announced when leading or leader changes
 	failed        chan struct{} // closed when something went wrong, see fail
 
 	// The files, the rules and the fields below belong to the goroutine in run.
-	// Nobody else uses them while it is running.
+	// It holds this lock while it does a round. Whoever holds it in between can
+	// use them, too, and whatever the changes are carried out on (see copy.go).
+	atWork  sync.Mutex
 	waiting []*pendingChange // the changes that are in the journal and do not count yet, in order
 
 	// What was true after the last round, for the log.
@@ -315,6 +318,9 @@ func (j *journal) run() {
 // kept this broker busy for a second, it must not think that the others were
 // silent for a second: their messages may just be waiting here.
 func (j *journal) round(messages []message, changes []*pendingChange, ticked, last bool) {
+	j.atWork.Lock()
+	defer j.atWork.Unlock()
+
 	if err := j.failure(); err != nil {
 		finishAll(changes, err)
 		return
@@ -351,10 +357,15 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked, la
 		j.waiting = nil
 		return
 	}
-	j.mu.Lock()
-	j.carriedOut = j.raft.carriedOut
-	j.mu.Unlock()
+	j.noteProgress()
 	j.forgetOldChanges()
+}
+
+// noteProgress notes how far this broker is, for those who want to know.
+func (j *journal) noteProgress() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.carriedOut, j.needsCopy = j.raft.carriedOut, j.raft.needsCopy
 }
 
 // work does what the rules want done now, in the order that they ask for. The
@@ -535,6 +546,14 @@ func (j *journal) ready() error {
 	return j.broken
 }
 
+// isTooFarBehind says whether this broker needs a copy (copy.go), and returns
+// the leader that can give it one, or nobody.
+func (j *journal) isTooFarBehind() (needsCopy bool, leader int32) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.needsCopy, j.leader
+}
+
 // progress returns the last change that this broker has carried out.
 func (j *journal) progress() int64 {
 	j.mu.Lock()
@@ -640,6 +659,25 @@ func (j *journal) checkpointIfLong() error {
 		j.checkpointing = false
 		j.oldest = oldest
 	}()
+	return nil
+}
+
+// startFrom puts a copy in the place of the journal: a copy of everything up to
+// this change. store puts its checkpoint on the disk. The caller holds atWork, and
+// calls noteProgress when everything else is in its place, too.
+//
+// All of this is on the disk before the leader hears of it.
+func (j *journal) startFrom(change entry, store func() error) error {
+	j.raft.startFrom(change)
+	if unsaved := j.raft.unsaved(); unsaved.newVote {
+		if err := j.vote.store(unsaved.term, unsaved.votedFor, unsaved.newcomer); err != nil {
+			return err
+		}
+	}
+	if err := j.files.startFrom(change, store); err != nil {
+		return err
+	}
+	j.raft.saved()
 	return nil
 }
 

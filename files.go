@@ -22,15 +22,21 @@ var syncFile = (*os.File).Sync
 // The new contents go into another file, which is then renamed. A rename
 // happens in one step.
 func replaceFile(path string, contents []byte, syncWrites bool) error {
-	unfinished := path + "~new"
-	if err := writeFile(unfinished, contents, syncWrites); err != nil {
+	if err := writeFile(unfinished(path), contents, syncWrites); err != nil {
 		return err
 	}
-	if err := os.Rename(unfinished, path); err != nil {
+	return finishFile(path, syncWrites)
+}
+
+// unfinished returns the name that a file has until it is whole.
+func unfinished(path string) string {
+	return path + "~new"
+}
+
+// finishFile gives a file its name.
+func finishFile(path string, syncWrites bool) error {
+	if err := os.Rename(unfinished(path), path); err != nil || !syncWrites {
 		return err
-	}
-	if !syncWrites {
-		return nil
 	}
 	return syncDir(filepath.Dir(path))
 }
@@ -68,12 +74,13 @@ func makeDir(dir string) error {
 	return syncDir(above)
 }
 
-// syncDir waits until the disk has recorded which files a folder holds.
+// syncDir waits until the disk has recorded which files a folder holds. Tests put
+// their own in its place.
 //
 // Saving a file's contents is not enough to survive a power cut. A new or
 // renamed file also has to be in the folder's own list of files, and that list
 // is written to the disk separately.
-func syncDir(dir string) error {
+var syncDir = func(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil // Windows does not offer this for folders
 	}

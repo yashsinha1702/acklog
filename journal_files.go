@@ -41,6 +41,19 @@ package main
 // It deletes the old file then, if there are no other brokers. If there are, it
 // keeps one old file. Another broker may be a little slower, and still need
 // something from there.
+//
+// # After a copy
+//
+// When a broker gets a copy (copy.go), its journal goes on after a change that it
+// has never seen. So there is a gap, and none of the old files is of any use. The
+// new one is made under another name first:
+//
+//	~journal-00000000000000007000~new
+//
+// It gets its real name when the disk has the checkpoint of the copy. If the
+// broker is stopped before that, it goes by the old checkpoint and the old files,
+// and this one is in nobody's way. If it is stopped after that, open finds the
+// file and gives it its name.
 
 import (
 	"bufio"
@@ -157,6 +170,43 @@ func (f *journalFiles) goOn(after int64, entries []entry) error {
 	return nil
 }
 
+// startFrom lets the journal go on after a copy of everything up to this change.
+// store puts the checkpoint of the copy on the disk, and with that everything is
+// decided. What is in the old files does not matter any more.
+func (f *journalFiles) startFrom(change entry, store func() error) error {
+	old, err := f.list()
+	if err != nil {
+		return err
+	}
+	path := f.pathOf(change.number + 1)
+	if err := writeFile(unfinished(path), nil, true); err != nil {
+		return err
+	}
+	if err := syncDir(f.dir); err != nil {
+		return err
+	}
+	if err := store(); err != nil {
+		return err
+	}
+	if err := finishFile(path, true); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	f.close()
+	f.file, f.first, f.size, f.unsafe = file, change.number+1, 0, false
+	f.last = entry{number: change.number, term: change.term}
+
+	for _, first := range old {
+		if err := os.Remove(f.pathOf(first)); err != nil {
+			log.Printf("deleting an old file of the journal: %v", err) // this does no harm
+		}
+	}
+	return nil
+}
+
 // deleteOld deletes the files that nobody needs any more, now that there is a
 // checkpoint after the change with the given number. It returns the first
 // change in the oldest file that is left.
@@ -194,13 +244,20 @@ func (f *journalFiles) close() {
 // remembered. The files stay as they are. It is cutOff that tidies up, when
 // everything else is fine too.
 func (f *journalFiles) open(checkpoint entry) ([]entry, error) {
+	path := f.pathOf(checkpoint.number + 1)
+	if !exists(path) && exists(unfinished(path)) {
+		// See "After a copy". The broker was stopped just before the end of it.
+		if err := finishFile(path, true); err != nil {
+			return nil, err
+		}
+	}
 	files, err := f.list()
 	if err != nil {
 		return nil, err
 	}
 	needed := slices.Index(files, checkpoint.number+1)
 	if needed == -1 {
-		return nil, fmt.Errorf("%s is missing: the file with the changes since the last checkpoint", f.pathOf(checkpoint.number+1))
+		return nil, fmt.Errorf("%s is missing: the file with the changes since the last checkpoint", path)
 	}
 
 	entries := f.readOld(files[:needed], checkpoint)

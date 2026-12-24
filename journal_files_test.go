@@ -564,6 +564,107 @@ func TestTheNextFile(t *testing.T) {
 	}
 }
 
+// ---- after a copy ----
+
+// The broker gets a copy of everything up to change 70. The journal goes on after
+// that, and everything in the old files is out of date, also what did not count
+// yet. If the broker is killed on the way, it is the checkpoint that says which
+// files are the right ones.
+func TestTheJournalGoesOnAfterACopy(t *testing.T) {
+	dir := t.TempDir()
+	writeJournalFile(t, dir, 1, bytesOf(wordsFrom(1, 1, "a", "b")))
+	writeJournalFile(t, dir, 3, bytesOf(wordsFrom(3, 1, "c", "d")))
+	before := entry{number: 2, term: 1}
+	f, _, err := openFiles(t, dir, before, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The checkpoint cannot be stored. So nothing has changed.
+	full := errors.New("the disk is full")
+	copied := entry{number: 70, term: 4, change: []byte("everything up to here")}
+	if err := f.startFrom(copied, func() error { return full }); err != full {
+		t.Errorf("the checkpoint cannot be stored, and the error is %v", err)
+	}
+	if err := f.add(wordsFrom(5, 2, "e")); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := journalFileNames(t, dir)+": "+showAll(entriesIn(t, dir)), "1 3: a1 b1 c1 d1 e2"; got != want {
+		t.Errorf("the checkpoint was not stored, and there is %q, want %q", got, want)
+	}
+
+	// This time it works. When the checkpoint is stored, everything that is
+	// needed is there, for a broker that is killed before that or after it.
+	var killed string
+	oldFile := f.file
+	if err := f.startFrom(copied, func() error { killed = copyFolder(t, dir); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oldFile.Stat(); err == nil {
+		t.Errorf("the old file is still open")
+	}
+	if f.first != 71 || f.last.number != 70 || f.last.term != 4 {
+		t.Errorf("the file begins with change %d, after change %d of term %d; want change 71, after change 70 of term 4", f.first, f.last.number, f.last.term)
+	}
+	for _, c := range []struct {
+		checkpoint entry
+		want       string // what comes after the checkpoint
+		wantFiles  string // when everything is tidied up
+	}{
+		{before, "c1 d1 e2", "1 3"},
+		{entry{number: 70, term: 4}, "", "3 71"}, // one old file is kept, and goes after the next checkpoint
+	} {
+		again := copyFolder(t, killed)
+		for range 2 { // the second start finds what the first one has tidied up
+			g, entries, err := openFiles(t, again, c.checkpoint, 1)
+			if err != nil {
+				t.Fatalf("killed in the middle, with the checkpoint after change %d: %v", c.checkpoint.number, err)
+			}
+			last := entries[len(entries)-1]
+			if got := showAll(g.after(entries, c.checkpoint.number)); got != c.want || last.number < c.checkpoint.number {
+				t.Errorf("killed in the middle, with the checkpoint after change %d: the journal goes on with %q, want %q", c.checkpoint.number, got, c.want)
+			}
+			if err := g.tidyUp(c.checkpoint.number); err != nil {
+				t.Fatal(err)
+			}
+			if got := journalFileNames(t, again); got != c.wantFiles {
+				t.Errorf("killed in the middle, with the checkpoint after change %d: the journal has the files %s, want %s", c.checkpoint.number, got, c.wantFiles)
+			}
+			if err := g.add([]entry{{number: last.number + 1, term: 9}}); err != nil {
+				t.Fatal(err)
+			}
+			c.want = strings.TrimSpace(c.want + " -9")
+		}
+	}
+
+	// It goes on in the new file, and the old ones are gone.
+	if err := f.add(wordsFrom(71, 4, "x", "y")); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := journalFileNames(t, dir)+": "+showAll(entriesIn(t, dir)), "71: x4 y4"; got != want {
+		t.Errorf("after the copy there is %q, want %q", got, want)
+	}
+	if err := f.goOn(71, wordsFrom(72, 4, "y")); err != nil {
+		t.Errorf("the next file: %v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*~new")); len(left) > 0 {
+		t.Errorf("something was left behind: %v", left)
+	}
+
+	// A file that was never finished does not take the place of one that was.
+	if err := os.WriteFile(unfinished(f.pathOf(72)), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, entries, err := openFiles(t, dir, entry{number: 71, term: 4}, 1); err != nil || showAll(entries[1:]) != "y4" {
+		t.Errorf("the journal goes on with %q (error %v), want %q", showAll(entries[1:]), err, "y4")
+	}
+}
+
+// after returns the changes that come after the one with this number.
+func (f *journalFiles) after(entries []entry, number int64) []entry {
+	return entries[number-entries[0].number+1:]
+}
+
 // ---- a game ----
 
 // This plays with the files of a journal like a broker does, and compares them
