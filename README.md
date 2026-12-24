@@ -46,9 +46,11 @@ number its batches, so that a batch it has to send twice is stored once.
 - If the leader dies, another broker takes over within a second or two, with
   everything that a client was told is stored. The old one can come back, and
   then it follows.
-- What is missing: clients do not find the leader by themselves yet. They have
-  to be told its address, and told again when another broker takes over. That
-  is the next step.
+- Clients find the leader by themselves. It is enough to give them the address
+  of any of the brokers. When the leader dies, they go on with the next one:
+  producers, consumer groups and share groups.
+- What is missing: a broker that was away for too long, or that has lost its
+  disk, cannot catch up. That is the next step.
 
 "How several brokers agree" explains how it works and how it is tested, "Run
 it" shows how to start three brokers, and the plan at the end has the other
@@ -76,7 +78,7 @@ It answers seventeen requests:
 | `ShareFetch` | 1 | to be handed messages as a member of a share group, and to say what became of the ones it had |
 | `ShareAcknowledge` | 1 | to say what became of its messages without asking for more, and to close its share session |
 
-Real clients, used without changes (checked 24 Dec 2026, with a single broker):
+Real clients, used without changes (checked 24 Dec 2026):
 
 | Client | Version | Topics | Send messages | Read messages | Read as a group | Sent twice, stored once |
 |---|---|---|---|---|---|---|
@@ -93,6 +95,9 @@ would be by Kafka.
 kafka-python and librdkafka pick the newest `Metadata` version by themselves
 and are told every topic's ID. kafkajs stops at version 6, which has no IDs.
 
+All three also work with three brokers, and carry on when the leader is killed.
+"How clients find the leader" has the details.
+
 Of the three, only librdkafka has a consumer for share groups, as a preview.
 With acklog it joins a group, gets its messages, acknowledges them, commits
 and closes. What share groups cannot do here yet is under "Not supported
@@ -100,9 +105,7 @@ yet" below.
 
 Not supported yet. These are refused with an error, not quietly ignored:
 
-- choosing how many copies of a partition there are, and which broker holds
-  them: several brokers each have a copy of everything, and a topic can only be
-  created with the replication factor 1 or with "you choose"
+- choosing which brokers hold a partition
 - topic configs, such as how long messages are kept
 - more than 1000 partitions in one topic
 - passwords and encryption: whoever can reach the port can read and write
@@ -153,9 +156,15 @@ Where it behaves differently from Kafka:
 - A client that asks what it is allowed to do with a topic or with the
   cluster is told "not reported". The broker has no such rules. Kafka without
   such rules answers with every operation there is.
-- One broker leads for everything. In Kafka every partition has a leader of its
-  own, so the brokers share the work. Here the others only keep copies, and
-  three brokers are not faster than one.
+- One broker leads for everything, and looks after all groups. In Kafka every
+  partition has a leader of its own, so the brokers share the work. Here the
+  others only keep copies, and three brokers are not faster than one.
+- Every broker has a copy of everything. A topic can be created with a smaller
+  replication factor than there are brokers, and gets more copies than it asked
+  for.
+- When nobody leads, a broker that is asked for the leader waits up to 3 seconds
+  for the next one, and then it hangs up. Kafka says right away that there is
+  none, and the client has to ask again.
 - With several brokers a batch can have a megabyte, which is Kafka's limit too,
   unless it is set up otherwise. A single broker takes 16 megabytes.
 - The leader epoch of a partition, a count of how often its leader changed,
@@ -169,11 +178,10 @@ Where it behaves differently from Kafka:
   Kafka spreads the partitions over the members, so that each one is read by
   as few members as it takes to give every member something. A message then
   waits for the members of its own partition, even while others are free.
-- The members of a share group are forgotten in a restart, like those of a
-  consumer group. A share consumer that comes back is told "unknown member"
-  and joins again. Kafka keeps its groups across restarts, and answers "no
-  such group" for one it does not have; clients give up for good on that
-  answer, so it is not used here.
+- The members of a group are forgotten in a restart, and when another broker
+  begins to lead. They are told "unknown member" and join again. Kafka keeps
+  its groups. For a share group that it does not have, it answers "no such
+  group". Clients give up for good on that answer, so it is not used here.
 - A group's name is taken by one kind of group only while it has members of
   that kind. In Kafka it stays taken until the group is deleted.
 - A share group asks for a heartbeat every 5 seconds and removes a member
@@ -315,7 +323,8 @@ What the broker promises:
   cut off, with everything after it.
 - **If the disk fails while the broker runs, it stores nothing more.** Clients
   get an error for every change until the broker is started again. What was
-  stored before can still be read.
+  stored before can still be read. If there are other brokers, the one with the
+  bad disk stops, so that its clients go to the others.
 
 `compat/power_cut.py` checks these promises from the outside, for a single
 broker. It records every system call while real clients work with it. Then it
@@ -462,8 +471,9 @@ partition and would have to hand most of them back a moment later.
 
 The list of members is kept in memory only. After a restart of the broker
 the consumers find that it has forgotten them, and they join again by
-themselves. The committed offsets go through the journal like messages do: a
-commit is confirmed when the disk has it, and it is there after a restart.
+themselves. It is the same when another broker begins to lead. The committed
+offsets go through the journal like messages do: a commit is confirmed when the
+disk has it, and it is there after a restart, and with the next leader.
 
 A message can be read twice. If a consumer reads it and loses the partition
 before it has committed, the next owner reads it again. Kafka's consumer
@@ -722,27 +732,111 @@ is no leader, or it changes again and again. Without the second one there is a
 leader in 42 of the 64 that goes on for ever, and nothing that it adds counts.
 With both rules, all 64 are fine.
 
+### How clients find the leader
+
+A client is given the address of one broker or more, and it does not matter
+which. It asks the first one that it can reach. A broker that does not lead
+passes the question on, and gives the client the leader's own answer:
+
+```
+client                  broker 1                broker 2 (leads)
+   | -- "who leads?" ----> | -- "who leads?" ----> |
+   | <--- "broker 2" ----- | <--- "broker 2" ----- |
+   | -- messages --------------------------------> |
+```
+
+Four requests can go to any broker: `Metadata`, `FindCoordinator`,
+`CreateTopics` and `InitProducerId`. Everything else is for the leader. The
+other brokers refuse it with the errors that Kafka has for that ("not the leader
+of this partition", "not the coordinator of this group"), and every Kafka client
+knows what to do then: ask again who leads.
+
+When the leader dies, its clients lose their connections, and ask another
+broker. For a second or two nobody leads. The broker keeps the question until
+somebody does, and passes it on then. If the leader is only cut off from the
+other brokers, it finds out within a second that it is alone, stops leading, and
+hangs up on its clients. To them it looks as if it had died.
+
+The next leader knows everything that is stored: topics, messages, committed
+offsets, what share groups have done, and which batches a producer has sent. So
+a batch that is sent again to the new leader is still stored only once. What it
+does not know is who the members of the groups are. They are told so, and join
+again.
+
+Three things about this I only found out by trying it with real clients:
+
+- **A broker keeps the question until there is a leader.** It could also say that
+  nobody leads right now. But then every client decides for itself when to ask
+  again, and that is mostly later than it has to be. In 50 kills, librdkafka's
+  producer had to wait for 1.0 to 2.5 seconds, half of the times for less than
+  1.4. When the brokers answered at once, it was 1.9 to 2.0 seconds, every time.
+- **A broker that is down stays in the list that clients get.** I had left it out
+  at first. But then librdkafka puts away what it still had for that broker, and
+  can overlook who leads now, until it asks again a second later. That took away
+  most of what the first point gains.
+- **A broker that finds no leader for 3 seconds hangs up.** At first it said that
+  nobody leads. Then the leader was cut off from the other two, which chose a new
+  one, and all clients stood still for as long as that lasted: they went on
+  asking the broker that they knew. When it hangs up, they try another one.
+
+`compat/failover_librdkafka.py`, `failover_kafka_python.py` and `failover.mjs`
+check all of this with the three clients. Each starts three brokers of its own.
+While the clients work, it kills the leader several times, and several times it
+cuts it off from the other two, so that only clients can still reach it. This is
+how long they had to wait:
+
+| | Producer | Consumer group | Share group |
+|---|---|---|---|
+| librdkafka 2.16.0, 12 kills | 1.2 to 1.9 s | 3.0 to 6.5 s | 1.2 to 2.1 s |
+| cut off 8 times | 2.9 to 3.3 s | 3.2 to 7.0 s | 1.5 to 3.5 s |
+| kafka-python 3.0.13, 5 kills | 1.5 to 2.3 s | 3.0 to 3.1 s | |
+| cut off 3 times | 2.6 to 4.2 s | 3.1 to 5.6 s | |
+| kafkajs 2.2.4, 5 kills | 1.4 to 1.9 s | 2.6 to 3.9 s | |
+| cut off 3 times | 2.2 to 3.3 s | 3.2 to 3.6 s | |
+
+Every message that a client was told is stored was there in the end, once and in
+order. The consumer groups read all of them, some more than once. No message
+that a share group had finished came again.
+
+Consumer groups wait longest. The next leader does not know their members, and
+gives them 3 seconds to join again. Sometimes librdkafka also takes 2 seconds
+until it does: it tries with its old name first, and waits before it asks for a
+new one.
+
+In two cases it takes longer, and both are up to the client:
+
+- **The next leader was down itself a moment ago.** Clients wait before they try
+  to connect to such a broker again, and longer every time. librdkafka waits for
+  up to 10 seconds, unless `reconnect.backoff.max.ms` says otherwise. (In the
+  check it is half a second.)
+- **A kafkajs consumer whose leader stays dead.** It goes on asking the dead
+  broker about its group, until it has failed often enough to start again. As
+  kafkajs comes out of the box, that took 55 seconds. In that time it read the
+  new messages in bursts, with pauses of 4 to 17 seconds. With a
+  `maxWaitTimeInMs` of 500 it took 27 seconds. (In the check the dead broker is
+  back after 5 seconds, and says that it is the wrong one.)
+
 ### When something breaks
 
 | What happens | What comes of it |
 |---|---|
 | A broker dies that does not lead | Clients notice nothing. When it is back, it gets what it has missed. |
-| The leader dies | One to two seconds later another broker leads. Everything that a client was told is stored is there. |
-| The leader is cut off from the others | After a second it stops leading. Whoever still waits for an answer from it is told that it does not lead any more. Nobody can say yet whether that message is stored, so the client has to send it again, to the new leader. |
-| Two of three are gone | Nothing new can be stored until one of them is back. What is there can still be read. |
+| The leader dies | One to two seconds later another broker leads, and clients go there. Everything that a client was told is stored is there. |
+| The leader is cut off from the others | After a second it stops leading, and hangs up on whoever still waits for an answer. Nobody can say yet whether that message is stored, so the client sends it again, to the new leader. |
+| Two of three are gone | Nobody leads, so nothing can be stored or read until one of them is back. Clients keep trying, and go on by themselves then. |
 | The power goes out, for one broker or for all | Every broker goes on with what its disk has. That is everything that it has promised to the others, so nothing is missing that counts. |
-| The disk of a broker fails | It stores nothing more, and says nothing more to the others. To them it looks as if it had died. |
+| The disk of a broker fails | It stops. To the others it is a broker that has died. |
 
 The brokers talk to each other on the port that the clients use. Each of them
 opens one connection to every other one, says who it is, and then only sends.
 What the other one has to say comes on the connection that the other one has
-opened. The top of `broker_messages.go` has the format. It does not matter much
-if a message gets lost: a tenth of a second later there is a new one.
+opened. All that comes back on this one is a single byte now and then: your
+messages arrive. If that stops, the broker makes a new connection. The top of
+`broker_messages.go` has the format. It does not matter much if a message gets
+lost: a tenth of a second later there is a new one.
 
 What is not there yet, and what to look out for:
 
-- **Clients do not find the leader by themselves.** That is the next step. The
-  other brokers let clients read, and refuse whatever would have to be stored.
 - **A broker that was away for too long cannot catch up.** The others keep the
   journal back to the checkpoint before the last one, on the disk and in memory.
   That is 64 MB of changes or more (`-journal-size`). A broker that needs
@@ -750,6 +844,8 @@ What is not there yet, and what to look out for:
 - **A broker must not come back with an empty folder.** It would have forgotten
   what it has promised to the others, and could help somebody to lead who does
   not have everything that counts.
+- **Consumer groups pause for longer than everyone else.** The next leader does
+  not know their members, and gives them 3 seconds to join again.
 - **The number of brokers is fixed.** Every folder remembers whose it is, and
   how many brokers there are. So the folder of a single broker cannot become
   one of three.
@@ -798,22 +894,37 @@ The rest does have a network, a disk and a clock (`journal.go`,
    first the disk has it, then the others are told.
 6. **Several brokers in one program.** They talk over real connections. The
    test cuts some of them off, loses one in five messages, stops brokers and
-   starts them again, and lets a disk fail.
+   starts them again, and lets a disk fail. It asks every broker for everything
+   that a client can ask for: while one of them leads, while nobody does, and at
+   the moment when the leader dies (`leader_test.go`).
 7. **Brokers that are killed.** Three brokers run as programs of their own.
    While clients send messages to them, they are killed, and frozen for a
    while, so that an old leader wakes up when there is a new one. The power goes
    out, for one of them or for all at the same moment: whatever a disk had not
-   confirmed by then is gone, or it is garbage. In the end all three need to
-   have the same messages, and every message that a client was told is stored
-   has to be there, once, where the client was told. No reader may ever have
-   seen anything else in its place. Every run of the tests does that for six
-   seconds. In a run of nine minutes the leader changed 513 times, and 162,564
-   messages were stored. None got lost, and none was there twice.
+   confirmed by then is gone, or it is garbage. The clients ask any of the
+   brokers who leads now. In the end all three brokers need to have the same
+   messages, and every message that a client was told is stored has to be there,
+   once, where the client was told. No reader may ever have seen anything else
+   in its place. Every run of the tests does that for six seconds. In a run of
+   nine minutes the leader changed 543 times, and 167,136 messages were stored.
+   None got lost, and none was there twice.
+8. **Real clients** (`compat/failover_*`), see "How clients find the leader".
 
-Would these notice a mistake? I broke the code of the last step on purpose, in
-178 places, one at a time. 43 of them went unnoticed at first. Now there are
-tests for those, or the code turned out not to be needed and is gone. (One is
-left that makes no difference.)
+The last ones found a mistake that all the others had missed. The leader was cut
+off, and when it was back, the next leader was cut off. Then the two that were
+left did not agree on a leader for as long as that took. A connection between
+them was from the time before the first cut, and nothing got through on it any
+more. The broker at one end did not notice. It heard from the other one all the
+time, but on the other one's connection, which was newer. That is why brokers now
+confirm what arrives, on the connection on which it has arrived. There is a test
+for it with brokers in one program, too.
+
+Would these notice a mistake? I broke the code of the last two steps on purpose,
+in 292 places, one at a time. 56 of them went unnoticed at first. Now there are
+tests for those, or the code turned out not to be needed and is gone. Three are
+left. Two of them make no difference. With the third one, a consumer may hear a
+little later that the leader is gone, but only if that happens in the very
+microsecond in which it begins to wait.
 
 What all this does not say: how it goes on three computers. In all of these
 tests the brokers were on one, so the network between them was as good as the
@@ -891,7 +1002,9 @@ because they work at the same time. What is still missing is a real network
 between the brokers.
 
 And when the leader dies? I killed it 40 times. The next message could be stored
-0.9 to 1.7 seconds later, half of the times within 1.2 seconds.
+0.9 to 1.7 seconds later, half of the times within 1.2 seconds. Real clients
+need a little longer to find the next leader. "How clients find the leader" has
+the numbers.
 
 **Reading.** One consumer that asks for 1 MB at a time gets about 3,900,000
 messages a second, 450 MB a second. The journal has no part in reading.
@@ -985,17 +1098,25 @@ go build -o acklog .
 ```
 
 Their data goes into the folders `data1`, `data2` and `data3`. After a second or
-two each of them says who leads, for example `broker 2 leads (term 1)`. For now
-clients have to talk to that one, so here it is the second address in the list:
+two each of them says who leads, for example `broker 2 leads (term 1)`. Clients
+can be given the address of any broker, or better all of them, in case one is
+down when the client starts:
 
 ```
-node compat/send.mjs orders "is anybody there?" localhost:9093
-python compat/watch.py orders localhost:9093
+node compat/send.mjs orders "is anybody there?" localhost:9094                 # fourth terminal
+python compat/watch.py orders localhost:9092,localhost:9093,localhost:9094     # fifth terminal: prints it, and waits for more
 ```
 
-Now stop the leader, and the other two choose a new one. Watch the topic there,
-and the message is still there. (`send.mjs` and `watch.py` need what is installed
-below.)
+Now stop the leader while `watch.py` is waiting, and send another message to one
+of the others. `watch.py` has found the next leader, and prints it. (`send.mjs`
+and `watch.py` need what is installed below.)
+
+There is a program that does the same in one terminal. It starts three brokers,
+and kills the leader when you type `kill`:
+
+```
+python compat/three_brokers.py ./acklog
+```
 
 ### Real clients
 
@@ -1011,6 +1132,7 @@ node connect.mjs      # the handshake; add --debug to see the request and the re
 node topics.mjs       # create a topic and read it back
 node produce.mjs      # send messages and check their offsets
 node groups.mjs       # consumers in a group: join, rebalance, leave, carry on
+node failover.mjs ../acklog         # starts three brokers, and kills the leader again and again (see below)
 node send.mjs <topic> <message>     # send one message
 ```
 
@@ -1029,6 +1151,8 @@ python share_join_librdkafka.py      # a share consumer gets into a share group 
 python share_queue_librdkafka.py     # share consumers take messages, commit and close: each message once, and again if it is not finished
 python share_restart_librdkafka.py ../acklog     # kills the broker again and again while share consumers work (see below)
 python power_cut.py ../acklog        # cuts the power of a broker at many moments, on paper (see below)
+python failover_librdkafka.py ../acklog       # starts three brokers, and kills the leader again and again (see below)
+python failover_kafka_python.py ../acklog
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>-<ID>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
@@ -1045,8 +1169,8 @@ python share_queue_librdkafka.py 127.0.0.1:9092 3
 ```
 
 `share_restart_librdkafka.py` kills the broker the hard way, so it starts one
-of its own, with a data folder that it deletes at the end. Build the program
-first, with `go build -o acklog .`
+of its own, with a data folder that it deletes at the end. The `failover` checks
+start three. Build the program first, with `go build -o acklog .`
 
 `power_cut.py` starts its own brokers too, and needs Linux and `strace`. More
 power cuts, other moments, and a broker that does not wait for the disk:
@@ -1067,13 +1191,16 @@ python retry_kafka_python.py
 node retry.mjs
 ```
 
-`retry.mjs` runs the proxy with the command `python3`; set the environment
-variable `PYTHON` to use another one.
+`retry.mjs` and `failover.mjs` need Python too, for the proxy and for the
+brokers. They run it with the command `python3`; set the environment variable
+`PYTHON` to use another one.
 
 `-advertise` is also what a broker in a container needs, where the address
 it listens on is not the one its clients can reach. While the broker runs
 with it, the other checks only reach the broker when something is listening
-at that address; `python lossy_proxy.py` will do.
+at that address; `python lossy_proxy.py` will do. With `-brokers` it takes a
+list: an address for every broker, in the same order, and the same list for all
+of them. The brokers themselves go on using the addresses in `-brokers`.
 
 To watch a message travel from one client to another, use three terminals:
 the broker in the first, then
@@ -1094,9 +1221,10 @@ it.
 |---|---|
 | `main.go` | reads the flags (`-addr`, `-advertise`, `-brokers`, `-data`, `-fsync`, `-group-delay`, `-id`, `-journal-size`, `-lock-time`) and starts the server |
 | `server.go` | accepts connections, reads one request at a time, sends the response, says when a connection has ended, and takes in what other brokers have to say |
+| `leader.go` | how clients find the broker that leads: which requests any broker takes, and passing them on to the leader |
 | `wire.go` | turns bytes into numbers and strings, and back, in both of Kafka's formats, the old one and the newer "flexible" one |
 | `api_versions.go` | the `ApiVersions` request and its response |
-| `metadata.go` | the `Metadata` request: which brokers and topics exist, and the topics' IDs |
+| `metadata.go` | the `Metadata` request: which brokers and topics exist, who leads, and the topics' IDs |
 | `create_topics.go` | the `CreateTopics` request |
 | `produce.go` | the `Produce` request: storing the messages a client sends |
 | `fetch.go` | the `Fetch` request: handing messages to a consumer, or waiting for some to arrive |
@@ -1121,9 +1249,9 @@ it.
 | `checkpoint.go` | how everything stands after a certain change, so that the journal does not grow for ever |
 | `files.go` | replacing a file in one go, and making sure that the disk has a file or a folder |
 | `raft.go` | the rules by which several brokers agree on one journal: who leads, and which changes count |
-| `cluster.go` | the list of brokers, and the way to each of the others |
+| `cluster.go` | the list of brokers with their addresses, and the way to each of the others |
 | `broker_messages.go` | what the brokers say to each other, as bytes |
-| `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, group members waiting for a rebalance, share consumers waiting for a message to come free |
+| `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, group members waiting for a rebalance, share consumers waiting for a message to come free, clients waiting for a leader |
 | `topics.go` | the topics the broker keeps, adding batches to their partitions, and the rules for topic names |
 | `topic_id.go` | the permanent ID of a topic: making one up, and writing it as text |
 | `log.go` | the file behind one partition: adding batches, reading them back from an offset on or for a run of offsets, and checking the file at startup |
@@ -1134,7 +1262,7 @@ it.
 | `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
 | `raft_test.go`, `raft_game_test.go`, `raft_every_test.go` | the tests for `raft.go`: a small story for every rule, random games, and every situation that three brokers can get into |
-| `journal_round_test.go`, `cluster_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, and brokers that are killed |
+| `journal_round_test.go`, `cluster_test.go`, `leader_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, how clients find the leader, and brokers that are killed |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
 | `compat/` | scripts that run real clients against the broker |
 
@@ -1151,12 +1279,14 @@ The broker uses only Go's standard library.
    client's name. The api key and the version also say which of Kafka's two
    formats the rest is in: the old one, or the newer and more compact one
    that Kafka calls flexible. The top of `wire.go` shows both side by side.
-4. The api key picks the handler, for example `handleMetadata`. The handler
+4. If another broker leads, some requests are passed on to that one, and its
+   answer is the answer (`leader.go`).
+5. The api key picks the handler, for example `handleMetadata`. The handler
    reads the rest of the request and builds the response, starting with the
    same correlation ID, so the client can match the answer to its question.
    If the request changes something, the handler hands the change to the
    journal and waits until it has been carried out.
-5. `writeFrame` sends the response back with its length in front, and the
+6. `writeFrame` sends the response back with its length in front, and the
    loop waits for the next request.
 
 ## Plan
@@ -1193,7 +1323,7 @@ from the same journal:
 - [x] the rules of Raft on their own, without network, disk or clock: who
       leads, and which changes count
 - [x] three brokers that choose a leader and copy the journal
-- [ ] clients find the leader, and carry on when it is killed
+- [x] clients find the leader, and carry on when it is killed
 - [ ] a broker that was away, or that has lost its disk, catches up
 - [ ] trying to break it: killed brokers, cut networks, slow disks, and how
       fast three brokers are
