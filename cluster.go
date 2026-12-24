@@ -1,0 +1,286 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// cluster is the list of brokers that keep the same journal, and the way to
+// each of the others.
+//
+// All of them are started with the same list of addresses. A broker's ID is
+// its place in that list, counted from 1.
+type cluster struct {
+	id       int32
+	links    []*link       // to the others, in the order of the list
+	tickTime time.Duration // how long a tick is; the same for all brokers
+
+	stop    context.CancelFunc
+	running sync.WaitGroup // counts the goroutines of the links
+}
+
+// alone returns the cluster of a broker that has no others.
+func alone() *cluster {
+	return &cluster{id: 1, tickTime: tickTime}
+}
+
+// newCluster returns the cluster with brokers at these addresses.
+func newCluster(id int, addresses []string, tickTime time.Duration) (*cluster, error) {
+	if id < 1 || id > len(addresses) {
+		return nil, fmt.Errorf("there are %d brokers, so the ID is a number from 1 to %d, and it is %d", len(addresses), len(addresses), id)
+	}
+	c := &cluster{id: int32(id), tickTime: tickTime}
+	seen := make(map[string]bool)
+	for i, address := range addresses {
+		if host, port, err := net.SplitHostPort(address); err != nil || host == "" || port == "" {
+			return nil, fmt.Errorf("broker %d has the address %q, and an address looks like localhost:9092", i+1, address)
+		}
+		if seen[address] {
+			return nil, fmt.Errorf("two brokers have the address %s", address)
+		}
+		seen[address] = true
+		if i+1 != id {
+			c.links = append(c.links, newLink(hello{from: c.id, to: int32(i + 1), brokers: int32(len(addresses))}, address, tickTime))
+		}
+	}
+	return c, nil
+}
+
+// size returns how many brokers there are.
+func (c *cluster) size() int32 {
+	return int32(len(c.links)) + 1
+}
+
+// others returns the IDs of the other brokers.
+func (c *cluster) others() []int32 {
+	var others []int32
+	for _, l := range c.links {
+		others = append(others, l.hello.to)
+	}
+	return others
+}
+
+// maxBatch returns how long a batch of messages can be.
+func (c *cluster) maxBatch() int {
+	if len(c.links) == 0 {
+		return maxRequestSize
+	}
+	return maxCopiedBatch
+}
+
+// link returns the way to another broker, or nil if there is no such broker.
+func (c *cluster) link(id int32) *link {
+	for _, l := range c.links {
+		if l.hello.to == id {
+			return l
+		}
+	}
+	return nil
+}
+
+// start begins to send what the links are given.
+func (c *cluster) start() {
+	var ctx context.Context
+	ctx, c.stop = context.WithCancel(context.Background())
+	for _, l := range c.links {
+		c.running.Add(1)
+		go func() {
+			defer c.running.Done()
+			l.run(ctx)
+		}()
+	}
+}
+
+func (c *cluster) close() {
+	if c.stop != nil {
+		c.stop()
+	}
+	c.running.Wait()
+}
+
+// send hands a message to the link that it is for, and returns at once.
+func (c *cluster) send(m message) {
+	c.link(m.to).send(m)
+}
+
+// welcome checks who it is that says hello, and returns the link to that broker.
+func (c *cluster) welcome(h hello) (*link, error) {
+	l := c.link(h.from)
+	if h.to != c.id || h.brokers != c.size() || l == nil {
+		return nil, fmt.Errorf("this is broker %d of %d, and somebody says that it is broker %d of %d and wants to talk to broker %d: all brokers need the same list, in the same order",
+			c.id, c.size(), h.from, h.brokers, h.to)
+	}
+	return l, nil
+}
+
+const (
+	// tickTime is how long a tick of the clock is in raft.go. The leader gives
+	// a sign of life at every tick, and after 10 to 19 ticks without one the
+	// others look for a new leader.
+	tickTime = 100 * time.Millisecond
+
+	// maxCopiedBatch is how long a batch of messages can be if it has to be
+	// copied to other brokers. A longer one could keep a slow network busy for
+	// so long that the others think the leader is gone. Kafka has the same
+	// limit, unless it is told otherwise.
+	maxCopiedBatch = 1024*1024 + 12
+
+	// outboxSize is how many messages can wait to be sent to one broker. In a
+	// normal moment it is one or none.
+	outboxSize = 16
+
+	// These are in ticks. sendTicks is how long it may take to connect to
+	// another broker, or to send it one message. retryTicks is how long a link
+	// waits before it tries to connect again. And quietTicks is how long the
+	// other broker may be silent before a link gives up its connection, and
+	// makes a new one (see link).
+	sendTicks  = 10
+	retryTicks = 3
+	quietTicks = 20
+)
+
+// link is the way to one other broker: a connection on which this broker sends
+// its messages. What the other one has to say comes on a connection of its own.
+//
+// Messages can get lost here, and the rules are made for that (raft.go). If the
+// other broker cannot be reached, what is for it is thrown away. There would be
+// no point in keeping it: with the next tick there is something newer to say.
+//
+// Two followers have nothing to say to each other for days. When the leader
+// dies, they need each other at once. So a link has to know what its connection
+// is still good for. There are two ways to lose it:
+//
+//   - The other broker was stopped, or killed. Then the connection ends, and the
+//     link waits for that (see connect).
+//   - A network cable was pulled out. Then the connection just goes quiet, and
+//     when the cable is back, it can take a minute until something gets through
+//     again. So a link does not trust an old connection to a broker that it has
+//     not heard from for a while.
+type link struct {
+	hello    hello
+	address  string
+	tickTime time.Duration
+	outbox   chan message
+	heard    atomic.Int64 // when something came from the other broker, in nanoseconds since 1970
+
+	dial func(ctx context.Context, address string) (net.Conn, error) // tests put their own in its place
+
+	// The fields below belong to the goroutine in run.
+	conn      net.Conn      // nil when there is no connection
+	ended     chan struct{} // closed when the other broker has ended the connection
+	since     time.Time     // when the connection was made, or when it was last tried
+	reachable bool          // whether the last try was a success
+	tried     bool          // whether there was one
+}
+
+func newLink(h hello, address string, tickTime time.Duration) *link {
+	dialer := &net.Dialer{Timeout: sendTicks * tickTime}
+	return &link{
+		hello:    h,
+		address:  address,
+		tickTime: tickTime,
+		outbox:   make(chan message, outboxSize),
+		dial: func(ctx context.Context, address string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp", address)
+		},
+	}
+}
+
+// send puts a message into the outbox. If that is full, the message is lost.
+func (l *link) send(m message) {
+	select {
+	case l.outbox <- m:
+	default:
+	}
+}
+
+// hears is called when something came from the other broker.
+func (l *link) hears() {
+	l.heard.Store(time.Now().UnixNano())
+}
+
+// run sends the messages in the outbox, one after another.
+func (l *link) run(ctx context.Context) {
+	for {
+		select {
+		case m := <-l.outbox:
+			l.deliver(ctx, m)
+		case <-ctx.Done():
+			l.hangUp()
+			return
+		}
+	}
+}
+
+// deliver sends a message, if the other broker can be reached.
+func (l *link) deliver(ctx context.Context, m message) {
+	if l.conn != nil && l.isUseless() {
+		l.hangUp()
+	}
+	if l.conn == nil && !l.connect(ctx) {
+		return
+	}
+	l.conn.SetWriteDeadline(time.Now().Add(sendTicks * l.tickTime))
+	if _, err := l.conn.Write(messageFrame(m)); err != nil {
+		l.hangUp()
+	}
+}
+
+// isUseless says whether nothing is going to get through on this connection.
+func (l *link) isUseless() bool {
+	select {
+	case <-l.ended:
+		return true
+	default:
+	}
+	quiet := quietTicks * l.tickTime
+	return time.Since(l.since) > quiet && time.Since(time.Unix(0, l.heard.Load())) > quiet
+}
+
+// connect connects to the other broker and says hello. It returns whether there
+// is a connection now.
+func (l *link) connect(ctx context.Context) bool {
+	if time.Since(l.since) < retryTicks*l.tickTime {
+		return false
+	}
+	conn, err := l.dial(ctx, l.address)
+	if err == nil {
+		conn.SetWriteDeadline(time.Now().Add(sendTicks * l.tickTime))
+		if err = writeFrame(conn, l.hello.bytes()); err == nil {
+			ended := make(chan struct{})
+			go func() {
+				io.Copy(io.Discard, conn) // nothing comes here, so this just waits for the end
+				close(ended)
+			}()
+			l.conn, l.ended = conn, ended
+		} else {
+			conn.Close()
+		}
+	}
+	l.since = time.Now()
+
+	// One line in the log is enough, until something changes.
+	reachable := err == nil
+	if reachable != l.reachable || !l.tried {
+		if reachable {
+			log.Printf("connected to broker %d at %s", l.hello.to, l.address)
+		} else if ctx.Err() == nil {
+			log.Printf("broker %d cannot be reached: %v", l.hello.to, err)
+		}
+	}
+	l.reachable, l.tried = reachable, true
+	return reachable
+}
+
+func (l *link) hangUp() {
+	if l.conn != nil {
+		l.conn.Close()
+		l.conn = nil
+	}
+}
