@@ -183,7 +183,7 @@ func TestTheBrokerGivesUpOnAMessageAcrossRestarts(t *testing.T) {
 	ts.fill(ts.partition("orders", 0), 2)
 
 	for deliveries := int16(1); deliveries <= maxDeliveries; deliveries++ {
-		if lines.Len() > 0 {
+		if lines.String() != "" {
 			t.Fatalf("before hand-out %d the broker logged %q", deliveries, lines)
 		}
 		ts.expectHandedOut("g", "a", ts.partition("orders", 0), 1, lockedRange{first: 0, last: 0, deliveries: deliveries})

@@ -180,7 +180,7 @@ func TestOtherThingsInTheDataFolderAreIgnored(t *testing.T) {
 
 	lines := captureLog(t)
 	topics := openStore(t, dir)
-	if lines.Len() > 0 {
+	if lines.String() != "" {
 		t.Errorf("the broker logged %q, want nothing", lines)
 	}
 	if len(topics.all()) != 0 {

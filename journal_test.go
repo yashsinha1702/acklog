@@ -181,12 +181,31 @@ func entryOf(change string) []byte {
 	return appendEntry(nil, []byte(change), crc32.Checksum([]byte(change), crc32c))
 }
 
+// logLines is what the broker has logged. A test can look at it while the broker
+// goes on.
+type logLines struct {
+	mu    sync.Mutex
+	lines bytes.Buffer
+}
+
+func (l *logLines) Write(line []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lines.Write(line)
+}
+
+func (l *logLines) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lines.String()
+}
+
 // captureLog collects what the broker logs, until the test ends.
-func captureLog(t *testing.T) *bytes.Buffer {
-	var lines bytes.Buffer
-	log.SetOutput(&lines)
+func captureLog(t *testing.T) *logLines {
+	lines := &logLines{}
+	log.SetOutput(lines)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	return &lines
+	return lines
 }
 
 // copyFolder copies a folder as it is now, for a test that wants to see what a
