@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"math/rand/v2"
 	"net"
@@ -38,6 +39,7 @@ type testCluster struct {
 	mu      sync.Mutex
 	blocked map[route]bool // on these routes every message gets lost
 	lossy   int            // and of all others, this many percent
+	forGood bool           // a connection that has lost something never works again
 }
 
 // newTestCluster prepares some brokers. They are not started yet.
@@ -176,20 +178,21 @@ func (c *testCluster) loses(at route) bool {
 	return c.blocked[at] || rand.IntN(100) < c.lossy
 }
 
-// badConn is a connection from one broker to another. It can lose messages.
+// badConn is a connection from one broker to another. It can lose messages, but
+// not the hello.
 type badConn struct {
 	net.Conn
-	cluster  *testCluster
-	at       route
-	hasBegun bool // whether the hello was sent, which does not get lost
+	cluster *testCluster
+	at      route
+	isDead  bool // see forGood
 }
 
-func (conn *badConn) Write(message []byte) (int, error) {
-	if conn.hasBegun && conn.cluster.loses(conn.at) {
-		return len(message), nil
+func (conn *badConn) Write(frame []byte) (int, error) {
+	if conn.isDead || !isHello(frame[4:]) && conn.cluster.loses(conn.at) {
+		conn.isDead = conn.cluster.forGood
+		return len(frame), nil
 	}
-	conn.hasBegun = true
-	return conn.Conn.Write(message)
+	return conn.Conn.Write(frame)
 }
 
 // eventually waits until something is true.
@@ -672,6 +675,30 @@ func TestALeaderThatIsCutOff(t *testing.T) {
 	}
 }
 
+// The leader is cut off, and when it is back, the next one is. A connection that
+// something got lost on stays silent for good, although nobody has ended it. (In
+// a real network that takes a while at least, and some firewalls do it for
+// good.) The two that are left have such connections between them. They have to
+// notice that, or they never agree on a leader.
+func TestOneLeaderAfterTheOtherIsCutOff(t *testing.T) {
+	captureLog(t)
+	c := newTestCluster(t, 3)
+	c.forGood = true
+	c.startAll()
+	leader := c.waitForLeader()
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	for range 6 {
+		c.waitForCopies(leader)
+		c.cutOff(leader)
+		next := c.waitForLeader(leader)
+		store(t, c.storage(next).topics, "orders", 0, "a")
+		time.Sleep(2 * quietTicks * testTick) // long enough for every link to have something lost
+		c.heal()
+		leader = c.waitForLeader()
+	}
+	c.expectCopies(leader)
+}
+
 // A broker is closed while a client waits for a change that does not count yet.
 // The client is not left waiting for ever.
 func TestClosingALeaderThatIsCutOff(t *testing.T) {
@@ -920,11 +947,12 @@ func TestWhoIsWelcome(t *testing.T) {
 	}
 
 	// This one is right. After the hello it can send as many messages as it
-	// likes, until one is damaged.
+	// likes, until one is damaged. It is told that they arrive, but not for every
+	// single one.
 	conn := connect(t, c.addresses[0])
 	send(t, conn, hello{from: 2, to: 1, brokers: 3}.bytes())
 	vote := messageFrame(message{term: 7, body: voteRequest{}})
-	for range 3 {
+	for range 1003 {
 		if _, err := conn.Write(vote); err != nil {
 			t.Fatal(err)
 		}
@@ -935,15 +963,36 @@ func TestWhoIsWelcome(t *testing.T) {
 	})
 	vote[len(vote)-1] ^= 1
 	conn.Write(vote)
-	expectClosed(t, conn)
+	if arrived, err := io.ReadAll(conn); err != nil || len(arrived) == 0 || len(arrived) > 200 || arrived[0] != 1 {
+		t.Errorf("for 1003 messages came back %d bytes (%v ...), want a few, and then the end", len(arrived), arrived[:min(10, len(arrived))])
+	}
+}
+
+// What arrives is confirmed for as long as something does. If that stopped, the
+// link at the other end would think that nothing gets through any more.
+func TestMessagesAreConfirmed(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.start(1)
+	conn := connect(t, c.addresses[0])
+	send(t, conn, hello{from: 2, to: 1, brokers: 3}.bytes())
+	for i := range 5 {
+		if _, err := conn.Write(messageFrame(message{term: 1, body: voteRequest{}})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Read(make([]byte, 1)); err != nil {
+			t.Fatalf("message %d was not confirmed: %v", i+1, err)
+		}
+		time.Sleep(2 * testTick) // within a tick, one byte is enough for everything
+	}
 }
 
 // ---- links ----
 
 // listenFor returns a listener that notes what is sent to it, connection by
-// connection.
-func listenFor(t *testing.T, address string) (listener net.Listener, frames chan []byte) {
+// connection. If it is told to, it also confirms every message, like a broker.
+func listenFor(t *testing.T, address string) (listener net.Listener, frames chan []byte, confirms *atomic.Bool) {
 	t.Helper()
+	confirms = new(atomic.Bool)
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		t.Fatal(err)
@@ -962,12 +1011,15 @@ func listenFor(t *testing.T, address string) (listener net.Listener, frames chan
 					if err != nil {
 						return
 					}
+					if confirms.Load() && !isHello(frame) {
+						conn.Write([]byte{1})
+					}
 					frames <- frame
 				}
 			}()
 		}
 	}()
-	return listener, frames
+	return listener, frames, confirms
 }
 
 func TestALink(t *testing.T) {
@@ -1023,10 +1075,10 @@ func TestALink(t *testing.T) {
 			t.Errorf("%s the next thing that arrives is %v, want %v", when, second, signFrame)
 		}
 	}
-	listener, frames := listenFor(t, address)
+	listener, frames, confirms := listenFor(t, address)
 	expectHello("after the first connection", frames)
 
-	// The other broker gets some time to say something, too.
+	// The other broker gets some time to confirm something.
 	for range quietTicks / 2 {
 		l.send(sign)
 		time.Sleep(testTick / 2)
@@ -1037,23 +1089,23 @@ func TestALink(t *testing.T) {
 		}
 	}
 
-	// It says nothing for a while. So the link tries a new connection, although
-	// the old one looks fine.
+	// It confirms nothing for a while. So the link tries a new connection,
+	// although the old one looks fine.
 	time.Sleep((quietTicks + 1) * testTick)
 	for len(frames) > 0 {
 		<-frames
 	}
 	expectHello("after a silence", frames)
 
-	// As long as it hears from the other one, it does not do that.
+	// As long as the messages are confirmed, it does not do that.
+	confirms.Store(true)
 	for range 2 * quietTicks {
-		l.hears()
 		l.send(sign)
 		time.Sleep(testTick)
 	}
 	for len(frames) > 0 {
 		if frame := <-frames; isHello(frame) {
-			t.Errorf("the link made a new connection, and it hears from the other broker all the time")
+			t.Errorf("the link made a new connection, and everything was confirmed on the old one")
 		}
 	}
 
@@ -1142,7 +1194,7 @@ func TestALinkThatIsStuck(t *testing.T) {
 		t.Fatalf("reading the hello: %v", err)
 	}
 	eventually(t, "the link gives up", func() bool {
-		l.hears() // in the other direction all is well
+		l.hears() // so it is not the silence that makes it give up
 		l.send(message{term: 1, body: appendAnswer{}})
 		select {
 		case second := <-ends:

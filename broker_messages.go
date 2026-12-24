@@ -8,15 +8,17 @@ package main
 //
 //	bytes  what
 //	2      the api key 10000, which Kafka does not use
-//	2      the version of all this, now 0
+//	2      the version of all this, now 1
 //	4      a number that nobody looks at (Kafka's correlation ID)
 //	...    a name, for whoever watches the network (a 2-byte length, then the text)
 //	4      the ID of the broker that says hello
 //	4      the ID of the broker that it wants to talk to
 //	4      how many brokers there are
 //
-// There is no answer. After that the connection carries messages in this
-// direction only, each with its length in front like everything else:
+// After that the connection carries messages in this direction only, each with
+// its length in front like everything else. When messages arrive, the other
+// broker sends a single byte back, 1, but not more often than once per tick (see
+// link in cluster.go). A message has:
 //
 //	4      checksum (CRC-32C) of the rest
 //	1      which of the four kinds it is
@@ -36,7 +38,7 @@ import (
 
 const (
 	apiKeyHello  int16 = 10000
-	helloVersion int16 = 0
+	helloVersion int16 = 1
 
 	// maxBrokerFrameSize is how long a message can be. The changes in it have
 	// maxAppend bytes in all at most, and then one more change (see nextAppend).

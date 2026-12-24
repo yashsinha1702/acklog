@@ -15,7 +15,7 @@ import (
 func TestTheBytesOfAHello(t *testing.T) {
 	want := []byte{
 		39, 16, // api key 10000
-		0, 0, // version 0
+		0, 1, // version 1
 		0, 0, 0, 0, // nobody looks at this
 		0, 15, 'a', 'c', 'k', 'l', 'o', 'g', ' ', 'b', 'r', 'o', 'k', 'e', 'r', ' ', '2',
 		0, 0, 0, 2, // from broker 2
@@ -30,10 +30,12 @@ func TestTheBytesOfAHello(t *testing.T) {
 		t.Errorf("read back: %+v and error %v, want %+v", got, err, h)
 	}
 
-	newer := bytes.Clone(want)
-	newer[3] = 1
-	if _, err := readHello(newer); err == nil || !strings.Contains(err.Error(), "same version of acklog") {
-		t.Errorf("a hello in version 1: got error %v", err)
+	for _, version := range []byte{0, 2} {
+		other := bytes.Clone(want)
+		other[3] = version
+		if _, err := readHello(other); err == nil || !strings.Contains(err.Error(), "same version of acklog") {
+			t.Errorf("a hello in version %d: got error %v", version, err)
+		}
 	}
 	for length := range want {
 		if _, err := readHello(want[:length]); err == nil {

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"sync"
@@ -109,14 +108,13 @@ func (c *cluster) send(m message) {
 	c.link(m.to).send(m)
 }
 
-// welcome checks who it is that says hello, and returns the link to that broker.
-func (c *cluster) welcome(h hello) (*link, error) {
-	l := c.link(h.from)
-	if h.to != c.id || h.brokers != c.size() || l == nil {
-		return nil, fmt.Errorf("this is broker %d of %d, and somebody says that it is broker %d of %d and wants to talk to broker %d: all brokers need the same list, in the same order",
+// welcome checks who it is that says hello.
+func (c *cluster) welcome(h hello) error {
+	if h.to != c.id || h.brokers != c.size() || c.link(h.from) == nil {
+		return fmt.Errorf("this is broker %d of %d, and somebody says that it is broker %d of %d and wants to talk to broker %d: all brokers need the same list, in the same order",
 			c.id, c.size(), h.from, h.brokers, h.to)
 	}
-	return l, nil
+	return nil
 }
 
 const (
@@ -137,9 +135,8 @@ const (
 
 	// These are in ticks. sendTicks is how long it may take to connect to
 	// another broker, or to send it one message. retryTicks is how long a link
-	// waits before it tries to connect again. And quietTicks is how long the
-	// other broker may be silent before a link gives up its connection, and
-	// makes a new one (see link).
+	// waits before it tries to connect again. And quietTicks is how long nothing
+	// may come back on a connection before the broker gives it up (see link).
 	sendTicks  = 10
 	retryTicks = 3
 	quietTicks = 20
@@ -147,6 +144,8 @@ const (
 
 // link is the way to one other broker: a connection on which this broker sends
 // its messages. What the other one has to say comes on a connection of its own.
+// All that comes back here is a single byte, once per tick at most: your
+// messages arrive.
 //
 // Messages can get lost here, and the rules are made for that (raft.go). If the
 // other broker cannot be reached, what is for it is thrown away. There would be
@@ -160,14 +159,16 @@ const (
 //     link waits for that (see connect).
 //   - A network cable was pulled out. Then the connection just goes quiet, and
 //     when the cable is back, it can take a minute until something gets through
-//     again. So a link does not trust an old connection to a broker that it has
-//     not heard from for a while.
+//     again, or it never does. So a link gives up a connection on which nothing
+//     has come back for a while, and makes a new one. That the other broker is
+//     heard does not mean that this connection is good: what it says comes on
+//     another one, which may be newer.
 type link struct {
 	hello    hello
 	address  string
 	tickTime time.Duration
 	outbox   chan message
-	heard    atomic.Int64 // when something came from the other broker, in nanoseconds since 1970
+	heard    atomic.Int64 // when something has last come back, in nanoseconds since 1970
 
 	dial func(ctx context.Context, address string) (net.Conn, error) // tests put their own in its place
 
@@ -200,7 +201,7 @@ func (l *link) send(m message) {
 	}
 }
 
-// hears is called when something came from the other broker.
+// hears is called when something has come back on the connection.
 func (l *link) hears() {
 	l.heard.Store(time.Now().UnixNano())
 }
@@ -239,8 +240,7 @@ func (l *link) isUseless() bool {
 		return true
 	default:
 	}
-	quiet := quietTicks * l.tickTime
-	return time.Since(l.since) > quiet && time.Since(time.Unix(0, l.heard.Load())) > quiet
+	return time.Since(time.Unix(0, l.heard.Load())) > quietTicks*l.tickTime
 }
 
 // connect connects to the other broker and says hello. It returns whether there
@@ -255,10 +255,17 @@ func (l *link) connect(ctx context.Context) bool {
 		if err = writeFrame(conn, l.hello.bytes()); err == nil {
 			ended := make(chan struct{})
 			go func() {
-				io.Copy(io.Discard, conn) // nothing comes here, so this just waits for the end
-				close(ended)
+				defer close(ended)
+				var received [64]byte
+				for {
+					if _, err := conn.Read(received[:]); err != nil {
+						return
+					}
+					l.hears()
+				}
 			}()
 			l.conn, l.ended = conn, ended
+			l.hears() // it is a new one, so let us see
 		} else {
 			conn.Close()
 		}

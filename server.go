@@ -280,10 +280,10 @@ func (s *Server) listenTo(conn net.Conn, request []byte) error {
 	if err != nil {
 		return err
 	}
-	from, err := s.cluster.welcome(h)
-	if err != nil {
+	if err := s.cluster.welcome(h); err != nil {
 		return err
 	}
+	var confirmed time.Time
 	for {
 		frame, err := readFrameUpTo(conn, maxBrokerFrameSize)
 		if err != nil {
@@ -294,8 +294,11 @@ func (s *Server) listenTo(conn net.Conn, request []byte) error {
 			return err
 		}
 		m.from, m.to = h.from, h.to
-		from.hears()
 		s.storage.journal.receive(m)
+		if time.Since(confirmed) > s.cluster.tickTime {
+			conn.Write([]byte{1}) // see link; if this fails, so does the next read
+			confirmed = time.Now()
+		}
 	}
 }
 
