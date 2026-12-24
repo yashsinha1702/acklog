@@ -783,16 +783,16 @@ Three things about this I only found out by trying it with real clients:
 check all of this with the three clients. Each starts three brokers of its own.
 While the clients work, it kills the leader several times, and several times it
 cuts it off from the other two, so that only clients can still reach it. This is
-how long they had to wait:
+how long they had to wait, in two runs of each:
 
 | | Producer | Consumer group | Share group |
 |---|---|---|---|
 | librdkafka 2.16.0, 12 kills | 1.2 to 1.9 s | 3.0 to 6.5 s | 1.2 to 2.1 s |
 | cut off 8 times | 2.9 to 3.3 s | 3.2 to 7.0 s | 1.5 to 3.5 s |
-| kafka-python 3.0.13, 5 kills | 1.5 to 2.3 s | 3.0 to 3.1 s | |
-| cut off 3 times | 2.6 to 4.2 s | 3.1 to 5.6 s | |
-| kafkajs 2.2.4, 5 kills | 1.4 to 1.9 s | 2.6 to 3.9 s | |
-| cut off 3 times | 2.2 to 3.3 s | 3.2 to 3.6 s | |
+| kafka-python 3.0.13, 10 kills | 1.2 to 2.3 s | 3.0 to 3.1 s | |
+| cut off 6 times | 2.6 to 4.2 s | 3.0 to 6.1 s | |
+| kafkajs 2.2.4, 10 kills | 1.4 to 2.1 s | 2.1 to 3.9 s | |
+| cut off 6 times | 2.2 to 3.3 s | 3.2 to 3.9 s | |
 
 Every message that a client was told is stored was there in the end, once and in
 order. The consumer groups read all of them, some more than once. No message
