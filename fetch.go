@@ -88,7 +88,7 @@ func (s *Server) handleFetch(header requestHeader, r *reader) ([]byte, error) {
 			// Version 5 added the oldest offset the partition still holds.
 			// Nothing is ever deleted yet, so that is 0.
 			if header.apiVersion >= 5 {
-				if p.errorCode == errorUnknownTopicOrPartition {
+				if p.errorCode == errorUnknownTopicOrPartition || p.errorCode == errorNotLeader {
 					w.int64(-1)
 				} else {
 					w.int64(0)
@@ -114,10 +114,11 @@ func (s *Server) readOrWait(topics []fetchedTopic, minBytes, maxBytes int, maxWa
 
 	waitedLongEnough := false
 	for {
-		// Ask for the wake-up before looking. If messages arrive between the
+		// Ask for the wake-ups before looking. If messages arrive between the
 		// look and the wait, the wake-up has already happened and the wait
 		// ends at once. The other way round, they could be missed.
 		newMessages := s.newMessages.wait()
+		_, leaderChanged := s.storage.journal.leads()
 
 		found, somethingFailed := s.readPartitions(topics, maxBytes)
 		if found >= minBytes || somethingFailed || waitedLongEnough {
@@ -127,6 +128,8 @@ func (s *Server) readOrWait(topics []fetchedTopic, minBytes, maxBytes int, maxWa
 		select {
 		case <-newMessages:
 			// look again
+		case <-leaderChanged:
+			// look again, and find that this is not the leader any more
 		case <-timeIsUp.C:
 			waitedLongEnough = true // look one last time, then answer
 		case <-s.closing:
@@ -141,6 +144,7 @@ func (s *Server) readOrWait(topics []fetchedTopic, minBytes, maxBytes int, maxWa
 func (s *Server) readPartitions(topics []fetchedTopic, maxBytes int) (found int, somethingFailed bool) {
 	// How many more bytes of messages this response may carry.
 	room := min(maxBytes, maxFetchBytes)
+	leads := s.leads()
 
 	for i := range topics {
 		t, topicExists := s.topics.get(topics[i].name)
@@ -148,6 +152,11 @@ func (s *Server) readPartitions(topics []fetchedTopic, maxBytes int) (found int,
 			p := &topics[i].partitions[j]
 			p.errorCode, p.highWatermark, p.batches = errorNone, -1, nil
 
+			if !leads {
+				p.errorCode = errorNotLeader
+				somethingFailed = true
+				continue
+			}
 			if !topicExists || p.partition < 0 || int(p.partition) >= len(t.partitions) {
 				p.errorCode = errorUnknownTopicOrPartition
 				somethingFailed = true

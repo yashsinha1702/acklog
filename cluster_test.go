@@ -480,40 +480,6 @@ func TestTheLongestBatchThereIs(t *testing.T) {
 	c.expectCopies(leader)
 }
 
-// ---- a broker that does not lead ----
-
-// It refuses everything that would change something, and says so with the error
-// codes that make a client look for the right broker.
-func TestABrokerThatDoesNotLeadRefusesChanges(t *testing.T) {
-	captureLog(t)
-	c, leader := startedCluster(t, 3)
-	fillStorage(t, c.storage(leader))
-	before := c.expectCopies(leader)
-
-	server := c.server(leader%3 + 1)
-	orders, _ := server.topics.get("orders")
-	if got := produceOne(t, server, 7, produceRequest(7, 1, "orders", 0, makeBatch("x"))); got.errorCode != errorNotLeader {
-		t.Errorf("Produce: error %d, want %d", got.errorCode, errorNotLeader)
-	}
-	if code, _ := server.topics.create("new", 1, false); code != errorNotController {
-		t.Errorf("CreateTopics: error %d, want %d", code, errorNotController)
-	}
-	if code := commitOne(t, server, offsetCommitRequest(4, "new group", -1, "", "orders", 0, 1, "")); code != errorNotCoordinator {
-		t.Errorf("OffsetCommit: error %d, want %d", code, errorNotCoordinator)
-	}
-	if got := shareFetch(t, server, 1, shareFetchFor("jobs", "bo", 0, of(orders, 0))); got.errorCode != errorNotLeader || !strings.Contains(got.errorMessage, "does not lead") {
-		t.Errorf("ShareFetch: error %d (%s), want %d", got.errorCode, got.errorMessage, errorNotLeader)
-	}
-	if got := shareAcknowledge(t, server, "jobs", "bo", 1, of(orders, 0, one(1, 1, ackAccept))); got.partitions[0].errorCode != errorNotLeader {
-		t.Errorf("ShareAcknowledge: error %d, want %d", got.partitions[0].errorCode, errorNotLeader)
-	}
-
-	time.Sleep(3 * testTick)
-	if after := c.expectCopies(leader); after != before {
-		t.Errorf("something has changed. Now there is\n%s\nand before there was\n%s", after, before)
-	}
-}
-
 // ---- when brokers come and go ----
 
 // The leader is stopped, again and again. Every time another broker takes over

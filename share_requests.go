@@ -77,6 +77,9 @@ func readAcknowledgements(r *reader) []acknowledgement {
 // findPartition looks up a partition by the ID of its topic.
 func (s *Server) findPartition(id topicID, index int32) (topicPartition, int16) {
 	t, found := s.topics.getByID(id)
+	if !found && !s.leads() {
+		return topicPartition{}, errorNotLeader // maybe this broker has not heard of the topic yet
+	}
 	if !found {
 		return topicPartition{}, errorUnknownTopicID
 	}
@@ -135,10 +138,11 @@ func byTopic(partitions []*requestedPartition) [][]*requestedPartition {
 	return topics
 }
 
-// writeLeader writes which broker leads a partition, for a response that has
-// room for that: always this one.
-func writeLeader(w *writer) {
-	w.int32(1)
+// writeNoLeader is for a response that has room for the broker that leads a
+// partition now. Kafka fills that in when it is not the broker that was asked,
+// to save the consumer a question. Ours have to ask, with Metadata.
+func writeNoLeader(w *writer) {
+	w.int32(nobody)
 	w.int32(noLeaderEpoch)
 	w.noTaggedFields()
 }

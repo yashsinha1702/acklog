@@ -149,7 +149,7 @@ func (s *Server) handleShareFetch(connection connectionID, header requestHeader,
 			w.nullableString("") // no error message
 			w.int16(p.ackErrorCode)
 			w.nullableString("") // no error message
-			writeLeader(w)
+			writeNoLeader(w)
 			w.bytes(p.batches)
 			w.arrayLength(len(p.ranges))
 			for _, locked := range p.ranges {
@@ -162,7 +162,7 @@ func (s *Server) handleShareFetch(connection connectionID, header requestHeader,
 		}
 		w.noTaggedFields()
 	}
-	w.arrayLength(0) // where partitions have moved to: ours never move
+	w.arrayLength(0) // the addresses of the brokers that lead now: see writeNoLeader
 	w.noTaggedFields()
 	return w.buf, nil
 }
@@ -225,7 +225,13 @@ func (s *Server) shareFetch(connection connectionID, req *shareFetchRequest) (er
 		return errorNone, "", err
 	}
 	if errorCode == errorNotLeader {
-		return errorCode, "this broker does not lead, and only the one that does hands out messages", nil
+		// Only the leader hands out messages. Clients begin to look for it when
+		// they find this error with a partition. If it is about the request as a
+		// whole, they do not.
+		for _, at := range partitions {
+			req.partitions.find(at.topic.id, at.index).errorCode = errorCode
+		}
+		return errorNone, "", nil
 	}
 	if errorCode != errorNone {
 		return errorCode, "the broker cannot store what becomes of messages, so it hands out none; its log says why", nil
@@ -265,9 +271,16 @@ func (s *Server) handOutOrWait(req *shareFetchRequest, partitions []topicPartiti
 		// something that happens between the look and the wait is missed.
 		newMessages := s.newMessages.wait()
 		freed := s.shares.freed.wait()
+		_, leaderChanged := s.storage.journal.leads()
 
 		errorCode := errorNone
 		pieces, unlockIn, err := s.shares.handOut(req.group, req.memberID, partitions, req.maxRecords, maxBytes)
+		if err == errNotLeader && len(partitions) > 0 {
+			// The consumer has to go somewhere else, the sooner the better. (If its
+			// session has no partitions, there is no place for this error. Then it
+			// waits, like any consumer that finds nothing.)
+			return nil, errorNotLeader, nil
+		}
 		if err != nil {
 			// The journal does not take changes, so there is nothing for anyone.
 			// The consumer hears about it, but not before its time is up: it
@@ -291,6 +304,7 @@ func (s *Server) handOutOrWait(req *shareFetchRequest, partitions []topicPartiti
 		select {
 		case <-newMessages:
 		case <-freed:
+		case <-leaderChanged:
 		case <-timer.C:
 		case <-s.closing:
 			timer.Stop()

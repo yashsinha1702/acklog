@@ -100,8 +100,8 @@ func decodeShareAcknowledge(t *testing.T, response []byte) decodedShareAcknowled
 			if message := r.string(); message != "" {
 				t.Errorf("partition %d has the error message %q, want none", p.index, message)
 			}
-			if leader, epoch := r.int32(), r.int32(); leader != 1 || epoch != -1 {
-				t.Errorf("partition %d: leader %d at epoch %d, want us (1) and no epoch (-1)", p.index, leader, epoch)
+			if leader, epoch := r.int32(), r.int32(); leader != -1 || epoch != -1 {
+				t.Errorf("partition %d: leader %d at epoch %d, want that it says nothing about that (-1 and -1)", p.index, leader, epoch)
 			}
 			r.skipTaggedFields() // the leader's
 			r.skipTaggedFields()
@@ -193,9 +193,9 @@ func TestShareAcknowledgeBytes(t *testing.T) {
 		2,          // ...partitions: 1
 		0, 0, 0, 0, // ......partition 0
 		0, 0, // ......error code: none, the acknowledgements were taken in
-		0,          // ......error message: none
-		0, 0, 0, 1, // ......the leader is broker 1
-		255, 255, 255, 255, // ......leader epoch: -1, there is none
+		0,                  // ......error message: none
+		255, 255, 255, 255, // ......the broker that leads now: -1, nothing about that
+		255, 255, 255, 255, // ......and its leader epoch: the same
 		0, // ......no tagged fields
 		0, // ......no tagged fields
 		0, // ...no tagged fields
@@ -749,10 +749,11 @@ func TestShareAcknowledgeRequestsOfARealClient(t *testing.T) {
 	member := append([]byte{23}, "gW7vm1jtQRKXHiLWYyH4ZQ"...)
 
 	// What the broker answers when all went well for partition 0 of a topic:
-	// no error for the request, no error for the partition, led by broker 1.
+	// no error for the request, no error for the partition, and nothing about
+	// another broker.
 	allWell := func(topic *topic) []byte {
 		return slices.Concat([]byte{0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 2}, topic.id[:],
-			[]byte{2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 255, 255, 0, 0, 0, 1, 0})
+			[]byte{2, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 1, 0})
 	}
 	// And the answer to a request that named no partitions.
 	nothingToSay := []byte{0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0}

@@ -60,6 +60,9 @@ func (s *Server) handleListOffsets(header requestHeader, r *reader) ([]byte, err
 
 // offsetFor returns the offset a client asked for, with a Kafka error code.
 func (s *Server) offsetFor(topicName string, partition int32, time int64) (int16, int64) {
+	if !s.leads() {
+		return errorNotLeader, -1
+	}
 	t, found := s.topics.get(topicName)
 	if !found || partition < 0 || int(partition) >= len(t.partitions) {
 		return errorUnknownTopicOrPartition, -1

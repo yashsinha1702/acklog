@@ -80,9 +80,10 @@ func (s *Server) handleProduce(header requestHeader, r *reader) ([]byte, error) 
 	//
 	//	 0  do not answer at all
 	//	 1  answer when this broker has stored the messages
-	//	-1  answer when every broker that keeps a copy has stored them
+	//	-1  answer when every broker that keeps up has stored them
 	//
-	// With a single broker, 1 and -1 mean the same.
+	// Here 1 and -1 mean the same: the answer comes when most of the brokers have
+	// stored them. Before that, the messages do not count yet.
 	if acks == 0 {
 		if somethingFailed {
 			// There is no response to put the error in. Closing the
@@ -125,6 +126,9 @@ func (s *Server) handleProduce(header requestHeader, r *reader) ([]byte, error) 
 func (s *Server) addBatch(acks int16, topicName string, partition int32, batch []byte) (*pendingChange, int16) {
 	if acks < -1 || acks > 1 {
 		return nil, errorInvalidRequiredAcks
+	}
+	if !s.leads() {
+		return nil, errorNotLeader
 	}
 
 	t, found := s.topics.get(topicName)

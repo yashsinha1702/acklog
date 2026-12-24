@@ -54,7 +54,16 @@ func decodeFetch(t *testing.T, version int16, response []byte) []fetchResult {
 			result := fetchResult{topic: topic, partition: r.int32(), errorCode: r.int16(), highWatermark: r.int64()}
 			r.int64() // last stable offset
 			if version >= 5 {
-				r.int64() // log start offset
+				// Every partition starts at 0. If the broker has not looked at
+				// it, because it is not there or because another broker leads,
+				// there is nothing to say about that.
+				want := int64(0)
+				if result.errorCode == errorUnknownTopicOrPartition || result.errorCode == errorNotLeader {
+					want = -1
+				}
+				if start := r.int64(); start != want {
+					t.Errorf("partition %d of %s, with error %d: the log starts at %d, want %d", result.partition, topic, result.errorCode, start, want)
+				}
 			}
 			if aborted := r.arrayLength(); aborted != -1 {
 				t.Fatalf("got a list of %d aborted transactions, want no list", aborted)

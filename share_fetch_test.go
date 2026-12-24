@@ -153,8 +153,8 @@ func decodeShareFetch(t testing.TB, response []byte) decodedShareFetch {
 			if message := r.string(); message != "" {
 				t.Errorf("partition %d has the acknowledgement error message %q, want none", p.index, message)
 			}
-			if leader, epoch := r.int32(), r.int32(); leader != 1 || epoch != -1 {
-				t.Errorf("partition %d: leader %d at epoch %d, want us (1) and no epoch (-1)", p.index, leader, epoch)
+			if leader, epoch := r.int32(), r.int32(); leader != -1 || epoch != -1 {
+				t.Errorf("partition %d: leader %d at epoch %d, want that it says nothing about that (-1 and -1)", p.index, leader, epoch)
 			}
 			r.skipTaggedFields()
 
@@ -339,9 +339,9 @@ func TestShareFetchBytesOfOpeningASession(t *testing.T) {
 		0, 0, // ......error code: none
 		0,    // ......error message: none
 		0, 0, // ......acknowledgement error code: none
-		0,          // ......acknowledgement error message: none
-		0, 0, 0, 1, // ......the leader is broker 1
-		255, 255, 255, 255, // ......leader epoch: -1, there is none
+		0,                  // ......acknowledgement error message: none
+		255, 255, 255, 255, // ......the broker that leads now: -1, nothing about that
+		255, 255, 255, 255, // ......and its leader epoch: the same
 		0,                    // ......no tagged fields
 		byte(len(batch) + 1), // ......record batches: this many bytes, plus 1
 	}, batch, []byte{
@@ -423,8 +423,8 @@ func TestShareFetchBytesOfAcknowledging(t *testing.T) {
 		0, 0, // ......error code: none
 		0,    // ......error message: none
 		0, 0, // ......acknowledgement error code: none, they were taken in
-		0,          // ......acknowledgement error message: none
-		0, 0, 0, 1, // ......leader
+		0,                  // ......acknowledgement error message: none
+		255, 255, 255, 255, // ......leader
 		255, 255, 255, 255, // ......leader epoch
 		0, // ......no tagged fields
 		1, // ......record batches: 0 bytes

@@ -70,12 +70,12 @@ func (s *Server) handleShareAcknowledge(header requestHeader, r *reader) ([]byte
 			w.int32(p.index)
 			w.int16(p.ackErrorCode)
 			w.nullableString("") // no error message
-			writeLeader(w)
+			writeNoLeader(w)
 			w.noTaggedFields()
 		}
 		w.noTaggedFields()
 	}
-	w.arrayLength(0) // where partitions have moved to: ours never move
+	w.arrayLength(0) // the addresses of the brokers that lead now: see writeNoLeader
 	w.noTaggedFields()
 	return w.buf, nil
 }

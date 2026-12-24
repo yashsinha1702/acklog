@@ -323,6 +323,196 @@ func TestNobodyLeads(t *testing.T) {
 	}
 }
 
+// ---- requests that only the leader takes ----
+
+// A broker that does not lead refuses everything else, and says so with the
+// error codes that make a client look for the right broker. It does not matter
+// whether it knows the topic: it may just not have heard of it yet.
+func TestWhatOnlyTheLeaderDoes(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	fillStorage(t, c.storage(leader))
+	before := c.expectCopies(leader)
+	server := c.server(leader%3 + 1)
+	orders, _ := server.topics.get("orders")
+	start := time.Now()
+
+	for _, topic := range []string{"orders", "nonsense"} {
+		if got := produceOne(t, server, 7, produceRequest(7, 1, topic, 0, makeBatch("x"))); got.errorCode != errorNotLeader || got.baseOffset != -1 {
+			t.Errorf("Produce to %s: error %d and offset %d, want error %d", topic, got.errorCode, got.baseOffset, errorNotLeader)
+		}
+		if _, err := server.handleRequest(produceRequest(7, 0, topic, 0, makeBatch("x"))); err == nil {
+			t.Errorf("Produce to %s without an answer: the connection stays open, and the client does not hear that its messages are lost", topic)
+		}
+		if got := fetchOne(t, server, 6, fetchRequest(6, topic, 0, 0, 10000, 1)); got.errorCode != errorNotLeader || got.highWatermark != -1 || len(got.batches) != 0 {
+			t.Errorf("Fetch from %s: got %+v, want error %d", topic, got, errorNotLeader)
+		}
+		if code, offset := listOffset(t, server, listOffsetsRequest(3, topic, 0, latestOffset)); code != errorNotLeader || offset != -1 {
+			t.Errorf("ListOffsets of %s: error %d and offset %d, want error %d", topic, code, offset, errorNotLeader)
+		}
+		if code := commitOne(t, server, offsetCommitRequest(4, "billing", -1, "", topic, 0, 1, "")); code != errorNotCoordinator {
+			t.Errorf("OffsetCommit for %s: error %d, want %d", topic, code, errorNotCoordinator)
+		}
+	}
+	for what, request := range map[string][]byte{
+		"some partitions": offsetFetchRequest(4, "billing", "orders", 0, 1),
+		"everything":      newRequestForAllOffsets("billing"),
+	} {
+		r := &reader{buf: c.ask(server.cluster.id, request)}
+		r.int32() // correlation ID
+		r.int32() // throttle time
+		if topics, code := r.arrayLength(), r.int16(); topics != 0 || code != errorNotCoordinator || r.err != nil || len(r.buf) != 0 {
+			t.Errorf("OffsetFetch of %s: error %d and %d topics, want error %d and none", what, code, topics, errorNotCoordinator)
+		}
+	}
+	if got := decodeJoinGroup(t, c.ask(server.cluster.id, joinGroupRequest(4, ""))); got.errorCode != errorNotCoordinator {
+		t.Errorf("JoinGroup: error %d, want %d", got.errorCode, errorNotCoordinator)
+	}
+	if _, code := decodeSyncGroup(t, c.ask(server.cluster.id, syncGroupRequest(2, 1, "m1"))); code != errorNotCoordinator {
+		t.Errorf("SyncGroup: error %d, want %d", code, errorNotCoordinator)
+	}
+	if code := decodeErrorCode(t, c.ask(server.cluster.id, heartbeatRequest(2, 1, "m1"))); code != errorNotCoordinator {
+		t.Errorf("Heartbeat: error %d, want %d", code, errorNotCoordinator)
+	}
+	if code := decodeErrorCode(t, c.ask(server.cluster.id, leaveGroupRequest(2, "m1"))); code != errorNotCoordinator {
+		t.Errorf("LeaveGroup: error %d, want %d", code, errorNotCoordinator)
+	}
+	if got := decodeShareHeartbeat(t, c.ask(server.cluster.id, shareHeartbeatRequest("jobs", "bo", 0, true, "orders"))); got.errorCode != errorNotCoordinator || !strings.Contains(got.errorMessage, "does not lead") {
+		t.Errorf("ShareGroupHeartbeat: error %d (%s), want %d", got.errorCode, got.errorMessage, errorNotCoordinator)
+	}
+
+	// The requests of a share group have an error for every partition. It is
+	// there as well for partitions that the request does not name, because they
+	// are in the session.
+	unknown := testSharePartition{topic: newTopicID()}
+	opened := shareFetch(t, server, 1, waiting(shareFetchFor("jobs", "bo", 0, of(orders, 0), of(orders, 1), unknown)))
+	if codes := errorsIn(opened); codes != "6 6 6" || opened.errorCode != errorNone {
+		t.Errorf("ShareFetch: error %d, and for the partitions %s; want no error for the request, and 6 for each partition", opened.errorCode, codes)
+	}
+	later := shareFetch(t, server, 1, waiting(shareFetchFor("jobs", "bo", 1, of(orders, 0, one(1, 1, ackAccept)))))
+	if codes := errorsIn(later); codes != "6 6" || later.partition(orders, 0).ackErrorCode != errorNotLeader {
+		t.Errorf("the next ShareFetch: the errors are %s, and the acknowledgement got %d; want 6 for all of it", codes, later.partition(orders, 0).ackErrorCode)
+	}
+	if got := shareAcknowledge(t, server, "jobs", "bo", 2, of(orders, 0, one(1, 1, ackAccept)), unknown); got.errorCode != errorNone || got.partitions[0].errorCode != errorNotLeader || got.partitions[1].errorCode != errorNotLeader {
+		t.Errorf("ShareAcknowledge: got %+v, want error %d for both partitions", got, errorNotLeader)
+	}
+
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("all of that took %v, so some requests had to wait before they were refused", took)
+	}
+	time.Sleep(3 * testTick)
+	if after := c.expectCopies(leader); after != before {
+		t.Errorf("something has changed. Now there is\n%s\nand before there was\n%s", after, before)
+	}
+}
+
+// newRequestForAllOffsets asks for everything that a group has committed.
+func newRequestForAllOffsets(group string) []byte {
+	w := newRequest(apiKeyOffsetFetch, 4, 7)
+	w.string(group)
+	w.arrayLength(-1)
+	return w.buf
+}
+
+// errorsIn returns the error codes of all partitions in the answer.
+func errorsIn(answer decodedShareFetch) string {
+	var codes []string
+	for _, p := range answer.partitions {
+		codes = append(codes, fmt.Sprint(p.errorCode))
+	}
+	return strings.Join(codes, " ")
+}
+
+// A session that has no partitions has no place for an error either. The
+// consumer is kept waiting then, as if there were no messages. Otherwise it
+// would ask again and again as fast as it can.
+func TestAShareSessionWithoutPartitions(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	request := shareFetchFor("jobs", "bo", 0)
+	request.maxWaitMs = 100
+	start := time.Now()
+	got := shareFetch(t, c.server(leader%3+1), 1, request)
+	if took := time.Since(start); took < 100*time.Millisecond || got.errorCode != errorNone && got.errorCode != errorNotLeader || len(got.partitions) != 0 {
+		t.Errorf("got %+v after %v, want an answer without partitions after 100ms", got, took)
+	}
+}
+
+// Everyone who is waiting for something at the leader is woken up when it does
+// not lead any more. If it knows who leads now, it says that it is the wrong
+// broker. If it does not, it hangs up. All of these requests are willing to wait
+// for longer than this test is.
+func TestWhoeverWaitsHearsThatTheLeaderIsGone(t *testing.T) {
+	captureLog(t)
+	for _, knowsTheNext := range []bool{true, false} {
+		c, leader := startedCluster(t, 3)
+		mustCreate(t, c.storage(leader).topics, "orders", 1)
+		server := c.server(leader)
+		server.groups.firstRebalanceDelay = time.Hour // so a consumer that joins has to wait
+		orders, _ := server.topics.get("orders")
+
+		shareFetch := shareFetchFor("jobs", "bo", 0, of(orders, 0))
+		shareFetch.maxWaitMs = 60000
+		type result struct {
+			what     string
+			response []byte
+			err      error
+		}
+		results := make(chan result, 3)
+		for what, request := range map[string][]byte{
+			"Fetch": fetchRequest(6, "orders", 0, 0, 60000, 1), "JoinGroup": joinGroupRequest(3, ""), "ShareFetch": shareFetch.bytes(),
+		} {
+			go func() {
+				response, err := server.handleRequest(request)
+				results <- result{what, response, err}
+			}()
+		}
+		select {
+		case got := <-results:
+			t.Fatalf("%s was answered already (error %v), so there is nothing to see here", got.what, got.err)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		next := leader%3 + 1
+		if knowsTheNext {
+			term, _ := server.storage.journal.leads()
+			server.storage.journal.receive(message{from: next, to: leader, term: term + 1, body: appendRequest{}})
+		} else {
+			c.cutOff(leader)
+		}
+		for range cap(results) {
+			var got result
+			select {
+			case got = <-results:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("somebody is still waiting (the next leader is known: %t)", knowsTheNext)
+			}
+			if !knowsTheNext {
+				if got.err != errNoLeader {
+					t.Errorf("%s, and nobody knows who leads: got error %v, want %q", got.what, got.err, errNoLeader)
+				}
+				continue
+			}
+			if got.err != nil {
+				t.Errorf("%s, and the next leader is known: got error %v, want an answer", got.what, got.err)
+				continue
+			}
+			code, want := int16(0), errorNotLeader
+			switch got.what {
+			case "Fetch":
+				code = decodeFetch(t, 6, got.response)[0].errorCode
+			case "JoinGroup":
+				code, want = decodeJoinGroup(t, got.response).errorCode, errorNotCoordinator
+			case "ShareFetch":
+				code = decodeShareFetch(t, got.response).partition(orders, 0).errorCode
+			}
+			if code != want {
+				t.Errorf("%s, and the next leader is known: got error code %d, want %d", got.what, code, want)
+			}
+		}
+	}
+}
+
 // ---- passing a request on ----
 
 // passOnTo makes a broker whose leader is a pretended one: a function that is

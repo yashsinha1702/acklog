@@ -31,6 +31,13 @@ func (s *Server) handleOffsetFetch(header requestHeader, r *reader) ([]byte, err
 		return nil, r.err
 	}
 
+	// Another broker may know about newer offsets than this one, if it leads.
+	groupError := errorNone
+	if !s.leads() {
+		groupError = errorNotCoordinator
+		topics, topicCount = nil, 0
+	}
+
 	if topicCount < 0 {
 		// The list comes sorted by topic, so a topic's partitions follow
 		// each other.
@@ -60,6 +67,6 @@ func (s *Server) handleOffsetFetch(header requestHeader, r *reader) ([]byte, err
 			w.int16(errorNone)
 		}
 	}
-	w.int16(errorNone) // an error for the request as a whole
+	w.int16(groupError)
 	return w.buf, nil
 }
