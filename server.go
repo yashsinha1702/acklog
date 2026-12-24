@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,11 +22,10 @@ const maxRequestSize = 16 * 1024 * 1024
 type Server struct {
 	listener net.Listener
 
-	// The address we give to clients. A client connects to any broker it
-	// knows, asks it for the list of brokers, and from then on uses the
-	// addresses in that list.
-	host string
-	port int32
+	// The addresses we give to clients, in the order of the brokers' IDs. A
+	// client connects to any broker it knows, asks it for the list of brokers,
+	// and from then on uses the addresses in that list.
+	addresses []brokerAddress
 
 	// What is stored on the disk, and four short names for what is in it.
 	storage     *storage
@@ -65,6 +63,7 @@ type Server struct {
 func newServer(st *storage, all *cluster) *Server {
 	closing := make(chan struct{})
 	return &Server{
+		addresses:    all.addresses,
 		storage:      st,
 		topics:       st.topics,
 		offsets:      st.offsets,
@@ -102,19 +101,20 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration, 
 		return nil, fmt.Errorf("opening the data folder: %w", err)
 	}
 
-	listeningOn := listener.Addr().(*net.TCPAddr)
-	host := listeningOn.IP.String()
-	if listeningOn.IP.IsUnspecified() {
-		// We are listening on every network interface (an address like
-		// "0.0.0.0"), and that is not something a client can connect to.
-		host = "localhost"
-	}
-
 	server := newServer(st, all)
 	server.listener = listener
-	server.host = host
-	server.port = int32(listeningOn.Port)
 	server.groups.firstRebalanceDelay = groupDelay
+	if len(server.addresses) == 0 {
+		// There is no list of brokers, so it is the address that we listen on.
+		listeningOn := listener.Addr().(*net.TCPAddr)
+		host := listeningOn.IP.String()
+		if listeningOn.IP.IsUnspecified() {
+			// We are listening on every network interface (an address like
+			// "0.0.0.0"), and that is not something a client can connect to.
+			host = "localhost"
+		}
+		server.addresses = []brokerAddress{{host: host, port: int32(listeningOn.Port)}}
+	}
 
 	// One more goroutine watches the clock for the consumer groups. Close
 	// waits for it like it waits for the connections.
@@ -132,26 +132,25 @@ func (s *Server) Addr() string {
 	return s.listener.Addr().String()
 }
 
-// Advertise sets the address that clients are told to use, like
-// "broker.example.com:9092". It is needed when clients cannot reach the broker
-// at the address it listens on, for example because the broker runs in a
-// container or because the clients have to go through a proxy.
+// Advertise sets the addresses that clients are told to use, one for every
+// broker, like "broker.example.com:9092". It is needed when clients cannot reach
+// the brokers at the addresses they listen on, for example because the brokers
+// run in containers or because the clients have to go through a proxy.
 //
 // Call it before Serve.
-func (s *Server) Advertise(address string) error {
-	host, portText, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
+func (s *Server) Advertise(list []string) error {
+	if len(list) != int(s.cluster.size()) {
+		return fmt.Errorf("the number of brokers is %d, and the number of addresses is %d", s.cluster.size(), len(list))
 	}
-	if host == "" {
-		return fmt.Errorf("the address %q has no host", address)
+	var addresses []brokerAddress
+	for _, text := range list {
+		address, err := parseAddress(text)
+		if err != nil {
+			return err
+		}
+		addresses = append(addresses, address)
 	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("the address %q has no port number between 1 and 65535", address)
-	}
-
-	s.host, s.port = host, int32(port)
+	s.addresses = addresses
 	return nil
 }
 

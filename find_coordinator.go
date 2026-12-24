@@ -31,8 +31,9 @@ func (s *Server) handleFindCoordinator(header requestHeader, r *reader) ([]byte,
 	}
 	w.int16(errorNone)
 	w.nullableString("") // no error message
+	us := s.addresses[s.cluster.id-1]
 	w.int32(nodeID)
-	w.string(s.host)
-	w.int32(s.port)
+	w.string(us.host)
+	w.int32(us.port)
 	return w.buf, nil
 }

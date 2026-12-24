@@ -44,8 +44,7 @@ func newTestServer(t testing.TB) *Server {
 func openTestServer(t testing.TB, dataDir string) *Server {
 	t.Helper()
 	server := newServer(openTestStorage(t, dataDir, false), alone())
-	server.host = "127.0.0.1"
-	server.port = 9092
+	server.addresses = []brokerAddress{{host: "127.0.0.1", port: 9092}}
 	return server
 }
 

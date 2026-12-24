@@ -15,7 +15,7 @@ func main() {
 	id := flag.Int("id", 0, "which one of the -brokers this is; the first in the list is 1")
 	syncWrites := flag.Bool("fsync", true, "wait for the disk to confirm each write before answering; slower, but survives a power cut")
 	groupDelay := flag.Duration("group-delay", 3*time.Second, "how long a new consumer group waits for more consumers to join before it shares out the partitions")
-	advertised := flag.String("advertise", "", "address that clients are told to connect to, when it is not the one in -addr: for a broker in a container or behind a proxy")
+	advertised := flag.String("advertise", "", "address that clients are told to connect to, when it is not the one in -addr: for a broker in a container or behind a proxy; with -brokers it is a list, with an address for each of them")
 	journalMegabytes := flag.Int64("journal-size", journalSize, "how long the journal gets, in megabytes, before the broker makes a checkpoint and starts a new one; a shorter one makes the next start faster")
 	lockTime := flag.Duration("lock-time", shareLockTime, "how long a consumer in a share group has to acknowledge a message before it is handed to another consumer")
 	flag.Parse()
@@ -32,7 +32,7 @@ func main() {
 		log.Fatal("-brokers and -id belong together: the list of all brokers, and which of them this one is")
 	}
 	if *brokers != "" {
-		list := strings.Split(strings.ReplaceAll(*brokers, " ", ""), ",")
+		list := splitList(*brokers)
 		var err error
 		if all, err = newCluster(*id, list, tickTime); err != nil {
 			log.Fatalf("could not use -brokers and -id: %v", err)
@@ -51,7 +51,7 @@ func main() {
 		log.Fatalf("could not start: %v", err)
 	}
 	if *advertised != "" {
-		if err := server.Advertise(*advertised); err != nil {
+		if err := server.Advertise(splitList(*advertised)); err != nil {
 			log.Fatalf("could not use -advertise: %v", err)
 		}
 		log.Printf("telling clients to connect to %s", *advertised)
@@ -63,4 +63,9 @@ func main() {
 	if err := server.Serve(); err != nil {
 		log.Fatalf("server stopped: %v", err)
 	}
+}
+
+// splitList takes a list like "a:1, b:2" apart.
+func splitList(text string) []string {
+	return strings.Split(strings.ReplaceAll(text, " ", ""), ",")
 }

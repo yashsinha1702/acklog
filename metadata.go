@@ -102,9 +102,10 @@ func (s *Server) handleMetadata(header requestHeader, r *reader) ([]byte, error)
 
 	// The brokers in the cluster. There is one: us.
 	w.arrayLength(1)
+	us := s.addresses[s.cluster.id-1]
 	w.int32(nodeID)
-	w.string(s.host)
-	w.int32(s.port)
+	w.string(us.host)
+	w.int32(us.port)
 	w.nullableString("") // rack (where in the data centre the broker sits): not set
 	w.noTaggedFields()
 

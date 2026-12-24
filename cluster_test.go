@@ -914,9 +914,10 @@ func TestTheListOfBrokers(t *testing.T) {
 	}{
 		{0, good, "from 1 to 3"},
 		{4, good, "from 1 to 3"},
-		{1, []string{"a:1", "b"}, `broker 2 has the address "b"`},
-		{1, []string{"a:1", ":2"}, `broker 2 has the address ":2"`},
-		{1, []string{""}, `broker 1 has the address ""`},
+		{1, []string{"a:1", "b"}, `broker 2: "b" is not an address`},
+		{1, []string{"a:1", ":2"}, `broker 2: ":2" is not an address`},
+		{1, []string{""}, `broker 1: "" is not an address`},
+		{1, []string{"a:x", "b:2"}, `broker 1: the address "a:x" has no port number`},
 		{1, []string{"a:1", "b:2", "a:1"}, "two brokers have the address a:1"},
 	} {
 		if _, err := newCluster(bad.id, bad.addresses, tickTime); err == nil || !strings.Contains(err.Error(), bad.want) {

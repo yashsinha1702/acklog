@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,12 +18,32 @@ import (
 // All of them are started with the same list of addresses. A broker's ID is
 // its place in that list, counted from 1.
 type cluster struct {
-	id       int32
-	links    []*link       // to the others, in the order of the list
-	tickTime time.Duration // how long a tick is; the same for all brokers
+	id        int32
+	addresses []brokerAddress // of all brokers, in the order of their IDs
+	links     []*link         // to the others, in the same order
+	tickTime  time.Duration   // how long a tick is; the same for all brokers
 
 	stop    context.CancelFunc
 	running sync.WaitGroup // counts the goroutines of the links
+}
+
+// brokerAddress is where a broker can be reached.
+type brokerAddress struct {
+	host string
+	port int32
+}
+
+// parseAddress reads an address like "localhost:9092".
+func parseAddress(text string) (brokerAddress, error) {
+	host, portText, err := net.SplitHostPort(text)
+	if err != nil || host == "" {
+		return brokerAddress{}, fmt.Errorf("%q is not an address like localhost:9092", text)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return brokerAddress{}, fmt.Errorf("the address %q has no port number between 1 and 65535", text)
+	}
+	return brokerAddress{host: host, port: int32(port)}, nil
 }
 
 // alone returns the cluster of a broker that has no others.
@@ -35,17 +57,17 @@ func newCluster(id int, addresses []string, tickTime time.Duration) (*cluster, e
 		return nil, fmt.Errorf("there are %d brokers, so the ID is a number from 1 to %d, and it is %d", len(addresses), len(addresses), id)
 	}
 	c := &cluster{id: int32(id), tickTime: tickTime}
-	seen := make(map[string]bool)
-	for i, address := range addresses {
-		if host, port, err := net.SplitHostPort(address); err != nil || host == "" || port == "" {
-			return nil, fmt.Errorf("broker %d has the address %q, and an address looks like localhost:9092", i+1, address)
+	for i, text := range addresses {
+		address, err := parseAddress(text)
+		if err != nil {
+			return nil, fmt.Errorf("broker %d: %w", i+1, err)
 		}
-		if seen[address] {
-			return nil, fmt.Errorf("two brokers have the address %s", address)
+		if slices.Contains(c.addresses, address) {
+			return nil, fmt.Errorf("two brokers have the address %s", text)
 		}
-		seen[address] = true
+		c.addresses = append(c.addresses, address)
 		if i+1 != id {
-			c.links = append(c.links, newLink(hello{from: c.id, to: int32(i + 1), brokers: int32(len(addresses))}, address, tickTime))
+			c.links = append(c.links, newLink(hello{from: c.id, to: int32(i + 1), brokers: int32(len(addresses))}, text, tickTime))
 		}
 	}
 	return c, nil

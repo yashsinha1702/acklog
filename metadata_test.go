@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"net"
+	"slices"
 	"strconv"
 	"testing"
 )
@@ -714,7 +715,7 @@ func TestMetadataGivesTheListeningAddress(t *testing.T) {
 // brokers, and when a consumer group asks for its coordinator.
 func TestClientsAreToldTheAdvertisedAddress(t *testing.T) {
 	server := newTestServer(t) // it says it is at 127.0.0.1:9092
-	if err := server.Advertise("broker.example.com:19092"); err != nil {
+	if err := server.Advertise([]string{"broker.example.com:19092"}); err != nil {
 		t.Fatalf("advertising an address: %v", err)
 	}
 
@@ -744,30 +745,32 @@ func TestClientsAreToldTheAdvertisedAddress(t *testing.T) {
 	}
 
 	// An IPv6 address is written in square brackets, and handed out without.
-	if err := server.Advertise("[::1]:9093"); err != nil || server.host != "::1" || server.port != 9093 {
-		t.Errorf("advertising [::1]:9093: got host %q, port %d and error %v", server.host, server.port, err)
+	if err := server.Advertise([]string{"[::1]:9093"}); err != nil || server.addresses[0] != (brokerAddress{"::1", 9093}) {
+		t.Errorf("advertising [::1]:9093: got %v and error %v", server.addresses, err)
 	}
 }
 
 func TestAdvertiseRefusesWhatIsNotAnAddress(t *testing.T) {
 	server := newTestServer(t) // it says it is at 127.0.0.1:9092
 
-	for _, address := range []string{
-		"",
-		"broker.example.com",
-		":9092",
-		"broker.example.com:",
-		"broker.example.com:kafka",
-		"broker.example.com:0",
-		"broker.example.com:-1",
-		"broker.example.com:65536",
+	for _, addresses := range [][]string{
+		{""},
+		{"broker.example.com"},
+		{":9092"},
+		{"broker.example.com:"},
+		{"broker.example.com:kafka"},
+		{"broker.example.com:0"},
+		{"broker.example.com:-1"},
+		{"broker.example.com:65536"},
+		{}, // there is one broker, so there has to be one address
+		{"broker.example.com:19092", "broker.example.com:19093"},
 	} {
-		if err := server.Advertise(address); err == nil {
-			t.Errorf("%q was accepted as an address", address)
+		if err := server.Advertise(addresses); err == nil {
+			t.Errorf("%q was accepted", addresses)
 		}
 	}
-	if server.host != "127.0.0.1" || server.port != 9092 {
-		t.Errorf("after only refused addresses the broker says it is at %s:%d, want 127.0.0.1:9092", server.host, server.port)
+	if !slices.Equal(server.addresses, []brokerAddress{{"127.0.0.1", 9092}}) {
+		t.Errorf("after only refused addresses the broker says it is at %v, want 127.0.0.1:9092", server.addresses)
 	}
 }
 
