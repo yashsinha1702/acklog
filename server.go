@@ -90,14 +90,16 @@ func newServer(st *storage, all *cluster) *Server {
 //
 // all is the list of brokers that keep the same data, and which one this is.
 func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration, all *cluster) (*Server, error) {
-	st, err := openStorage(dataDir, syncWrites, all)
-	if err != nil {
-		return nil, fmt.Errorf("opening the data folder: %w", err)
-	}
+	// The port comes first. If this broker is running already, this fails, and
+	// it has not touched the files of the one that is running.
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		st.close()
 		return nil, err
+	}
+	st, err := openStorage(dataDir, syncWrites, all)
+	if err != nil {
+		listener.Close()
+		return nil, fmt.Errorf("opening the data folder: %w", err)
 	}
 
 	listeningOn := listener.Addr().(*net.TCPAddr)

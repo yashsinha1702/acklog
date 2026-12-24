@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"slices"
@@ -43,6 +44,39 @@ func eventually(t testing.TB, what string, isTrue func() bool) {
 			t.Fatalf("waited 10 seconds, and it did not happen: %s", what)
 		}
 	}
+}
+
+// ---- when brokers come and go ----
+
+// Somebody starts a broker that is running already. The second one finds its
+// port taken, and does not touch the files of the first one.
+func TestABrokerThatIsStartedTwice(t *testing.T) {
+	first := startServerIn(t, t.TempDir())
+	mustCreate(t, first.topics, "orders", 1)
+	store(t, first.topics, "orders", 0, "a")
+	settle(t, first.storage)
+	before := everyFile(t, first.storage.dir)
+	if second, err := Listen(first.Addr(), first.storage.dir, false, 0, alone()); err == nil {
+		second.Close()
+		t.Errorf("the same broker was started twice")
+	}
+	if after := everyFile(t, first.storage.dir); !maps.Equal(before, after) {
+		t.Errorf("the second one has changed something in the folder")
+	}
+
+	// If it is the folder that is wrong, the port is free again right away.
+	address := freeAddress(t)
+	bad := t.TempDir()
+	writeJournalFile(t, bad, 1, []byte("from an older version"))
+	if server, err := Listen(address, bad, false, 0, alone()); err == nil {
+		server.Close()
+		t.Errorf("a broker was started with a folder that it cannot read")
+	}
+	server, err := Listen(address, t.TempDir(), false, 0, alone())
+	if err != nil {
+		t.Fatalf("with a good folder: %v", err)
+	}
+	server.Close()
 }
 
 // ---- the list of brokers ----
