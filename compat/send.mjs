@@ -2,7 +2,7 @@
 // not exist yet.
 //
 //   node send.mjs orders "hello there"
-//   node send.mjs orders "hello there" 127.0.0.1:9093     another address
+//   node send.mjs orders "hello there" 127.0.0.1:9093     another address, or several with commas in between
 //
 // Run "python watch.py orders" in another terminal to see the message arrive.
 import { Kafka, logLevel } from 'kafkajs'
@@ -13,7 +13,7 @@ if (!topic || !text) {
   process.exit(1)
 }
 
-const kafka = new Kafka({ clientId: 'send', brokers: [address], logLevel: logLevel.NOTHING, retry: { retries: 0 } })
+const kafka = new Kafka({ clientId: 'send', brokers: address.split(','), logLevel: logLevel.NOTHING, retry: { retries: 0 } })
 const admin = kafka.admin()
 const producer = kafka.producer()
 

@@ -5,7 +5,7 @@ Run it in one terminal and send messages from another, for example with
 "node produce.mjs", to watch them arrive.
 
     python watch.py orders
-    python watch.py orders 127.0.0.1:9093    another address
+    python watch.py orders 127.0.0.1:9093    another address, or several with commas in between
 """
 import sys
 
