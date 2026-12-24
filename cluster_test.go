@@ -1028,7 +1028,7 @@ func TestALink(t *testing.T) {
 				return false
 			}
 		})
-		if h, err := readHello(first); err != nil || h != l.hello {
+		if h, err := readHello(&reader{buf: first}); err != nil || h != l.hello {
 			t.Errorf("%s the first thing that arrives is %v (error %v), want the hello", when, first, err)
 		}
 		if second := <-frames; !bytes.Equal(second, signFrame) {

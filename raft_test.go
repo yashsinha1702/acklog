@@ -24,6 +24,7 @@ type pretendCluster struct {
 	underWay  []message      // messages that are sent, and did not arrive yet
 	blocked   map[route]bool // on these routes every message gets lost
 	watch     func(message)  // is called with every message that is sent; can be nil
+	disks     int64          // how many disks there have been
 	replaced  int            // how many changes had to go, because a leader had something else
 	forgotten int            // how many changes brokers have dropped from their memory
 	history   []happening    // for when something goes wrong
@@ -46,6 +47,7 @@ type (
 	ballot struct { // the vote of a broker in a term
 		term  int64
 		voter int32
+		disk  int64
 	}
 	place struct{ number, term int64 }
 )
@@ -61,9 +63,13 @@ type pretendBroker struct {
 	// does not get back what is older than its oldest change.
 	term       int64
 	votedFor   int32
+	disk       int64
+	newcomer   bool
 	journal    []entry
 	checkpoint int64 // the last change that is in its checkpoint, or 0
 	oldest     int64 // the oldest change that it still has, or 0
+
+	lost []entry // what was in its journal before it became a newcomer
 }
 
 // newPretendCluster returns some brokers that were just started for the first time.
@@ -78,7 +84,8 @@ func newPretendCluster(t testing.TB, brokers int) *pretendCluster {
 		before:    make(map[place]int64),
 	}
 	for id := range int32(brokers) {
-		b := &pretendBroker{id: id + 1, votedFor: nobody}
+		c.disks++
+		b := &pretendBroker{id: id + 1, votedFor: nobody, disk: c.disks}
 		c.brokers = append(c.brokers, b)
 	}
 	for _, b := range c.brokers {
@@ -121,7 +128,7 @@ func (b *pretendBroker) remembers() remembered {
 		entries = []entry{{number: b.oldest, term: b.journal[b.oldest-1].term}}
 	}
 	entries = append(entries, b.journal[b.oldest:]...)
-	return remembered{term: b.term, votedFor: b.votedFor, entries: entries, checkpoint: b.checkpoint}
+	return remembered{term: b.term, votedFor: b.votedFor, disk: b.disk, newcomer: b.newcomer, entries: entries, checkpoint: b.checkpoint}
 }
 
 // makeCheckpoint lets a broker make a checkpoint of all that it has carried
@@ -135,9 +142,45 @@ func (c *pretendCluster) makeCheckpoint(id int32, oldest int64) {
 	c.check(b, int64(len(b.journal)))
 }
 
+// copyOf returns a copy of everything that a broker has carried out so far.
+func (c *pretendCluster) copyOf(id int32) []entry {
+	b := c.broker(id)
+	return slices.Clone(b.journal[:b.carriedOut])
+}
+
+// putCopy gives a broker such a copy, unless it is of no use to it. Then it has
+// that in the place of its own journal, and a checkpoint that stands for all of
+// it.
+func (c *pretendCluster) putCopy(id int32, journal []entry) (used bool) {
+	b := c.broker(id)
+	last := journal[len(journal)-1]
+	if !b.raft.canUse(last) {
+		return false
+	}
+	b.raft.startFrom(last)
+	unsaved := b.raft.unsaved()
+	b.term, b.votedFor, b.newcomer = unsaved.term, unsaved.votedFor, unsaved.newcomer
+	b.journal, b.checkpoint, b.oldest, b.carriedOut = journal, last.number, last.number, last.number
+	b.raft.saved()
+	c.check(b, 0)
+	return true
+}
+
 // kill stops a broker in the middle of whatever it was doing.
 func (c *pretendCluster) kill(id int32) {
 	c.broker(id).raft = nil
+}
+
+// loseDisk kills a broker and takes its disk away. When it is started again, it
+// has an empty one.
+func (c *pretendCluster) loseDisk(id int32) {
+	b := c.broker(id)
+	c.disks++
+	lost := b.journal
+	if b.newcomer {
+		lost = b.lost // what it has promised was on the disk before
+	}
+	*b = pretendBroker{id: id, votedFor: nobody, disk: c.disks, newcomer: true, lost: lost}
 }
 
 // never is for work: the broker is not killed.
@@ -160,7 +203,7 @@ func (c *pretendCluster) work(b *pretendBroker, killAfter int) {
 		func() { c.send(r.takeRequests()) },
 		func() {
 			if unsaved.newVote {
-				b.term, b.votedFor = unsaved.term, unsaved.votedFor
+				b.term, b.votedFor, b.newcomer = unsaved.term, unsaved.votedFor, unsaved.newcomer
 			}
 		},
 		func() {
@@ -193,7 +236,7 @@ func (c *pretendCluster) send(messages []message) {
 	for _, m := range messages {
 		// A broker has one vote in a term, even if it was killed in between.
 		if answer, ok := m.body.(voteAnswer); ok && answer.yes && !answer.trial {
-			b := ballot{m.term, m.from}
+			b := ballot{m.term, m.from, c.broker(m.from).disk}
 			if other, voted := c.votes[b]; voted && other != m.to {
 				c.failf("broker %d voted in term %d for broker %d, and now for broker %d", m.from, m.term, other, m.to)
 			}
@@ -221,10 +264,16 @@ func (c *pretendCluster) carryOut(b *pretendBroker, entries []entry) {
 			}
 			continue
 		}
-		// It is the first broker that carries out this change.
+		// It is the first broker that carries out this change. A broker can say
+		// that it has the change, and then lose its disk. That is fine: until it
+		// has the change again, it does not vote.
 		copies := 0
 		for _, other := range c.brokers {
-			if e.number <= int64(len(other.journal)) && same(e, other.journal[e.number-1]) {
+			journal := other.journal
+			if other.newcomer {
+				journal = other.lost
+			}
+			if e.number <= int64(len(journal)) && same(e, journal[e.number-1]) {
 				copies++
 			}
 		}
@@ -262,7 +311,8 @@ func (c *pretendCluster) check(b *pretendBroker, after int64) {
 		return
 	}
 	saved := r.part(r.entries[0].number, r.savedEntries)
-	if b.term != r.savedTerm || b.votedFor != r.savedVote || b.oldest != r.entries[0].number || !slices.EqualFunc(b.journal[b.oldest:], saved, same) {
+	if b.term != r.savedTerm || b.votedFor != r.savedVote || b.newcomer != r.savedNewcomer ||
+		b.oldest != r.entries[0].number || !slices.EqualFunc(b.journal[b.oldest:], saved, same) {
 		c.failf("broker %d has something else on its disk than it thinks", b.id)
 	}
 	if r.role != leading {
@@ -330,6 +380,8 @@ func (m message) String() string {
 		what = fmt.Sprintf("after change %d of term %d comes %q, and %d count", body.after, body.afterTerm, showAll(body.entries), body.committed)
 	case appendAnswer:
 		what = fmt.Sprintf("that fits: %t, I have %d", body.fits, body.has)
+	case diskList:
+		what = fmt.Sprintf("I have seen nothing yet, and there are the disks %v", body.disks)
 	}
 	return fmt.Sprintf("%d to %d in term %d: %s", m.from, m.to, m.term, what)
 }
@@ -1165,6 +1217,18 @@ func TestAMessageStaysAsItIs(t *testing.T) {
 	if got := showAll(request.body.(appendRequest).entries); got != "x1 y1" {
 		t.Errorf("the old request has the changes %q now, want %q", got, "x1 y1")
 	}
+
+	// It is the same with the list of disks.
+	r = newcomer()
+	r.tick()
+	list := r.takeRequests()[0].body.(diskList)
+	r.receive(message{from: 2, to: 1, body: diskList{disks: []int64{0, 7, 0}}})
+	if want := []int64{5, 7, 0}; !slices.Equal(r.disks, want) {
+		t.Fatalf("the broker knows of the disks %v, want %v", r.disks, want)
+	}
+	if want := []int64{5, 0, 0}; !slices.Equal(list.disks, want) {
+		t.Errorf("the old list is %v now, want %v", list.disks, want)
+	}
 }
 
 // A broker says that something does not fit, and from where on the leader should
@@ -1252,8 +1316,8 @@ func TestForgettingOldChanges(t *testing.T) {
 	}
 }
 
-// A broker was away for so long that nobody has the changes any more that it
-// needs. The leader only tells it that there is a leader.
+// A broker was away for so long that the leader does not have the changes any more
+// that it needs. The leader tells it so, and nothing else.
 func TestABrokerThatIsTooFarBehind(t *testing.T) {
 	c := newPretendCluster(t, 3)
 	c.elect(1)
@@ -1285,13 +1349,105 @@ func TestABrokerThatIsTooFarBehind(t *testing.T) {
 	if !c.broker(1).raft.peer(3).lost || c.broker(1).raft.peer(2).lost {
 		t.Errorf("the leader does not know which of the others is too far behind")
 	}
+	if !c.broker(3).raft.needsCopy || c.broker(2).raft.needsCopy {
+		t.Errorf("the brokers themselves do not know which of them is too far behind")
+	}
 	c.watch = nil
 
-	// Broker 2 has not forgotten anything yet. When it leads, broker 3 gets
-	// everything.
+	// Broker 3 waits for a copy, and then broker 1 dies. Broker 2 cannot do
+	// anything without broker 3 now. But it has not forgotten anything yet, so it
+	// can give broker 3 what it needs.
+	c.kill(1)
 	c.elect(2)
 	c.pass(2)
 	c.expect(3, "-1 a1 b1 c1 -2", 5)
+	if c.broker(3).raft.needsCopy {
+		t.Errorf("broker 3 has everything, and still wants a copy")
+	}
+}
+
+// A broker that is too far behind gets a copy of everything that the leader has
+// carried out. After that the journal goes on.
+func TestACopy(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(3)
+	c.add(3, "a")
+	c.deliver()
+	c.pass(1)
+	c.cutOff(3)
+	c.add(3, "x", "y", "z") // nobody is ever going to have these
+	c.elect(1)
+	c.add(1, "b", "c")
+	c.deliver()
+	c.pass(1)
+	c.makeCheckpoint(1, 5)
+	c.heal()
+	c.pass(2)
+	c.expect(3, "-1 a1 x1 y1 z1", 2)
+
+	early := c.copyOf(1)
+	c.add(1, "d")
+	c.deliver()
+	if !c.putCopy(3, early) {
+		t.Fatal("broker 3 has no use for the copy")
+	}
+	c.expect(3, "-1 a1 -2 b2 c2", 5)
+	c.pass(2)
+	c.expect(3, "-1 a1 -2 b2 c2 d2", 6)
+
+	// It is there after a restart, too, and the broker can lead with it.
+	c.restart(3)
+	c.elect(3)
+	c.pass(1)
+	for id := int32(1); id <= 3; id++ {
+		c.expect(id, "-1 a1 -2 b2 c2 d2 -3", 7)
+	}
+}
+
+// A copy takes a while. When it is there, the broker may not need it any more.
+func TestWhichCopiesAreOfUse(t *testing.T) {
+	journal := []entry{{number: 1, term: 1}, {number: 2, term: 1}, {number: 3, term: 2}, {number: 4, term: 2}}
+	r := rulesFor(1, []int32{2, 3}, 4, nobody, journal, func(int) int { return 0 })
+	r.committed = 2
+	for _, c := range []struct {
+		number, term int64
+		want         bool
+	}{
+		{1, 1, false}, {2, 1, false}, // it has carried that out itself
+		{3, 2, false}, {4, 2, false}, // it has that in its journal
+		{3, 3, true}, {4, 3, true}, // it has something else there
+		{5, 2, true}, {9, 4, true},
+	} {
+		if got := r.canUse(entry{number: c.number, term: c.term}); got != c.want {
+			t.Errorf("a copy up to change %d of term %d: is it of use? %t, want %t", c.number, c.term, got, c.want)
+		}
+	}
+}
+
+// Broker 2 gets a copy, and has not heard yet of the term that it is from. In it
+// is change 2 of term 2. Then broker 1 turns up, which still thinks that it leads
+// in term 1, and that broker 2 has the same journal. If broker 2 followed it,
+// broker 1 would think that its own change 2 counts. (The test that goes through
+// every situation has found this.)
+func TestACopyBringsItsTerm(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.pass(1)
+	c.cutOff(1)
+	c.elect(2)
+	c.pass(1)
+	c.expect(3, "-1 -2", 2)
+	c.loseDisk(2)
+	c.start(2)
+	c.kill(3) // it could tell broker 2 what it has missed
+	c.putCopy(2, c.copyOf(3))
+	c.restart(2)
+	c.heal()
+	c.add(1, "x")
+	c.pass(1)
+	c.expect(1, "-1 x1", 1)
+	c.expect(2, "-1 -2", 2)
+	c.expectRole(1, following, 2)
 }
 
 // It can look as if a broker were too far behind, and it is not. Here broker 3
@@ -1341,6 +1497,324 @@ func TestARequestAboutSomethingForgotten(t *testing.T) {
 		t.Errorf("the answer is %+v, want that it has 4 changes", answer)
 	}
 	c.expect(2, "-1 a1 b1 c1", 4)
+}
+
+// ---- empty disks ----
+
+// This is why a broker with an empty disk may not just go on. Brokers 1 and 3
+// have "a", so it counts, and a client was told that it is stored. Then broker 1
+// dies, and broker 3 loses its disk. Now there is nobody left who knows about
+// "a". If broker 3 voted for broker 2, the two of them would go on without it.
+func TestNobodyLeadsWithoutWhatCounts(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.blocked[route{1, 2}] = true
+	c.add(1, "a")
+	c.deliver()
+	c.expect(1, "-1 a1", 2)
+	c.kill(1)
+	c.loseDisk(3)
+	c.start(3)
+	c.heal()
+	c.pass(20 * electionTicks)
+	if leader := c.leader(); leader != nobody {
+		t.Fatalf("broker %d leads, and it does not have everything that counts", leader)
+	}
+
+	// Broker 1 is back, and can lead with the vote of broker 2. Now broker 3 gets
+	// everything, and then it is as good as the others.
+	c.start(1)
+	c.pass(5 * electionTicks)
+	if leader := c.leader(); leader != 1 || c.broker(3).newcomer {
+		t.Fatalf("broker %d leads, want broker 1. Broker 3 is a newcomer: %t", leader, c.broker(3).newcomer)
+	}
+	c.expect(3, showAll(c.broker(1).journal), int64(len(c.broker(1).journal)))
+	c.kill(1)
+	c.pass(5 * electionTicks)
+	if leader := c.leader(); leader == nobody {
+		t.Errorf("two brokers have everything, and nobody leads")
+	}
+}
+
+// A newcomer gets every change, and says so. But that does not make them count,
+// and it does not vote.
+func TestANewcomer(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.pass(1)
+	c.loseDisk(3)
+	c.start(3)
+	c.kill(2)
+	c.add(1, "a", "b")
+	c.deliver()
+	c.pass(3)
+	c.expect(1, "-1 a1 b1 -1", 1) // the last one is for the newcomer
+	c.expect(3, "-1 a1 b1 -1", 1)
+
+	r := c.broker(3).raft
+	for _, trial := range []bool{true, false} {
+		r.receive(message{from: 2, to: 3, term: 9, body: voteRequest{trial: trial, lastNumber: 9, lastTerm: 9}})
+		if answer := r.takeAnswers()[0].body.(voteAnswer); answer.yes {
+			t.Errorf("a newcomer votes for broker 2 (trial: %t)", trial)
+		}
+	}
+	c.restart(3)
+	for range 5 * electionTicks {
+		c.tick(3)
+	}
+	c.expectRole(3, following, 1)
+	if r := c.broker(3).raft; r.leader != nobody {
+		t.Errorf("a newcomer has not heard anything for a long time, and thinks that broker %d leads", r.leader)
+	}
+
+	// With broker 2 there are two brokers that keep their promises.
+	c.start(2)
+	c.elect(1)
+	c.pass(3)
+	c.expect(3, "-1 a1 b1 -1 -2 -2", 6)
+	if c.broker(3).newcomer {
+		t.Errorf("broker 3 has everything, and is still a newcomer")
+	}
+}
+
+// The newcomer gets the last change that it needs, and in the same request it
+// hears that this one counts. It is still a newcomer until its disk has the
+// change. Otherwise the power could go out in between.
+func TestANewcomerWaitsForItsDisk(t *testing.T) {
+	r := newRaft(3, []int32{1, 2}, remembered{votedFor: nobody, entries: []entry{{}}, disk: 7, newcomer: true}, func(int) int { return 0 })
+	request := appendRequest{entries: []entry{{number: 1, term: 1}, {number: 2, term: 1}}, committed: 2, newcomer: 7, enough: 2}
+	arrives := func(request appendRequest) (newcomer int64) {
+		r.receive(message{from: 1, to: 3, term: 1, body: request})
+		r.saved()
+		return r.takeAnswers()[0].body.(appendAnswer).newcomer
+	}
+	if newcomer := arrives(request); newcomer != 7 || !r.newcomer {
+		t.Errorf("the disk does not have change 2 yet, and the broker says that it is newcomer %d, want 7", newcomer)
+	}
+	other := request
+	other.newcomer = 6
+	if newcomer := arrives(other); newcomer != 7 {
+		t.Errorf("a request for another disk arrived, and the broker says that it is newcomer %d, want 7", newcomer)
+	}
+	if newcomer := arrives(request); newcomer != 0 || r.newcomer {
+		t.Errorf("the disk has everything, and the broker says that it is newcomer %d, want 0", newcomer)
+	}
+}
+
+// Broker 3 loses its disk, is a newcomer, and gets over it. Then it loses the
+// next one. What was enough for the first one is not enough now: it has promised
+// more since.
+func TestANewcomerAgain(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.loseDisk(3)
+	c.start(3)
+	c.pass(3)
+	c.expect(3, "-1 -1", 2)
+	c.blocked[route{1, 2}] = true
+	c.add(1, "a") // it counts because broker 3 has it
+	c.deliver()
+	c.expect(1, "-1 -1 a1", 3)
+
+	c.loseDisk(3)
+	c.start(3)
+	c.pass(3)
+	if !c.broker(3).newcomer {
+		t.Errorf("broker 2 does not have everything yet, and broker 3 is not a newcomer any more")
+	}
+	c.heal()
+	c.pass(3)
+	c.expect(3, "-1 -1 a1 -1", 4)
+	if c.broker(3).newcomer {
+		t.Errorf("broker 3 is still a newcomer")
+	}
+}
+
+// An answer arrives late, and it was sent before the disk was lost. For a moment
+// the leader thinks that broker 3 still has what it had. That does no harm, and
+// the next answer puts it right.
+func TestAnAnswerFromBeforeTheDiskWasLost(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.add(1, "a", "b")
+	c.deliver()
+	c.loseDisk(3)
+	c.start(3)
+	c.blocked[route{1, 2}] = true
+	c.pass(1)
+	leader := c.broker(1).raft
+	c.arrive(message{from: 3, to: 1, term: 1, body: appendAnswer{fits: true, has: 3}})
+	if p := leader.peer(3); p.newcomer != 0 || p.has != 3 {
+		t.Fatalf("this story does not show what it is meant to show")
+	}
+	c.pass(2)
+	if p := leader.peer(3); p.newcomer != c.broker(3).disk {
+		t.Errorf("the leader does not know that broker 3 is a newcomer")
+	}
+	c.heal()
+	c.pass(3)
+	c.expect(3, showAll(c.broker(1).journal), int64(len(c.broker(1).journal)))
+	if c.broker(3).newcomer {
+		t.Errorf("broker 3 is still a newcomer")
+	}
+}
+
+// A leader is only in touch with a newcomer. Nothing that it adds can count, so
+// it stops.
+func TestALeaderWithNobodyButANewcomer(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.pass(1)
+	c.kill(2)
+	c.loseDisk(3)
+	c.start(3)
+	c.pass(electionTicks / 2)
+	c.expectRole(1, leading, 1)
+	c.pass(electionTicks)
+	if c.broker(1).raft.role == leading {
+		t.Errorf("broker 1 still leads")
+	}
+}
+
+// ---- the very first start ----
+
+// newcomer returns the rules for broker 1 of three, with the empty disk 5.
+func newcomer() *raft {
+	disk := nothingYet()
+	disk.disk, disk.newcomer = 5, true
+	return newRaft(1, []int32{2, 3}, disk, func(int) int { return 0 })
+}
+
+// newcomers makes a cluster of brokers that all have empty disks.
+func newcomers(t *testing.T, brokers int) *pretendCluster {
+	c := newPretendCluster(t, brokers)
+	for _, b := range c.brokers {
+		c.loseDisk(b.id)
+	}
+	return c
+}
+
+// All brokers are started for the first time. As long as one of them is missing,
+// the others wait. It could be the one that knows better.
+func TestTheVeryFirstStart(t *testing.T) {
+	for brokers := 2; brokers <= 5; brokers++ {
+		c := newcomers(t, brokers)
+		for _, b := range c.brokers[1:] {
+			c.start(b.id)
+		}
+		c.pass(5 * electionTicks)
+		for _, b := range c.brokers[1:] {
+			if !b.newcomer || b.term != 0 {
+				t.Errorf("%d of %d brokers are there, and broker %d has begun (term %d)", brokers-1, brokers, b.id, b.term)
+			}
+		}
+		c.start(1)
+		c.pass(5 * electionTicks)
+		if c.leader() == nobody {
+			t.Fatalf("all %d brokers are there, and nobody leads", brokers)
+		}
+		for _, b := range c.brokers {
+			if b.newcomer {
+				t.Errorf("broker %d of %d is still a newcomer", b.id, brokers)
+			}
+		}
+	}
+}
+
+// Two brokers have lost their disks, and the third one was cut off. It has heard
+// of an election. That is all it knows, and it is enough: this is not the first
+// start.
+func TestSomebodyKnowsBetter(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.add(1, "a")
+	c.deliver()
+	c.loseDisk(1)
+	c.loseDisk(2)
+	c.cutOff(3)
+	c.start(1)
+	c.start(2)
+	c.pass(5 * electionTicks)
+	c.heal()
+	c.pass(20 * electionTicks)
+	if leader := c.leader(); leader != nobody {
+		t.Errorf("broker %d leads, and it does not have everything that counts", leader)
+	}
+
+	// Somebody can also know better because it has heard of an election just now,
+	// or because the file with its vote is gone, but not its journal. Then it tells
+	// nobody that this is the first start, and does not believe it when others do.
+	hears, finds := newcomer(), newcomer()
+	hears.receive(message{from: 2, to: 1, term: 3, body: voteAnswer{}})
+	finds.entries = append(finds.entries, entry{number: 1, term: 1})
+	for _, r := range []*raft{hears, finds} {
+		r.tick()
+		if len(r.takeRequests()) != 0 {
+			t.Errorf("a broker that knows better sends a list of disks")
+		}
+		for _, from := range []int32{2, 3} {
+			r.receive(message{from: from, to: 1, body: diskList{disks: []int64{5, 6, 7}}})
+		}
+		if !r.newcomer {
+			t.Errorf("a broker that knows better thinks that this is the very first start")
+		}
+	}
+}
+
+// All others wait for the last broker. When it is there, nobody is in a hurry.
+// Otherwise all of them would stand for election at the same moment, and split the
+// votes.
+func TestNobodyIsInAHurryAtTheVeryFirstStart(t *testing.T) {
+	r := newcomer()
+	for range 5 * electionTicks {
+		r.tick()
+	}
+	for _, from := range []int32{2, 3} {
+		r.receive(message{from: from, to: 1, body: diskList{disks: []int64{5, 6, 7}}})
+	}
+	r.tick()
+	if r.newcomer || r.role != following {
+		t.Errorf("after the last broker has come, this one is a newcomer: %t, and has the role %d, want that it waits a little", r.newcomer, r.role)
+	}
+}
+
+// Broker 1 has an empty disk, and asks around. Broker 2 has not seen anything
+// yet. After that it hears of an election. Broker 3 was there in that election,
+// and now it loses its disk, so it has not seen anything either. If broker 1 only
+// counted who says so, it would think that this is the very first start. (The
+// test that goes through every situation has found this.)
+func TestListsFromDifferentMoments(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.cutOff(2)
+	c.elect(1)
+	c.loseDisk(1)
+	c.start(1)
+	c.heal()
+	c.blocked[route{3, 1}] = true
+	c.blocked[route{3, 2}] = true
+	c.tick(2)
+	c.tick(1)
+	c.deliver()
+	c.tick(2)
+	c.deliver()
+	if disks := c.broker(1).raft.peer(2).disks; disks[0] != c.broker(1).disk || disks[1] != c.broker(2).disk {
+		t.Fatalf("broker 1 has the list %v from broker 2, and this story does not show what it is meant to show", disks)
+	}
+
+	c.broker(2).raft.hearOf(1)
+	c.work(c.broker(2), never)
+	c.loseDisk(3)
+	c.start(3)
+	c.heal()
+	c.cutOff(2)
+	for range 5 {
+		c.tick(1)
+		c.tick(3)
+		c.deliver()
+	}
+	if !c.broker(1).newcomer || !c.broker(3).newcomer {
+		t.Errorf("there was an election, and a broker thinks that this is the very first start")
+	}
 }
 
 // ---- which changes count ----
@@ -1538,6 +2012,15 @@ func TestMessagesFromStrangers(t *testing.T) {
 	r.receive(message{from: 4, to: 1, term: 9, body: voteRequest{}})
 	if r.term != 1 || len(r.takeAnswers()) != 0 {
 		t.Errorf("a broker that nobody knows began term %d, and got an answer", r.term)
+	}
+
+	// This one is known, but it does not know how many brokers there are.
+	r = newcomer()
+	for _, disks := range [][]int64{nil, {5}, {5, 6}, {5, 6, 7, 8}} {
+		r.receive(message{from: 3, to: 1, body: diskList{disks: disks}})
+	}
+	if !slices.Equal(r.disks, []int64{5, 0, 0}) {
+		t.Errorf("the broker has learned of the disks %v from lists that are too short or too long", r.disks)
 	}
 }
 

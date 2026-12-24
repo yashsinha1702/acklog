@@ -43,6 +43,9 @@ func (h *journalByHand) start(dir string) {
 	}
 	h.journal = newJournal(files, newVoteFile(dir, 1, 3))
 	h.send = func(m message) {
+		if _, isList := m.body.(diskList); isList {
+			return // this is only for the very first start
+		}
 		h.note("to %d in term %d: %s", m.to, m.term, inShort(m))
 		if _, leads := m.body.(appendRequest); leads {
 			// From now on the others can send their clients here (see ask in

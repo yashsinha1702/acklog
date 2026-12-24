@@ -671,7 +671,7 @@ func (j *journal) open(others []int32, checkpoint entry) error {
 		return err
 	}
 
-	j.raft = newRaft(j.vote.id, others, remembered{term, votedFor, entries, checkpoint.number}, rand.IntN)
+	j.raft = newRaft(j.vote.id, others, remembered{term: term, votedFor: votedFor, entries: entries, checkpoint: checkpoint.number}, rand.IntN)
 	for _, e := range j.raft.takeCommitted() {
 		if len(e.change) == 0 {
 			continue

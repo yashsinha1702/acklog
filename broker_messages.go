@@ -8,7 +8,7 @@ package main
 //
 //	bytes  what
 //	2      the api key 10000, which Kafka does not use
-//	2      the version of all this, now 1
+//	2      the version of all this, now 2
 //	4      a number that nobody looks at (Kafka's correlation ID)
 //	...    a name, for whoever watches the network (a 2-byte length, then the text)
 //	4      the ID of the broker that says hello
@@ -21,7 +21,7 @@ package main
 // link in cluster.go). A message has:
 //
 //	4      checksum (CRC-32C) of the rest
-//	1      which of the four kinds it is
+//	1      which of the five kinds it is
 //	8      the term of the broker that sends it
 //	...    the fields of that kind, in the order in which they are in raft.go
 //
@@ -38,7 +38,7 @@ import (
 
 const (
 	apiKeyHello  int16 = 10000
-	helloVersion int16 = 1
+	helloVersion int16 = 2
 
 	// maxBrokerFrameSize is how long a message can be. The changes in it have
 	// maxAppend bytes in all at most, and then one more change (see nextAppend).
@@ -51,6 +51,7 @@ const (
 	kindVoteAnswer    int8 = 2
 	kindAppendRequest int8 = 3
 	kindAppendAnswer  int8 = 4
+	kindDiskList      int8 = 5
 )
 
 var errDamagedMessage = errors.New("a message from another broker was damaged on the way")
@@ -78,8 +79,7 @@ func isHello(request []byte) bool {
 	return len(request) >= 2 && int16(binary.BigEndian.Uint16(request)) == apiKeyHello
 }
 
-func readHello(request []byte) (hello, error) {
-	r := &reader{buf: request}
+func readHello(r *reader) (hello, error) {
 	r.int16() // the api key
 	if version := r.int16(); version != helloVersion && r.err == nil {
 		return hello{}, fmt.Errorf("another broker talks version %d, and this one talks version %d: all brokers need the same version of acklog", version, helloVersion)
@@ -123,11 +123,22 @@ func messageFrame(m message) []byte {
 			w.bytes(e.change)
 		}
 		w.int64(body.committed)
+		w.bool(body.tooFarBehind)
+		w.int64(body.newcomer)
+		w.int64(body.enough)
 	case appendAnswer:
 		w.int8(kindAppendAnswer)
 		w.int64(m.term)
 		w.bool(body.fits)
 		w.int64(body.has)
+		w.int64(body.newcomer)
+	case diskList:
+		w.int8(kindDiskList)
+		w.int64(m.term)
+		w.arrayLength(len(body.disks))
+		for _, disk := range body.disks {
+			w.int64(disk)
+		}
 	default:
 		panic(fmt.Sprintf("there is no way to send a %T", m.body))
 	}
@@ -163,9 +174,19 @@ func readMessage(frame []byte) (message, error) {
 			body.entries = append(body.entries, e)
 		}
 		body.committed = r.int64()
+		body.tooFarBehind = r.bool()
+		body.newcomer = r.int64()
+		body.enough = r.int64()
 		m.body = body
 	case kindAppendAnswer:
-		m.body = appendAnswer{fits: r.bool(), has: r.int64()}
+		m.body = appendAnswer{fits: r.bool(), has: r.int64(), newcomer: r.int64()}
+	case kindDiskList:
+		var body diskList
+		count := r.arrayLength()
+		for i := 0; i < count && r.err == nil; i++ {
+			body.disks = append(body.disks, r.int64())
+		}
+		m.body = body
 	default:
 		return message{}, fmt.Errorf("another broker sent a message of kind %d, which this version of acklog does not know", kind)
 	}

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/rand"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -16,14 +17,16 @@ var (
 
 // Random games. Clients add changes, and everything that can go wrong does:
 // messages get lost, come late, twice or in another order, connections break in
-// one direction or in both, clocks run at different speeds, and brokers are
-// killed between any two steps of their work. Now and then a broker makes a
-// checkpoint, and forgets old changes.
+// one direction or in both, clocks run at different speeds, brokers are killed
+// between any two steps of their work, and disks are lost. Now and then a broker
+// makes a checkpoint, and forgets old changes. One that is too far behind then
+// gets a copy, and a lot can happen before it has it.
 //
 // The cluster checks after every step that Raft keeps its promises. When a game
 // is over, everything is repaired. Then the brokers have to find one leader,
-// have the same journal, and take new changes. Only a broker that is too far
-// behind may be left out.
+// have the same journal, and take new changes. Only if so many disks are lost
+// that most of the brokers are newcomers, it can be that nobody can lead any more.
+// That is better than to go on without something that counts.
 //
 // If a game goes wrong, it can be played again:
 //
@@ -37,10 +40,10 @@ func TestRaftGames(t *testing.T) {
 		g.addTo(totals)
 	}
 	for _, what := range slices.Sorted(maps.Keys(totals)) {
-		t.Logf("%-50s %9d", what, totals[what])
-		enough := int(*raftGames)
-		if what == tooFarBehind {
-			enough /= 10 // this can only happen once in a game
+		t.Logf("%-60s %9d", what, totals[what])
+		enough := int(*raftGames) / 2
+		if strings.HasSuffix(what, "in the end") || strings.HasPrefix(what, "copy") {
+			enough /= 100 // it can only happen once in a game, or a lot has to happen first
 		}
 		if *raftGames >= 1000 && totals[what] < enough {
 			t.Errorf("%q came up only %d times in %d games", what, totals[what], *raftGames)
@@ -48,13 +51,12 @@ func TestRaftGames(t *testing.T) {
 	}
 }
 
-const tooFarBehind = "broker too far behind in the end"
-
 type raftGame struct {
 	*pretendCluster
 	seed   int64
 	dice   *rand.Rand
-	late   []message // copies of old messages, which are going to turn up again
+	late   []message         // copies of old messages, which are going to turn up again
+	copies map[int32][]entry // the copies that brokers are going to get
 	counts map[string]int
 	added  int // how many changes the clients have added
 
@@ -64,6 +66,8 @@ type raftGame struct {
 	network  int                    // how many of the messages arrive in a round, in percent
 	deadly   int                    // how often a broker is killed while it works, in 1,000 times
 	polite   bool                   // whether brokers ask before they stand for election
+	careless bool                   // whether the disks of most of the brokers may be lost
+	copying  int                    // how long it takes until a copy arrives
 }
 
 func newRaftGame(t testing.TB, seed int64) *raftGame {
@@ -74,10 +78,13 @@ func newRaftGame(t testing.TB, seed int64) *raftGame {
 		pretendCluster: newPretendCluster(t, oneOf(3, 3, 3, 3, 5, 5, 5, 4, 2, 1)),
 		seed:           seed,
 		dice:           dice,
+		copies:         make(map[int32][]entry),
 		counts:         make(map[string]int),
 		network:        oneOf(30, 60, 100, 150),
 		deadly:         oneOf(0, 2, 5, 20),
 		polite:         oneOf(0, 1) == 1,
+		careless:       oneOf(0, 0, 0, 0, 1) == 1,
+		copying:        oneOf(2, 10),
 	}
 	g.random = dice.Intn
 	g.maxAppend = oneOf(1, 50, 1000) // from one change at a time to all at once
@@ -93,13 +100,15 @@ func newRaftGame(t testing.TB, seed int64) *raftGame {
 		g.troubles = append(g.troubles, slices.Repeat([]func(*pretendBroker){trouble}, times)...)
 	}
 	likely(40, g.clientAdds)
-	likely(10, g.startAll)
+	likely(oneOf(2, 10), g.startAll)
 	likely(10, g.repairConnections)
 	likely(2*oneOf(0, 1, 1, 3), g.breakConnections)
 	likely(3*oneOf(0, 1, 1, 3), g.losePatience)
 	likely(6*oneOf(0, 1, 1, 3), g.takeOver)
 	likely(3*oneOf(0, 1, 1, 3), g.killOne)
-	likely(5*oneOf(0, 1, 1, 3), g.forgetSomething)
+	likely(10*oneOf(0, 1, 1, 3), g.forgetSomething)
+	likely(oneOf(0, 1, 1, 3), g.loseOneDisk)
+	likely(30, g.giveCopies)
 	likely(10*oneOf(0, 1, 1, 3), g.loseMessage)
 	likely(5*oneOf(0, 1, 1, 3), g.copyMessages)
 	return g
@@ -272,7 +281,7 @@ func (g *raftGame) breakConnections(b *pretendBroker) {
 
 // losePatience lets a broker want to lead, whether or not there is a leader.
 func (g *raftGame) losePatience(b *pretendBroker) {
-	if b.raft == nil || b.raft.role == leading {
+	if !b.mayStand() {
 		return
 	}
 	if g.polite {
@@ -291,7 +300,7 @@ func (g *raftGame) losePatience(b *pretendBroker) {
 // often gives a new leader while the old one still thinks that it leads.
 func (g *raftGame) takeOver(b *pretendBroker) {
 	leader := g.leadingOne()
-	if leader == nil || leader == b || b.raft == nil {
+	if leader == nil || leader == b || !b.mayStand() {
 		return
 	}
 	g.happens("leader cut off, and another one stood")
@@ -322,6 +331,58 @@ func (g *raftGame) forgetSomething(b *pretendBroker) {
 	g.happens("checkpoint made")
 	g.note("broker %d makes a checkpoint after change %d, and forgets what comes before change %d", b.id, b.carriedOut, oldest)
 	g.makeCheckpoint(b.id, oldest)
+}
+
+// loseOneDisk takes the disk of a broker away. Not everybody may lose what they
+// know: one other broker at least has to have heard of an election. Otherwise
+// this would look like the very first start, and there is no way to tell.
+func (g *raftGame) loseOneDisk(b *pretendBroker) {
+	b = g.victim(b)
+	know, somebodyKnows := 0, false
+	for _, other := range g.brokers {
+		if other != b {
+			if !other.newcomer {
+				know++
+			}
+			somebodyKnows = somebodyKnows || other.term > 0
+		}
+	}
+	if !somebodyKnows || know <= len(g.brokers)/2 && !b.newcomer && !g.careless {
+		return
+	}
+	g.happens("disk lost")
+	if b.newcomer {
+		g.happens("disk of a newcomer lost")
+	}
+	g.note("broker %d is killed, and its disk is gone", b.id)
+	g.loseDisk(b.id)
+}
+
+// giveCopies looks after the brokers that need a copy. One is taken from a broker
+// that thinks that it leads, and it arrives a little or a lot later. By then the
+// broker may have got on by itself, or somebody else leads, or it was killed.
+func (g *raftGame) giveCopies(*pretendBroker) {
+	for _, b := range g.brokers {
+		if b.raft == nil {
+			continue
+		}
+		if journal := g.copies[b.id]; journal != nil && g.dice.Intn(g.copying) == 0 {
+			delete(g.copies, b.id)
+			g.note("broker %d gets a copy up to change %d", b.id, len(journal))
+			switch {
+			case !g.putCopy(b.id, journal):
+				g.happens("copy arrived that was of no use any more")
+			case b.raft.leader != g.leader():
+				g.happens("copy arrived, and there was another leader by now")
+			default:
+				g.happens("copy arrived")
+			}
+		}
+		if from := g.leadingOne(); from != nil && from.carriedOut > 0 && b.raft.needsCopy && g.copies[b.id] == nil {
+			g.note("broker %d makes a copy up to change %d for broker %d", from.id, from.carriedOut, b.id)
+			g.copies[b.id] = g.copyOf(from.id)
+		}
+	}
 }
 
 func (g *raftGame) loseMessage(*pretendBroker) {
@@ -368,46 +429,55 @@ func (g *raftGame) finish() {
 	g.note("everything is repaired")
 	g.heal()
 	g.startAll(nil)
+	know := 0
+	for _, b := range g.brokers {
+		if !b.newcomer {
+			know++
+		}
+	}
 	g.pass(20 * electionTicks)
 
 	leader := g.leader()
+	if leader == nobody && know <= len(g.brokers)/2 {
+		g.happens("too many disks lost in the end")
+		return
+	}
 	if leader == nobody {
 		g.failf("game %d: a long time after everything was repaired there is no leader", g.seed)
 	}
-	left := make(map[int32]string) // the brokers that are too far behind, with their journals
 	for _, b := range g.brokers {
-		if g.leftBehind(b, leader) {
-			g.happens(tooFarBehind)
-			left[b.id] = showAll(b.journal)
+		if p := g.broker(leader).raft.peer(b.id); p != nil && (p.lost != b.raft.needsCopy || (p.newcomer == b.disk) != b.newcomer) {
+			g.failf("game %d: the leader thinks that broker %d needs a copy: %t, and that it is a newcomer with disk %d", g.seed, b.id, p.lost, p.newcomer)
+		}
+		if b.raft.needsCopy {
+			g.happens("broker too far behind in the end")
+			if !g.putCopy(b.id, g.copyOf(leader)) {
+				g.failf("game %d: broker %d is too far behind, and a copy is of no use to it", g.seed, b.id)
+			}
 		}
 	}
+	g.pass(3)
 
 	g.add(leader, "last/")
 	g.deliver()
 	g.pass(1)
 	journal := showAll(g.broker(leader).journal)
 	for _, b := range g.brokers {
-		if p := g.broker(leader).raft.peer(b.id); p != nil && p.lost != g.leftBehind(b, leader) {
-			g.failf("game %d: whether broker %d is too far behind: the leader thinks %t", g.seed, b.id, p.lost)
-		}
-		if was, isLeft := left[b.id]; isLeft {
-			if showAll(b.journal) != was || b.raft.role != following {
-				g.failf("game %d: in the end broker %d is too far behind, and it has not just waited", g.seed, b.id)
-			}
-		} else if showAll(b.journal) != journal || b.carriedOut != int64(len(b.journal)) {
+		if showAll(b.journal) != journal || b.carriedOut != int64(len(b.journal)) {
 			g.failf("game %d: in the end broker %d has not carried out what is in the journal of the leader, broker %d", g.seed, b.id, leader)
 		}
 		if b.raft.leader != leader {
 			g.failf("game %d: in the end broker %d thinks that broker %d leads, and it is broker %d", g.seed, b.id, b.raft.leader, leader)
 		}
+		if b.newcomer {
+			g.failf("game %d: in the end broker %d is still a newcomer", g.seed, b.id)
+		}
 	}
 }
 
-// leftBehind says whether a broker does not have the oldest change that the
-// leader still has.
-func (c *pretendCluster) leftBehind(b *pretendBroker, leader int32) bool {
-	oldest := c.broker(leader).oldest
-	return int64(len(b.journal)) < oldest || oldest > 0 && !same(b.journal[oldest-1], c.broker(leader).journal[oldest-1])
+// mayStand says whether a broker can stand for election.
+func (b *pretendBroker) mayStand() bool {
+	return b.raft != nil && b.raft.role != leading && !b.raft.newcomer
 }
 
 // addTo adds up what has happened in this game and in others.

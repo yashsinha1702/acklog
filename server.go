@@ -299,7 +299,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 // listenTo takes in what another broker has to say, until the connection ends.
 // It has begun with a hello.
 func (s *Server) listenTo(conn net.Conn, request []byte) error {
-	h, err := readHello(request)
+	h, err := readHello(&reader{buf: request})
 	if err != nil {
 		return err
 	}

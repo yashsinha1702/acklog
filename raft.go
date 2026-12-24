@@ -43,9 +43,6 @@ package main
 // leader dies before enough others have the change. If the next leader does
 // not have it, the brokers that do replace it with what the leader has.
 //
-// All this holds as long as a broker remembers what was on its disk. It does
-// not hold for one that comes back with an empty disk and the same number.
-//
 // # Old changes
 //
 // The journal here is kept in memory, and it would grow for ever. But once a
@@ -54,8 +51,55 @@ package main
 // missing at its front has counted, so it is the same on all brokers.
 //
 // The leader cannot send what it has forgotten. A broker that needs more than
-// that is too far behind: it hears that the leader is alive, and gets nothing.
-// (Copying a checkpoint to it is a later step.)
+// that is too far behind, and the leader tells it so. Then it gets a copy of
+// everything that the leader has carried out (copy.go). The copy stands for all
+// changes up to a certain one, and the journal goes on after that.
+//
+// Getting a copy can take a long time, and meanwhile the broker goes on as
+// before. It votes, and if there is a new leader that still has the changes, it
+// takes them. It has to: the next leader may need it to get anything done.
+//
+// # A broker with an empty disk
+//
+// Everything above hangs on this: a broker keeps its promises. One that has lost
+// its disk cannot do that. It may have voted in this term, it may have said that
+// it has a change, and it knows nothing about it. If it just went on, it could
+// help somebody to lead who does not have everything that counts.
+//
+// So a broker that is started with an empty disk is a newcomer. It is sent
+// everything, like the others. But it does not vote, and its copies do not
+// count. It says so in all of its answers, with the number of its disk. That is
+// a random number, so no other disk has it.
+//
+// When the leader hears of a newcomer, it adds an empty change. As soon as that
+// one counts, and the newcomer has everything up to there, it is like the others
+// again. By then its old promises do not matter any more:
+//
+//   - The change counts without the newcomer. So most of the brokers have it, and
+//     they are brokers that know what they have promised.
+//   - Whatever the old disk has helped to make count was in the journal of the
+//     leader before that. Now the newcomer has it again.
+//   - Whoever has the old disk's vote for a later term cannot win with it. Most
+//     of the brokers have a better journal by now: one with this change in it.
+//
+// # The very first start
+//
+// In the beginning all brokers have empty disks. If nobody votes, nothing ever
+// begins. So every broker that has not seen anything yet, no election and no
+// change, tells the others which disks there are as far as it knows. When all of
+// them tell the same list, then there was a moment at which all of these disks
+// were there, and all of them were empty. So nobody has promised anything, and a
+// newcomer is like the others right away.
+//
+// It takes every single one of them. If one broker cannot be reached, the others
+// have to wait. Maybe that is the one that knows better, and they have all lost
+// their disks.
+//
+// Why a list, and not just "I have seen nothing"? Broker 2 may say that, and
+// after that hear of an election. Then broker 3, which knew about it all along,
+// loses its disk, and says the same. Put together, that looks like the very first
+// start to broker 1. But broker 2 has never heard of the new disk of broker 3 as
+// long as it had seen nothing itself, so the lists are not the same.
 //
 // # No network, no disk and no clock
 //
@@ -64,6 +108,7 @@ package main
 //	raft.tick()         a little time has passed
 //	raft.receive(m)     a message from another broker is here
 //	raft.add(change)    someone wants to add a change to the journal
+//	raft.startFrom(c)   this broker has a copy of everything up to a change
 //
 // After one or more of these there is work to do. It has to be done in this
 // order, and all of it, before the next thing happens:
@@ -140,9 +185,13 @@ type remembered struct {
 	// Everything up to this change is in the checkpoint. It is 0 if there is
 	// none yet.
 	checkpoint int64
+
+	disk     int64 // the number of the disk
+	newcomer bool  // whether it is a newcomer, see "A broker with an empty disk"
 }
 
-// nothingYet is what a broker remembers that is started for the first time.
+// nothingYet is what a broker remembers that has just been started for the first
+// time, if it is known that this is not because it has lost its disk.
 func nothingYet() remembered {
 	return remembered{votedFor: nobody, entries: []entry{{}}}
 }
@@ -153,14 +202,20 @@ type raft struct {
 	others []*peer
 	random func(n int) int // returns a random number from 0 to n-1
 
-	// These three are on the disk as well, see remembered.
+	// These four are on the disk as well, see remembered.
 	term     int64
 	votedFor int32
 	entries  []entry
+	newcomer bool
+
+	// The numbers of all disks, as far as this broker knows them. That of broker
+	// 1 is the first one. This is only for the very first start.
+	disks []int64
 
 	role      role
 	leader    int32 // who leads in this term, or nobody as long as it does not know
 	committed int64 // the number of the last change that counts
+	needsCopy bool  // it is too far behind, as it has heard from the leader
 
 	silence  int // for how many ticks it has not heard from a leader
 	patience int // after how many ticks of silence it wants to lead
@@ -168,28 +223,32 @@ type raft struct {
 	maxAppend int // the constant above; tests make it smaller
 
 	// What has to be done next, see the top of this file.
-	requests     []message
-	answers      []message
-	savedTerm    int64 // the term, the vote and the last change that the disk has
-	savedVote    int32
-	savedEntries int64
-	carriedOut   int64 // the last change that takeCommitted has returned
+	requests      []message
+	answers       []message
+	savedTerm     int64 // what the disk has of the four above; of the journal it is the last change
+	savedVote     int32
+	savedEntries  int64
+	savedNewcomer bool
+	carriedOut    int64 // the last change that takeCommitted has returned
 }
 
 // peer is another broker, and what this one knows about it at the moment.
 type peer struct {
 	id int32
 
-	saysYes bool // while asking or standing: it said yes
+	saysYes bool    // while asking or standing: it said yes
+	disks   []int64 // the last list of disks that it has sent, see "The very first start"
 
 	// While leading:
-	has     int64 // it has the same journal up to this change, on its disk
-	next    int64 // the first change that it is sent with the next request
-	waiting bool  // it has not answered the last request yet
-	due     bool  // it gets a request now, even if there is nothing to say
-	silence int   // for how many ticks it has not answered
-	heard   bool  // it has answered since this broker leads
-	lost    bool  // it is too far behind, and has said so itself
+	has      int64 // it has the same journal up to this change, on its disk
+	next     int64 // the first change that it is sent with the next request
+	waiting  bool  // it has not answered the last request yet
+	due      bool  // it gets a request now, even if there is nothing to say
+	silence  int   // for how many ticks it has not answered
+	heard    bool  // it has answered since this broker leads
+	lost     bool  // it is too far behind, and has said so itself
+	newcomer int64 // the number of its disk if it is a newcomer, or 0
+	enough   int64 // with everything up to this change it is not a newcomer any more
 }
 
 // isInTouch says whether the leader has heard from this broker lately. A new
@@ -205,8 +264,8 @@ func (p *peer) isUp() bool {
 	return p.heard && p.isInTouch()
 }
 
-// message is what one broker sends to another. The body is one of the four
-// types below.
+// message is what one broker sends to another. The body is one of the five types
+// below.
 type message struct {
 	from, to int32
 	term     int64 // the term of the broker that sends it
@@ -225,6 +284,13 @@ type voteAnswer struct {
 	yes   bool
 }
 
+// diskList says: I have not seen anything yet. And these are the numbers of all
+// disks, as far as I know. That of broker 1 is the first one, and 0 is for one
+// that I do not know.
+type diskList struct {
+	disks []int64
+}
+
 // appendRequest says: I am the leader. After the change with this number and
 // this term, the journal goes on like this.
 //
@@ -235,6 +301,13 @@ type appendRequest struct {
 	afterTerm int64
 	entries   []entry
 	committed int64 // every change up to this number counts
+
+	tooFarBehind bool // if these do not fit: the leader has forgotten what comes before them
+
+	// This is for the newcomer whose disk has this number: with everything up to
+	// this change, and when that counts, it is not a newcomer any more.
+	newcomer int64
+	enough   int64
 }
 
 // appendAnswer says whether the entries fit to the journal of the broker that
@@ -246,6 +319,8 @@ type appendAnswer struct {
 	// leader's, and its disk has it. If they do not fit: the leader should try
 	// again with the change after this one.
 	has int64
+
+	newcomer int64 // the number of its disk if it is a newcomer, or 0
 }
 
 // newRaft returns the rules for a broker that is started.
@@ -256,6 +331,8 @@ func newRaft(id int32, others []int32, disk remembered, random func(n int) int) 
 		term:       disk.term,
 		votedFor:   disk.votedFor,
 		entries:    disk.entries,
+		newcomer:   disk.newcomer,
+		disks:      make([]int64, len(others)+1),
 		leader:     nobody,
 		committed:  disk.checkpoint,
 		carriedOut: disk.checkpoint,
@@ -264,11 +341,12 @@ func newRaft(id int32, others []int32, disk remembered, random func(n int) int) 
 	for _, other := range others {
 		r.others = append(r.others, &peer{id: other})
 	}
+	r.disks[id-1] = disk.disk
 	if len(others) == 0 {
 		// There is nobody to ask. What is on its disk counts.
 		r.committed = r.last()
 	}
-	r.savedTerm, r.savedVote, r.savedEntries = r.term, r.votedFor, r.last()
+	r.savedTerm, r.savedVote, r.savedEntries, r.savedNewcomer = r.term, r.votedFor, r.last(), r.newcomer
 	r.bePatient()
 	return r
 }
@@ -282,6 +360,11 @@ func (r *raft) tick() {
 		if r.silence >= r.patience {
 			r.ask()
 		}
+		if r.sawNothing() {
+			for _, p := range r.others {
+				r.request(p, diskList{slices.Clone(r.disks)})
+			}
+		}
 		return
 	}
 
@@ -289,7 +372,7 @@ func (r *raft) tick() {
 	for _, p := range r.others {
 		p.due = true
 		p.silence++
-		if p.isInTouch() {
+		if p.isInTouch() && p.newcomer == 0 {
 			inTouch++
 		}
 	}
@@ -323,13 +406,7 @@ func (r *raft) receive(m message) {
 		return // a broker that nobody has told us about
 	}
 
-	if m.term > r.term {
-		// Someone has begun a new term. Whatever this broker was in the old
-		// one, that is over, and it has a new vote.
-		r.term = m.term
-		r.votedFor = nobody
-		r.follow(nobody)
-	}
+	r.hearOf(m.term)
 	old := m.term < r.term
 
 	switch body := m.body.(type) {
@@ -351,6 +428,21 @@ func (r *raft) receive(m message) {
 		if !old {
 			r.noteAnswer(from, body)
 		}
+	case diskList:
+		if r.sawNothing() && len(body.disks) == len(r.disks) {
+			from.disks, r.disks[from.id-1] = body.disks, body.disks[from.id-1]
+			r.compareDisks()
+		}
+	}
+}
+
+// hearOf looks whether somebody has begun a new term. Whatever this broker was in
+// the old one, that is over then, and it has a new vote.
+func (r *raft) hearOf(term int64) {
+	if term > r.term {
+		r.term = term
+		r.votedFor = nobody
+		r.follow(nobody)
 	}
 }
 
@@ -359,6 +451,13 @@ func (r *raft) receive(m message) {
 // ask is called when this broker has not heard from a leader for too long. It
 // asks the others whether they would vote for it.
 func (r *raft) ask() {
+	if r.newcomer {
+		// It cannot lead, because it may not have everything that counts. So it
+		// just waits for the next leader.
+		r.follow(nobody)
+		r.bePatient()
+		return
+	}
 	r.role = asking
 	r.requestVotes()
 }
@@ -383,6 +482,10 @@ func (r *raft) requestVotes() {
 
 // vote decides about a vote request, and returns whether the answer is yes.
 func (r *raft) vote(from *peer, request voteRequest) bool {
+	if r.newcomer {
+		return false // maybe its vote is gone already, and it does not know
+	}
+
 	// Whoever leads has to have every change that counts. So a broker only
 	// votes for someone whose journal is at least as good as its own. The
 	// better one is the one that ends with the newer term. If both end with
@@ -460,6 +563,23 @@ func (r *raft) follow(leader int32) {
 	r.leader = leader
 }
 
+// sawNothing says whether this broker has not seen anything yet, no election and
+// no change.
+func (r *raft) sawNothing() bool {
+	return r.term == 0 && r.last() == 0
+}
+
+// compareDisks is called when another broker has sent its list of disks. If all
+// lists are the same by now, this is the very first start.
+func (r *raft) compareDisks() {
+	for _, p := range r.others {
+		if !slices.Equal(p.disks, r.disks) {
+			return
+		}
+	}
+	r.newcomer = false
+}
+
 // bePatient begins to wait for the leader anew.
 func (r *raft) bePatient() {
 	r.silence = 0
@@ -501,6 +621,10 @@ func (r *raft) nextAppend(p *peer) appendRequest {
 		afterTerm: r.termOf(after),
 		entries:   slices.Clone(r.part(after, after+count)),
 		committed: r.committed,
+
+		tooFarBehind: r.tooFarBehind(p),
+		newcomer:     p.newcomer,
+		enough:       p.enough,
 	}
 }
 
@@ -510,7 +634,7 @@ func (r *raft) tooFarBehind(p *peer) bool {
 	return p.next <= r.entries[0].number
 }
 
-// appendEntries puts what the leader has sent into the journal of this broker.
+// appendEntries is called when a request from the leader arrives.
 func (r *raft) appendEntries(from *peer, request appendRequest) appendAnswer {
 	if r.role == leading {
 		// The one thing that these rules are there to prevent. It is better to
@@ -520,6 +644,26 @@ func (r *raft) appendEntries(from *peer, request appendRequest) appendAnswer {
 	r.follow(from.id)
 	r.bePatient()
 
+	answer := r.takeEntries(request)
+	if answer.fits {
+		r.needsCopy = false
+	} else if request.tooFarBehind {
+		r.needsCopy = true
+	}
+	disk := r.disks[r.id-1]
+	if r.newcomer && request.newcomer == disk && min(r.committed, r.savedEntries) >= request.enough {
+		// It is not enough to have the changes in memory. If the power went out
+		// now, this broker would come back without them, and vote.
+		r.newcomer = false
+	}
+	if r.newcomer {
+		answer.newcomer = disk
+	}
+	return answer
+}
+
+// takeEntries puts what the leader has sent into the journal of this broker.
+func (r *raft) takeEntries(request appendRequest) appendAnswer {
 	if request.after < r.entries[0].number {
 		// This broker has forgotten that part, because it has counted. And
 		// what counts is the same everywhere.
@@ -566,6 +710,14 @@ func (r *raft) noteAnswer(from *peer, answer appendAnswer) {
 		return
 	}
 	from.heard, from.silence = true, 0
+	if answer.newcomer != from.newcomer {
+		// It has a new disk, or it is not a newcomer any more. What it had on its
+		// old disk is gone.
+		from.newcomer, from.has = answer.newcomer, 0
+		if from.newcomer != 0 {
+			from.enough, _ = r.add(nil)
+		}
+	}
 	if answer.fits {
 		if answer.has < from.has {
 			return // this is about an older request
@@ -590,7 +742,11 @@ func (r *raft) noteAnswer(from *peer, answer appendAnswer) {
 func (r *raft) countCopies() {
 	have := []int64{r.savedEntries}
 	for _, p := range r.others {
-		have = append(have, p.has)
+		if p.newcomer != 0 {
+			have = append(have, 0) // its copies do not count
+		} else {
+			have = append(have, p.has)
+		}
 	}
 	slices.Sort(have)
 	number := have[len(have)-r.most()]
@@ -624,9 +780,10 @@ func (r *raft) takeRequests() []message {
 
 // toSave is what the disk does not have yet.
 type toSave struct {
-	newVote  bool // whether the term or the vote is new
+	newVote  bool // whether one of the next three is new
 	term     int64
 	votedFor int32
+	newcomer bool
 
 	// The changes that are new. If the disk has something else under the first
 	// of these numbers, that has to go, with everything after it.
@@ -636,16 +793,17 @@ type toSave struct {
 // unsaved returns what the disk has to have before the answers may be sent.
 func (r *raft) unsaved() toSave {
 	return toSave{
-		newVote:  r.term != r.savedTerm || r.votedFor != r.savedVote,
+		newVote:  r.term != r.savedTerm || r.votedFor != r.savedVote || r.newcomer != r.savedNewcomer,
 		term:     r.term,
 		votedFor: r.votedFor,
+		newcomer: r.newcomer,
 		entries:  r.part(r.savedEntries, r.last()),
 	}
 }
 
 // saved is called when the disk has everything that unsaved returned.
 func (r *raft) saved() {
-	r.savedTerm, r.savedVote, r.savedEntries = r.term, r.votedFor, r.last()
+	r.savedTerm, r.savedVote, r.savedEntries, r.savedNewcomer = r.term, r.votedFor, r.last(), r.newcomer
 	if r.role == leading {
 		r.countCopies() // this broker has one more copy
 	}
@@ -676,6 +834,29 @@ func (r *raft) forget(number int64) {
 	}
 	r.entries = slices.Clone(r.part(number-1, r.last()))
 	r.entries[0].change = nil // see remembered
+}
+
+// canUse says whether a copy of everything up to this change is of any use. It is
+// not if this broker has the change already. Then it has got on by itself while
+// the copy was made.
+func (r *raft) canUse(change entry) bool {
+	return change.number > r.committed && (change.number > r.last() || r.termOf(change.number) != change.term)
+}
+
+// startFrom puts such a copy in the place of the journal, which goes on after
+// this change. What was in it before is in the copy, or it does not count: all
+// that does is in the journal of the leader, and that one has another change
+// here.
+//
+// The disk has to have the newest term before it has the copy (see unsaved).
+// This broker may not have heard yet of the term that the change is from. If it
+// forgot that term again, it could listen to a leader from an earlier one, and
+// tell it that it has changes, which are not the ones that this leader means.
+func (r *raft) startFrom(change entry) {
+	r.hearOf(change.term)
+	r.entries = []entry{{number: change.number, term: change.term}}
+	r.committed, r.savedEntries, r.carriedOut = change.number, change.number, change.number
+	r.needsCopy = false
 }
 
 // ---- small things ----
