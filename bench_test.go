@@ -12,6 +12,8 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"os"
 	"strings"
@@ -32,16 +34,20 @@ func benchBatch(messages int) []byte {
 	return makeBatch(values...)
 }
 
-// benchServer starts a broker with one topic, "bench".
-func benchServer(b *testing.B, syncWrites bool, partitions int) *Server {
+func benchDir(b *testing.B) string {
 	b.Helper()
 	dataDir, err := os.MkdirTemp(".", "bench-data-")
 	if err != nil {
 		b.Fatalf("making a data folder: %v", err)
 	}
 	b.Cleanup(func() { os.RemoveAll(dataDir) })
+	return dataDir
+}
 
-	server, err := Listen("127.0.0.1:0", dataDir, syncWrites, 0, alone())
+// benchServer starts a broker with one topic, "bench".
+func benchServer(b *testing.B, syncWrites bool, partitions int) *Server {
+	b.Helper()
+	server, err := Listen("127.0.0.1:0", benchDir(b), syncWrites, 0, alone())
 	if err != nil {
 		b.Fatalf("starting server: %v", err)
 	}
@@ -54,6 +60,31 @@ func benchServer(b *testing.B, syncWrites bool, partitions int) *Server {
 	return server
 }
 
+// benchCluster starts three brokers with the topic, and returns the one that
+// leads.
+func benchCluster(b *testing.B, partitions int) *Server {
+	b.Helper()
+	log.SetOutput(io.Discard)
+	b.Cleanup(func() { log.SetOutput(os.Stderr) })
+	c := newTestCluster(b, 3)
+	c.syncWrites = true
+	for i := range c.dirs {
+		c.dirs[i] = benchDir(b)
+	}
+	b.Cleanup(func() { // this comes before the folders are deleted
+		for id := range c.all() {
+			c.stop(id)
+		}
+	})
+	c.tickTime = tickTime // the clock that a real cluster has
+	c.startAll()
+	leader := c.server(c.waitForLeader())
+	if code, message := leader.topics.create("bench", partitions, false); code != errorNone {
+		b.Fatalf("creating the topic: %s", message)
+	}
+	return leader
+}
+
 // sending is what the benchmarks of sending messages differ in.
 type sending struct {
 	syncWrites bool
@@ -61,6 +92,7 @@ type sending struct {
 	partitions int           // the producers are spread over them
 	messages   int           // in every batch; a request holds one batch
 	syncTakes  time.Duration // how long a pretended disk takes; 0 means the real disk
+	copies     bool          // whether there are three brokers that keep the messages
 }
 
 // BenchmarkProduce measures sending messages. Every producer has its own
@@ -107,8 +139,36 @@ func BenchmarkProduceOnASlowDisk(b *testing.B) {
 	}
 }
 
+// BenchmarkProduceToThreeBrokers sends to the leader of three brokers. It
+// answers when two of the three have the messages on their disks.
+//
+// All three run on this computer, and share its processor with the producers.
+// They share its disk too, unless it is the pretended one, which every broker
+// has for itself.
+func BenchmarkProduceToThreeBrokers(b *testing.B) {
+	for _, syncTakes := range []time.Duration{0, 2 * time.Millisecond} {
+		for _, producers := range []int{1, 8, 64} {
+			b.Run(fmt.Sprintf("slowDisk=%t/producers=%d", syncTakes > 0, producers), func(b *testing.B) {
+				benchmarkProduce(b, sending{syncWrites: true, producers: producers, partitions: 1, messages: 10, syncTakes: syncTakes, copies: true})
+			})
+		}
+	}
+}
+
 func benchmarkProduce(b *testing.B, s sending) {
-	server := benchServer(b, s.syncWrites, s.partitions)
+	if s.syncTakes > 0 {
+		syncFile = func(*os.File) error {
+			time.Sleep(s.syncTakes)
+			return nil
+		}
+		defer func() { syncFile = (*os.File).Sync }()
+	}
+	var server *Server
+	if s.copies {
+		server = benchCluster(b, s.partitions)
+	} else {
+		server = benchServer(b, s.syncWrites, s.partitions)
+	}
 	batch := benchBatch(s.messages)
 
 	syncs := countSyncs(server, s.syncTakes)
