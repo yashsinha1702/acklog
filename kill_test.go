@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -64,8 +65,7 @@ func beABroker(settings string) {
 
 	// The disk is a pretended one. It takes a moment for every sync, and then it
 	// notes how much of the file it has. The rest is what a power cut can take
-	// away. A file that is written in one go gets its name after that, see
-	// replaceFile.
+	// away. Some files get their names after that, see unfinished.
 	notes, err := os.OpenFile(s.OnDisk, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		log.Fatal(err)
@@ -76,7 +76,7 @@ func beABroker(settings string) {
 			return err
 		}
 		time.Sleep(rand.N(3 * time.Millisecond))
-		_, err = fmt.Fprintln(notes, strings.TrimSuffix(filepath.Base(file.Name()), "~new"), stat.Size())
+		_, err = fmt.Fprintln(notes, strings.TrimSuffix(file.Name(), "~new"), stat.Size())
 		return err
 	}
 
@@ -84,20 +84,56 @@ func beABroker(settings string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	for _, l := range all.links {
+		dial := l.dial
+		l.dial = func(ctx context.Context, address string) (net.Conn, error) {
+			conn, err := dial(ctx, address)
+			if err != nil {
+				return nil, err
+			}
+			return slowConn{conn}, nil
+		}
+	}
 	server, err := Listen(s.Addresses[s.ID-1], s.Dir, true, 0, all)
 	if err != nil {
 		log.Fatal(err)
 	}
 	server.storage.journal.setSize(s.JournalSize)
+	log.Print(brokerHasStarted)
 	log.Fatal(server.Serve())
+}
+
+// The game goes by these lines in the logs.
+const (
+	brokerHasStarted = "the broker has started"
+	copyHasBegun     = "gets a copy from broker"
+	copyIsComplete   = "the copy was complete"
+	diskWasEmpty     = "has an empty folder"
+	brokerVotes      = "votes from now on"
+)
+
+// slowConn is a connection to another broker on which not much comes back at
+// once. So a copy takes a while, and a lot can happen in the middle of it.
+type slowConn struct {
+	net.Conn
+}
+
+func (conn slowConn) Read(p []byte) (int, error) {
+	time.Sleep(rand.N(time.Millisecond))
+	return conn.Conn.Read(p[:min(len(p), 4*1024)])
 }
 
 // ---- the game ----
 
 // Three brokers, and clients that send messages all the time. Meanwhile the
 // brokers are killed and started again, one of them or several. They are frozen
-// for a while, so that an old leader wakes up when there is a new one. And the
-// power is cut, for one of them or for all at the same moment.
+// for a while, so that an old leader wakes up when there is a new one. The power
+// is cut, for one of them or for all at the same moment. And now and then a broker
+// loses its disk.
+//
+// The files of the journal are very short. So a broker that is away for a moment
+// is already too far behind, and gets a copy, unless something bad happens again
+// in the middle of that.
 //
 // A client sends a message until it hears that it is stored. When the broker that
 // it talks to is gone, or does not lead any more, it asks any of the brokers for
@@ -130,7 +166,7 @@ func TestBrokersThatAreKilled(t *testing.T) {
 	}()
 
 	for end := time.Now().Add(*killTime); time.Now().Before(end) && !t.Failed(); {
-		time.Sleep(rand.N(400 * time.Millisecond))
+		g.wait()
 		g.doHarm()
 	}
 	close(stop)
@@ -139,7 +175,7 @@ func TestBrokersThatAreKilled(t *testing.T) {
 		g.compare()
 	}
 	t.Logf("in all: %v", g.totals)
-	for _, what := range []string{"killed", "frozen", "power cut", "power cut for all"} {
+	for _, what := range []string{"killed", "frozen", "power cut", "power cut for all", "lost disk", "copy", "copy that was not finished"} {
 		if *killTime >= time.Minute && g.totals[what] < 10 {
 			t.Errorf("%q came up %d times, too few for this test to mean much", what, g.totals[what])
 		}
@@ -200,10 +236,12 @@ func (g *killGame) start(i int) {
 	if g.brokers[i] != nil {
 		return
 	}
-	settings, err := json.Marshal(brokerSettings{ID: i + 1, Addresses: g.addresses, Dir: g.dataDir(i), JournalSize: 200_000, OnDisk: g.onDisk(i)})
+	journalSize := []int64{3_000, 20_000, 200_000}[rand.IntN(3)]
+	settings, err := json.Marshal(brokerSettings{ID: i + 1, Addresses: g.addresses, Dir: g.dataDir(i), JournalSize: journalSize, OnDisk: g.onDisk(i)})
 	if err != nil {
 		g.t.Fatal(err)
 	}
+	g.noteCheckpoint(i)
 	lines, err := os.OpenFile(g.logFile(i), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		g.t.Fatal(err)
@@ -232,6 +270,57 @@ func (g *killGame) kill(i int) {
 	g.brokers[i] = nil
 }
 
+// wait waits until it is time for the next bad thing. Half of the times that is
+// soon after a broker has begun to get a copy.
+func (g *killGame) wait() {
+	disturb := rand.IntN(2) == 0
+	for end := time.Now().Add(rand.N(400 * time.Millisecond)); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if disturb && g.getsCopy() != -1 {
+			time.Sleep(rand.N(50 * time.Millisecond))
+			return
+		}
+	}
+}
+
+// getsCopy returns a broker that is getting a copy right now, counted from 0, or
+// -1 if there is none.
+func (g *killGame) getsCopy() int {
+	for i, broker := range g.brokers {
+		if broker == nil {
+			continue
+		}
+		// This is done very often, and the last few lines are enough for it.
+		file, err := os.Open(g.logFile(i))
+		if err != nil {
+			g.t.Fatal(err)
+		}
+		file.Seek(-4000, io.SeekEnd) // if there is less, it stays at the beginning
+		lines, _ := io.ReadAll(file)
+		file.Close()
+		if begun := lastLine(lines, copyHasBegun); begun > lastLine(lines, copyIsComplete) && begun > lastLine(lines, brokerHasStarted) {
+			return i
+		}
+	}
+	return -1
+}
+
+// hasNewcomer says whether one of the brokers has lost its disk, and does not have
+// everything again.
+func (g *killGame) hasNewcomer() bool {
+	for i := range g.brokers {
+		lines, _ := os.ReadFile(g.logFile(i))
+		if lastLine(lines, diskWasEmpty) > lastLine(lines, brokerVotes) {
+			return true
+		}
+	}
+	return false
+}
+
+// lastLine returns where something was logged for the last time, or -1.
+func lastLine(lines []byte, what string) int {
+	return bytes.LastIndex(lines, []byte(what))
+}
+
 // doHarm lets one bad thing happen, and what puts it right again.
 func (g *killGame) doHarm() {
 	pause := func() { time.Sleep(rand.N(600 * time.Millisecond)) }
@@ -239,9 +328,12 @@ func (g *killGame) doHarm() {
 	if rand.IntN(2) == 0 {
 		victim = int(g.leader.Load())
 	}
+	if i := g.getsCopy(); i != -1 && rand.IntN(2) == 0 {
+		victim = i
+	}
 	other := (victim + 1 + rand.IntN(len(g.brokers)-1)) % len(g.brokers)
 
-	switch dice := rand.IntN(10); {
+	switch dice := rand.IntN(12); {
 	case dice < 3:
 		g.totals["killed"]++
 		g.kill(victim)
@@ -271,6 +363,22 @@ func (g *killGame) doHarm() {
 		pause()
 		g.start(victim)
 
+	case dice < 11:
+		// One after the other. If most of the brokers had lost their disks, there
+		// would be no way to go on (see raft.go).
+		if g.hasNewcomer() {
+			return
+		}
+		g.totals["lost disk"]++
+		g.kill(victim)
+		for _, path := range []string{g.dataDir(victim), g.onDisk(victim)} {
+			if err := os.RemoveAll(path); err != nil {
+				g.t.Fatal(err)
+			}
+		}
+		pause()
+		g.start(victim)
+
 	default:
 		g.totals["power cut for all"]++
 		for i := range g.brokers {
@@ -292,23 +400,38 @@ func (g *killGame) damage(i int) {
 	notes, _ := os.ReadFile(g.onDisk(i))
 	safe := make(map[string]int64)
 	for note := range strings.Lines(string(notes)) {
-		var name string
+		var path string
 		var size int64
-		fmt.Sscan(note, &name, &size)
-		safe[name] = size
+		fmt.Sscan(note, &path, &size)
+		safe[path] = size
 	}
-	paths, _ := filepath.Glob(filepath.Join(g.dataDir(i), "~*"))
-	for _, path := range paths {
-		if name := filepath.Base(path); !strings.HasSuffix(name, "~new") {
-			g.damageFile(path, safe[name])
+	for _, pattern := range []string{"~*", "*/*.log"} {
+		paths, _ := filepath.Glob(filepath.Join(g.dataDir(i), pattern))
+		for _, path := range paths {
+			if !strings.HasSuffix(path, "~new") {
+				g.damageFile(path, safe[path])
+			}
 		}
 	}
+}
 
-	// The files with the messages are only safe as far as the checkpoint says.
+// noteCheckpoint is called when a broker is about to start. It only goes by those
+// messages that are in the checkpoint, and cuts off the rest of the files. So from
+// now on the disk has to confirm whatever comes after that once more.
+func (g *killGame) noteCheckpoint(i int) {
+	paths, _ := filepath.Glob(filepath.Join(g.dataDir(i), "*", "*.log"))
 	sizes := sizesInCheckpoint(g.t, g.dataDir(i))
-	paths, _ = filepath.Glob(filepath.Join(g.dataDir(i), "*", "*.log"))
+	var notes []byte
 	for _, path := range paths {
-		g.damageFile(path, sizes[path])
+		notes = fmt.Appendln(notes, path, sizes[path])
+	}
+	file, err := os.OpenFile(g.onDisk(i), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err == nil {
+		_, err = file.Write(notes)
+		file.Close()
+	}
+	if err != nil {
+		g.t.Fatal(err)
 	}
 }
 
@@ -603,5 +726,9 @@ func (g *killGame) compare() {
 		if strings.Contains(journalFileNames(t, g.dataDir(i)), " ") {
 			g.totals["broker with more than one journal file"]++
 		}
+		begun, finished := strings.Count(string(lines), copyHasBegun), strings.Count(string(lines), copyIsComplete)
+		g.totals["copy"] += finished
+		g.totals["copy that was not finished"] += begun - finished
 	}
+	eventually(t, "every broker votes again that has lost its disk", func() bool { return !g.hasNewcomer() })
 }
