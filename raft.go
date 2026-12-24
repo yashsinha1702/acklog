@@ -1,9 +1,9 @@
 package main
 
-// Several brokers are going to keep the same journal (journal.go), so that
-// nothing is lost when one of them dies. This file has the rules by which they
-// agree on what is in it. The rules are called Raft, and the paper about them
-// is at https://raft.github.io.
+// Several brokers can keep the same journal (journal.go), so that nothing is
+// lost when one of them dies. This file has the rules by which they agree on
+// what is in it. The rules are called Raft, and the paper about them is at
+// https://raft.github.io.
 //
 // # Who leads
 //

@@ -2,13 +2,17 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
+	"strings"
 	"time"
 )
 
 func main() {
-	address := flag.String("addr", "127.0.0.1:9092", "address to listen on")
-	dataDir := flag.String("data", "data", "folder where topics and messages are stored")
+	address := flag.String("addr", "", "address to listen on (default 127.0.0.1:9092, or the one in -brokers)")
+	dataDir := flag.String("data", "", "folder where topics and messages are stored (default data, and with -id 1 it is data1)")
+	brokers := flag.String("brokers", "", "to have copies of everything on several brokers: the addresses of all of them, like localhost:9092,localhost:9093,localhost:9094; every broker needs the same list")
+	id := flag.Int("id", 0, "which one of the -brokers this is; the first in the list is 1")
 	syncWrites := flag.Bool("fsync", true, "wait for the disk to confirm each write before answering; slower, but survives a power cut")
 	groupDelay := flag.Duration("group-delay", 3*time.Second, "how long a new consumer group waits for more consumers to join before it shares out the partitions")
 	advertised := flag.String("advertise", "", "address that clients are told to connect to, when it is not the one in -addr: for a broker in a container or behind a proxy")
@@ -22,7 +26,27 @@ func main() {
 		log.Fatalf("-journal-size has to be at least 1, and it is %d", *journalMegabytes)
 	}
 
-	server, err := Listen(*address, *dataDir, *syncWrites, *groupDelay, alone())
+	all := alone()
+	defaultAddress, defaultDir := "127.0.0.1:9092", "data"
+	if (*brokers == "") != (*id == 0) {
+		log.Fatal("-brokers and -id belong together: the list of all brokers, and which of them this one is")
+	}
+	if *brokers != "" {
+		list := strings.Split(strings.ReplaceAll(*brokers, " ", ""), ",")
+		var err error
+		if all, err = newCluster(*id, list, tickTime); err != nil {
+			log.Fatalf("could not use -brokers and -id: %v", err)
+		}
+		defaultAddress, defaultDir = list[*id-1], fmt.Sprint("data", *id)
+	}
+	if *address == "" {
+		*address = defaultAddress
+	}
+	if *dataDir == "" {
+		*dataDir = defaultDir
+	}
+
+	server, err := Listen(*address, *dataDir, *syncWrites, *groupDelay, all)
 	if err != nil {
 		log.Fatalf("could not start: %v", err)
 	}

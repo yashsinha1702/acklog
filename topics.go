@@ -64,6 +64,10 @@ type topicStore struct {
 	mu     sync.Mutex
 	topics map[string]*topic
 	byID   map[topicID]*topic // the same topics, to look one up by its ID
+
+	// The batch that carryOutBatch is working on. It is kept so that the next
+	// one can use the memory again. Only the journal's goroutine uses it.
+	batch []byte
 }
 
 func newTopicStore(dir string, j *journal) *topicStore {
@@ -156,9 +160,13 @@ func (s *topicStore) addBatch(t *topic, partition int32, batch []byte) *pendingC
 }
 
 // carryOutBatch adds a batch to the log of its partition.
+//
+// The log fills in some fields of the batch, and the journal may still have to
+// send the change to another broker as it is. So the log gets a copy.
 func (s *topicStore) carryOutBatch(fields *reader) (outcome, error) {
 	id, partition := topicID(fields.uuid()), int(fields.int32())
-	batch := fields.buf // the rest of the change
+	s.batch = append(s.batch[:0], fields.buf...) // the rest of the change
+	batch := s.batch
 
 	t, found := s.getByID(id)
 	if !found || partition < 0 || partition >= len(t.partitions) {

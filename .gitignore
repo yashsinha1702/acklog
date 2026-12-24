@@ -7,8 +7,9 @@
 node_modules/
 __pycache__/
 
-# where the broker keeps topics and messages when started with "go run ."
+# where brokers keep topics and messages, if they are not told another place
 /data/
+/data[0-9]*/
 
 # data written by the benchmarks
 /bench-data-*/

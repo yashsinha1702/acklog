@@ -123,6 +123,7 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration, 
 		defer server.serving.Done()
 		server.groups.run()
 	}()
+	all.start()
 	return server, nil
 }
 
@@ -170,6 +171,7 @@ func (s *Server) Close() error {
 
 	s.serving.Wait()
 	s.storage.close()
+	s.cluster.close()
 	return err
 }
 
@@ -242,6 +244,13 @@ func (s *Server) handleConnection(conn net.Conn) {
 			log.Printf("%s: reading request: %v", conn.RemoteAddr(), err)
 			return
 		}
+		if isHello(request) {
+			// It is not a client, but another broker.
+			if err := s.listenTo(conn, request); err != nil {
+				log.Printf("%s: %v", conn.RemoteAddr(), err)
+			}
+			return
+		}
 
 		response, err := s.handleRequestOn(connection, request)
 		if err != nil {
@@ -264,15 +273,45 @@ func (s *Server) handleConnection(conn net.Conn) {
 	}
 }
 
+// listenTo takes in what another broker has to say, until the connection ends.
+// It has begun with a hello.
+func (s *Server) listenTo(conn net.Conn, request []byte) error {
+	h, err := readHello(request)
+	if err != nil {
+		return err
+	}
+	from, err := s.cluster.welcome(h)
+	if err != nil {
+		return err
+	}
+	for {
+		frame, err := readFrameUpTo(conn, maxBrokerFrameSize)
+		if err != nil {
+			return nil // the link to that broker is going to say if it is gone
+		}
+		m, err := readMessage(frame)
+		if err != nil {
+			return err
+		}
+		m.from, m.to = h.from, h.to
+		from.hears()
+		s.storage.journal.receive(m)
+	}
+}
+
 // readFrame reads one message from the connection. On the wire, every Kafka
 // message is a 4-byte size followed by that many bytes.
 func readFrame(conn io.Reader) ([]byte, error) {
+	return readFrameUpTo(conn, maxRequestSize)
+}
+
+func readFrameUpTo(conn io.Reader, limit int32) ([]byte, error) {
 	var sizeBytes [4]byte
 	if _, err := io.ReadFull(conn, sizeBytes[:]); err != nil {
 		return nil, err
 	}
 	size := int32(binary.BigEndian.Uint32(sizeBytes[:]))
-	if size < 0 || size > maxRequestSize {
+	if size < 0 || size > limit {
 		return nil, fmt.Errorf("request claims a size of %d bytes", size)
 	}
 

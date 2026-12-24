@@ -37,6 +37,10 @@ import (
 const (
 	apiKeyHello  int16 = 10000
 	helloVersion int16 = 0
+
+	// maxBrokerFrameSize is how long a message can be. The changes in it have
+	// maxAppend bytes in all at most, and then one more change (see nextAppend).
+	maxBrokerFrameSize = maxAppend + maxCopiedBatch + 2*maxOtherFields
 )
 
 // The kinds of messages.

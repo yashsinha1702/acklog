@@ -7,8 +7,11 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +22,55 @@ import (
 // testTick is how long a tick is in these tests. It is much shorter than usual,
 // so that nobody has to wait long for an election.
 const testTick = 10 * time.Millisecond
+
+// testCluster is several brokers in this program. Each has a folder of its own,
+// and they talk to each other over real connections, which the test can break.
+type testCluster struct {
+	t         testing.TB
+	addresses []string
+	dirs      []string
+	servers   []*Server // broker 1 is the first one; nil while it is down
+
+	syncWrites  bool
+	journalSize int64
+	tickTime    time.Duration
+
+	mu      sync.Mutex
+	blocked map[route]bool // on these routes every message gets lost
+	lossy   int            // and of all others, this many percent
+}
+
+// newTestCluster prepares some brokers. They are not started yet.
+func newTestCluster(t testing.TB, brokers int) *testCluster {
+	t.Helper()
+	c := &testCluster{
+		t:           t,
+		servers:     make([]*Server, brokers),
+		journalSize: journalSize * 1024 * 1024,
+		tickTime:    testTick,
+		blocked:     make(map[route]bool),
+	}
+	for len(c.addresses) < brokers {
+		if address := freeAddress(t); !slices.Contains(c.addresses, address) {
+			c.addresses = append(c.addresses, address)
+			c.dirs = append(c.dirs, t.TempDir())
+		}
+	}
+	t.Cleanup(func() {
+		for id := range c.all() {
+			c.stop(id)
+		}
+	})
+	return c
+}
+
+// startedCluster returns some brokers that are up, and the one that leads.
+func startedCluster(t testing.TB, brokers int) (c *testCluster, leader int32) {
+	t.Helper()
+	c = newTestCluster(t, brokers)
+	c.startAll()
+	return c, c.waitForLeader()
+}
 
 // freeAddress returns an address that nobody listens on. It is not one of the
 // ports that the system hands out by itself, because while a broker is down,
@@ -36,6 +88,110 @@ func freeAddress(t testing.TB) string {
 	return ""
 }
 
+// all goes through the IDs of all brokers.
+func (c *testCluster) all() func(yield func(int32) bool) {
+	return func(yield func(int32) bool) {
+		for i := range c.servers {
+			if !yield(int32(i + 1)) {
+				return
+			}
+		}
+	}
+}
+
+func (c *testCluster) server(id int32) *Server   { return c.servers[id-1] }
+func (c *testCluster) storage(id int32) *storage { return c.servers[id-1].storage }
+
+func (c *testCluster) start(id int32) {
+	c.t.Helper()
+	all, err := newCluster(int(id), c.addresses, c.tickTime)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	for _, l := range all.links {
+		dial, at := l.dial, route{id, l.hello.to}
+		l.dial = func(ctx context.Context, address string) (net.Conn, error) {
+			conn, err := dial(ctx, address)
+			if err != nil {
+				return nil, err
+			}
+			return &badConn{Conn: conn, cluster: c, at: at}, nil
+		}
+	}
+	server, err := Listen(c.addresses[id-1], c.dirs[id-1], c.syncWrites, 0, all)
+	if err != nil {
+		c.t.Fatalf("starting broker %d: %v", id, err)
+	}
+	if got := server.storage.journal.tickTime; got != c.tickTime {
+		c.t.Fatalf("a tick of broker %d takes %v, want %v", id, got, c.tickTime)
+	}
+	server.storage.journal.setSize(c.journalSize)
+	go server.Serve()
+	c.servers[id-1] = server
+}
+
+func (c *testCluster) startAll() {
+	c.t.Helper()
+	for id := range c.all() {
+		if c.servers[id-1] == nil {
+			c.start(id)
+		}
+	}
+}
+
+func (c *testCluster) stop(id int32) {
+	c.t.Helper()
+	server := c.servers[id-1]
+	if server == nil {
+		return
+	}
+	server.Close()
+	for _, l := range server.cluster.links {
+		if l.conn != nil {
+			c.t.Errorf("broker %d has stopped, and still has a connection to broker %d", id, l.hello.to)
+		}
+	}
+	c.servers[id-1] = nil
+}
+
+// cutOff lets every message from and to a broker get lost.
+func (c *testCluster) cutOff(id int32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for other := range c.all() {
+		c.blocked[route{id, other}], c.blocked[route{other, id}] = true, true
+	}
+}
+
+func (c *testCluster) heal() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.blocked)
+}
+
+// loses says whether a message gets lost on a route.
+func (c *testCluster) loses(at route) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.blocked[at] || rand.IntN(100) < c.lossy
+}
+
+// badConn is a connection from one broker to another. It can lose messages.
+type badConn struct {
+	net.Conn
+	cluster  *testCluster
+	at       route
+	hasBegun bool // whether the hello was sent, which does not get lost
+}
+
+func (conn *badConn) Write(message []byte) (int, error) {
+	if conn.hasBegun && conn.cluster.loses(conn.at) {
+		return len(message), nil
+	}
+	conn.hasBegun = true
+	return conn.Conn.Write(message)
+}
+
 // eventually waits until something is true.
 func eventually(t testing.TB, what string, isTrue func() bool) {
 	t.Helper()
@@ -46,7 +202,271 @@ func eventually(t testing.TB, what string, isTrue func() bool) {
 	}
 }
 
+// waitForLeader waits until some broker leads, other than these, and returns
+// which one it is.
+func (c *testCluster) waitForLeader(notThese ...int32) (leader int32) {
+	c.t.Helper()
+	eventually(c.t, "a broker leads", func() bool {
+		for id := range c.all() {
+			if c.server(id) != nil && !slices.Contains(notThese, id) && c.storage(id).journal.ready() == nil {
+				leader = id
+				return true
+			}
+		}
+		return false
+	})
+	return leader
+}
+
+// waitForCopies waits until all brokers that are up have carried out everything
+// that the leader has.
+func (c *testCluster) waitForCopies(leader int32) {
+	c.t.Helper()
+	settle(c.t, c.storage(leader)) // a client gets its answer a moment before the journal says how far it is
+	eventually(c.t, fmt.Sprintf("the other brokers are where broker %d is", leader), func() bool {
+		_, want := c.storage(leader).journal.progress()
+		for id := range c.all() {
+			if c.server(id) == nil {
+				continue
+			}
+			if leads, carriedOut := c.storage(id).journal.progress(); leads != leader || carriedOut != want {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// expectCopies checks that all brokers that are up have the same data, and
+// returns it.
+func (c *testCluster) expectCopies(leader int32) string {
+	c.t.Helper()
+	c.waitForCopies(leader)
+	want := contentsOf(c.t, c.storage(leader))
+	for id := range c.all() {
+		if c.server(id) == nil {
+			continue
+		}
+		if got := contentsOf(c.t, c.storage(id)); got != want {
+			c.t.Errorf("broker %d has\n%s\nand broker %d, which leads, has\n%s", id, got, leader, want)
+		}
+	}
+	return want
+}
+
+// ---- copies ----
+
+// The point of it all: whatever the leader stores, the others have it too.
+func TestSeveralBrokersKeepTheSameData(t *testing.T) {
+	captureLog(t)
+	for _, brokers := range []int{2, 3, 5} {
+		c, leader := startedCluster(t, brokers)
+		fillStorage(t, c.storage(leader))
+		contents := c.expectCopies(leader)
+		if !strings.Contains(contents, "topic orders partition 1: 3 messages in 2 batches") {
+			t.Errorf("%d brokers have the contents\n%s", brokers, contents)
+		}
+
+		// Not only the contents are the same, but also the files with the
+		// messages, byte for byte.
+		want := partitionFiles(t, c.dirs[leader-1])
+		if len(want) != 2 {
+			t.Errorf("the leader has %d files with messages, want 2", len(want))
+		}
+		for i, dir := range c.dirs {
+			if got := partitionFiles(t, dir); !slices.Equal(got, want) {
+				t.Errorf("the files of broker %d differ from those of the leader", i+1)
+			}
+		}
+		// The links know that there is somebody at the other end.
+		for id := range c.all() {
+			for _, l := range c.server(id).cluster.links {
+				between := id == leader || l.hello.to == leader // the others have nothing to say to each other
+				if silence := time.Since(time.Unix(0, l.heard.Load())); between && silence > quietTicks*testTick {
+					t.Errorf("broker %d has not heard anything from broker %d for %v", id, l.hello.to, silence)
+				}
+			}
+		}
+		for id := range c.all() {
+			c.stop(id)
+		}
+	}
+}
+
+// partitionFiles returns the name and the contents of every partition's file.
+func partitionFiles(t testing.TB, dir string) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*", "*.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	for _, path := range paths {
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, path[len(dir):]+": "+string(contents))
+	}
+	return files
+}
+
+// The promise to a client: when it is told that a change is stored, most of the
+// brokers have it on their disks.
+func TestWhatIsAnsweredIsOnMostOfTheDisks(t *testing.T) {
+	captureLog(t)
+	// For every folder: the changes that its disk has for sure. A sync confirms
+	// what was in the file when it began.
+	var mu sync.Mutex
+	confirmed := make(map[string]map[string]bool)
+	syncFile = func(file *os.File) error {
+		contents, err := os.ReadFile(file.Name())
+		if err != nil {
+			return err
+		}
+		time.Sleep(time.Duration(rand.IntN(3)) * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		dir := filepath.Dir(file.Name())
+		if confirmed[dir] == nil {
+			confirmed[dir] = make(map[string]bool)
+		}
+		for rest := bytes.NewReader(contents); rest.Len() > 0; {
+			e, found, err := readEntry(rest, int64(rest.Len()))
+			if err != nil || !found {
+				return err
+			}
+			confirmed[dir][string(e.change)] = true
+		}
+		return nil
+	}
+	t.Cleanup(func() { syncFile = (*os.File).Sync })
+
+	c := newTestCluster(t, 3)
+	c.syncWrites = true
+	c.startAll()
+	leader := c.waitForLeader()
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	orders, _ := c.storage(leader).topics.get("orders")
+
+	var clients sync.WaitGroup
+	for client := range 4 {
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			for i := range 50 {
+				change := c.storage(leader).topics.addBatch(orders, 0, makeBatch(fmt.Sprint(client, "/", i)))
+				if _, err := change.wait(); err != nil {
+					t.Errorf("storing a message: %v", err)
+					return
+				}
+				mu.Lock()
+				copies := 0
+				for _, changes := range confirmed {
+					if changes[string(change.change)] {
+						copies++
+					}
+				}
+				mu.Unlock()
+				if copies < 2 {
+					t.Errorf("a message was called stored when %d of 3 disks had it", copies)
+				}
+			}
+		}()
+	}
+	clients.Wait()
+	for id := range c.all() {
+		c.stop(id)
+	}
+}
+
+// A broker goes on as soon as something arrives, and does not wait for the next
+// tick of its clock.
+func TestChangesDoNotWaitForATick(t *testing.T) {
+	captureLog(t)
+	c := newTestCluster(t, 3)
+	c.tickTime = 5 * testTick
+	c.startAll()
+	leader := c.waitForLeader()
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+
+	const changes = 40
+	start := time.Now()
+	for range changes {
+		store(t, c.storage(leader).topics, "orders", 0, "some message")
+	}
+	if took := time.Since(start); took > changes*c.tickTime/2 {
+		t.Errorf("%d changes, one after another, took %v, and a tick takes %v", changes, took, c.tickTime)
+	}
+}
+
+// Many messages between the brokers get lost. That makes things slower, and
+// nothing else.
+func TestALossyNetworkBetweenBrokers(t *testing.T) {
+	captureLog(t)
+	c := newTestCluster(t, 3)
+	c.lossy = 20
+	c.startAll()
+
+	stored := 0
+	for i := 0; stored < 200; i++ {
+		leader := c.waitForLeader()
+		topics := c.storage(leader).topics
+		if code, _ := topics.create("orders", 1, false); code != errorNone && code != errorTopicAlreadyExists {
+			continue // it does not lead any more
+		}
+		orders, _ := topics.get("orders")
+		if _, err := topics.addBatch(orders, 0, makeBatch(fmt.Sprint(i))).wait(); err == nil {
+			stored++
+		} else if err != errNotLeader {
+			t.Fatal(err)
+		}
+	}
+	c.mu.Lock()
+	c.lossy = 0
+	c.mu.Unlock()
+	time.Sleep(5 * testTick)
+	c.expectCopies(c.waitForLeader())
+}
+
 // ---- when brokers come and go ----
+
+// The leader is stopped, again and again. Every time another broker takes over
+// with everything that was stored, and the old one comes back and follows.
+func TestAnotherBrokerTakesOver(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	fillStorage(t, c.storage(leader))
+	for round := range 6 {
+		before := c.expectCopies(leader)
+		c.stop(leader)
+		old := leader
+		leader = c.waitForLeader()
+		if after := c.expectCopies(leader); after != before {
+			t.Fatalf("round %d: the new leader has\n%s\nand the old one had\n%s", round, after, before)
+		}
+		if offset, want := store(t, c.storage(leader).topics, "orders", 0, "more"), int64(2+round); offset != want {
+			t.Errorf("round %d: a new message got offset %d, want %d", round, offset, want)
+		}
+		commitOffset(t, c.storage(leader).offsets, "billing", 0, int64(round))
+		c.start(old)
+	}
+	c.expectCopies(leader)
+}
+
+// A broker is stopped before it has heard from any other one. Its folder is
+// almost empty, but it is a good one, and it is known whose it is.
+func TestABrokerThatIsStoppedRightAway(t *testing.T) {
+	c := newTestCluster(t, 3)
+	for range 3 {
+		c.start(1)
+		c.stop(1)
+	}
+	if st, err := openStorage(c.dirs[0], false, alone()); err == nil {
+		st.close()
+		t.Errorf("a single broker has opened the folder of broker 1 of 3")
+	}
+}
 
 // Somebody starts a broker that is running already. The second one finds its
 // port taken, and does not touch the files of the first one.
@@ -77,6 +497,256 @@ func TestABrokerThatIsStartedTwice(t *testing.T) {
 		t.Fatalf("with a good folder: %v", err)
 	}
 	server.Close()
+}
+
+// All brokers are stopped, and started again. There is nobody who could tell
+// them what counted, and still nothing is missing.
+func TestAllBrokersAreStartedAgain(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	fillStorage(t, c.storage(leader))
+	for range 3 {
+		before := c.expectCopies(leader)
+		for id := range c.all() {
+			c.stop(id)
+		}
+		c.startAll()
+		leader = c.waitForLeader()
+		if after := c.expectCopies(leader); after != before {
+			t.Fatalf("after the restart there is\n%s\nand before there was\n%s", after, before)
+		}
+		store(t, c.storage(leader).topics, "empty", 1, "not empty any more")
+	}
+}
+
+// The leader is cut off from the others, and does not notice it right away. A
+// client that sends it something is not told that it is stored. The others go
+// on, and what the old leader has in its journal is replaced by what they have.
+func TestALeaderThatIsCutOff(t *testing.T) {
+	captureLog(t)
+	c, old := startedCluster(t, 3)
+	mustCreate(t, c.storage(old).topics, "orders", 1)
+	store(t, c.storage(old).topics, "orders", 0, "a")
+	c.waitForCopies(old)
+	c.cutOff(old)
+	orders, _ := c.storage(old).topics.get("orders")
+	lost := c.storage(old).topics.addBatch(orders, 0, makeBatch("lost"))
+	if _, err := lost.wait(); err != errNotLeader {
+		t.Errorf("the leader is alone, and a client is told %v, want %q", err, errNotLeader)
+	}
+
+	leader := c.waitForLeader(old)
+	if offset := store(t, c.storage(leader).topics, "orders", 0, "b"); offset != 1 {
+		t.Errorf("the next leader gave a message offset %d, want 1", offset)
+	}
+	if err := c.storage(old).journal.ready(); err != errNotLeader {
+		t.Errorf("the old leader says %v, want %q", err, errNotLeader)
+	}
+
+	c.heal()
+	c.expectCopies(leader)
+	replaced := false
+	for _, e := range entriesIn(t, c.dirs[old-1]) {
+		if e.number == lost.number && e.term > lost.term {
+			replaced = true
+		}
+	}
+	if !replaced {
+		t.Errorf("the message that did not count was not in the journal of the old leader, so this test does not mean much")
+	}
+}
+
+// A broker is closed while a client waits for a change that does not count yet.
+// The client is not left waiting for ever.
+func TestClosingALeaderThatIsCutOff(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	c.cutOff(leader)
+	orders, _ := c.storage(leader).topics.get("orders")
+	change := c.storage(leader).topics.addBatch(orders, 0, makeBatch("x"))
+	c.stop(leader)
+	select {
+	case <-change.finished:
+		if change.err != errJournalClosed && change.err != errNotLeader {
+			t.Errorf("the client is told %v, want %q", change.err, errJournalClosed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Errorf("the client was not told anything")
+	}
+}
+
+// The disk of the leader fails. It cannot store anything any more, and tells the
+// client that. It does not keep the others from going on.
+func TestTheDiskOfTheLeaderFails(t *testing.T) {
+	lines := captureLog(t)
+	c, old := startedCluster(t, 3)
+	mustCreate(t, c.storage(old).topics, "orders", 1)
+	store(t, c.storage(old).topics, "orders", 0, "a")
+	c.waitForCopies(old)
+	orders, _ := c.storage(old).topics.get("orders")
+	c.storage(old).journal.files.file.Close()
+	if _, err := c.storage(old).topics.addBatch(orders, 0, makeBatch("b")).wait(); err == nil || err == errNotLeader {
+		t.Errorf("a client is told %v, want that the disk failed", err)
+	}
+
+	leader := c.waitForLeader(old)
+	if offset := store(t, c.storage(leader).topics, "orders", 0, "c"); offset < 1 || offset > 2 {
+		t.Errorf("a message got offset %d, want 1 or 2", offset) // the others may have got b or not
+	}
+	if end := orders.partitions[0].end(); end != 1 {
+		t.Errorf("the partition ends at offset %d on the broker without a disk, want 1", end)
+	}
+	if !strings.Contains(lines.String(), "cannot store anything until it is started again") {
+		t.Errorf("the broker logged %q", lines)
+	}
+	c.stop(old)
+	c.start(old)
+	c.expectCopies(leader)
+}
+
+// ---- share groups ----
+
+// takeAll lets a member of the share group "jobs" ask for messages of orders 0,
+// and returns what it is handed: every offset with its count.
+func takeAll(t *testing.T, server *Server, member string, epoch int32, acks ...acknowledgement) string {
+	t.Helper()
+	orders, _ := server.topics.get("orders")
+	got := shareFetch(t, server, 1, shareFetchFor("jobs", member, epoch, of(orders, 0, acks...)))
+	if got.errorCode != errorNone {
+		t.Fatalf("%s asks for messages: error %d (%s)", member, got.errorCode, got.errorMessage)
+	}
+	partition := got.partition(orders, 0)
+	if partition == nil {
+		return ""
+	}
+	var messages []string
+	for _, r := range partition.ranges {
+		for offset := r.first; offset <= r.last; offset++ {
+			messages = append(messages, fmt.Sprintf("%d (%d)", offset, r.deliveries))
+		}
+	}
+	return strings.Join(messages, " ")
+}
+
+// A share group goes on with the next leader. What was finished stays finished,
+// and what was out comes again, with a higher count.
+//
+// It has to be right as well when a broker leads for the second time without a
+// restart in between: what it knew from the first time is out of date.
+func TestAShareGroupAndTheNextLeader(t *testing.T) {
+	captureLog(t)
+	c, first := startedCluster(t, 3)
+	mustCreate(t, c.storage(first).topics, "orders", 1)
+	for _, value := range []string{"a", "b", "c", "d", "e"} {
+		store(t, c.storage(first).topics, "orders", 0, value)
+	}
+	if got, want := takeAll(t, c.server(first), "ana", 0), "0 (1) 1 (1) 2 (1) 3 (1) 4 (1)"; got != want {
+		t.Errorf("the first leader handed out %q, want %q", got, want)
+	}
+	// Message 0 is finished. Message 1 is given back, and comes again at once.
+	if got, want := takeAll(t, c.server(first), "ana", 1, one(0, 0, ackAccept), one(1, 1, ackRelease)), "1 (2)"; got != want {
+		t.Errorf("then it handed out %q, want %q", got, want)
+	}
+	time.Sleep(5 * testTick) // nobody waits until the others know about the last hand-out
+
+	c.cutOff(first)
+	second := c.waitForLeader(first)
+	if got, want := takeAll(t, c.server(second), "bo", 0), "1 (3) 2 (2) 3 (2) 4 (2)"; got != want {
+		t.Errorf("the second leader handed out %q, want %q", got, want)
+	}
+	if got, want := takeAll(t, c.server(second), "bo", 1, one(1, 3, ackAccept)), ""; got != want {
+		t.Errorf("then it handed out %q, want nothing", got)
+	}
+
+	// Now the first one leads again. It may take a few elections until it wins.
+	c.heal()
+	leader := second
+	for tries := 0; leader != first; tries++ {
+		if tries == 50 {
+			t.Fatal("the first leader never wins again")
+		}
+		c.waitForCopies(leader)
+		c.cutOff(leader)
+		next := c.waitForLeader(leader)
+		c.heal()
+		leader = next
+	}
+	if got, want := takeAll(t, c.server(first), "cy", 0), "4 (3)"; got != want {
+		t.Errorf("when the first one leads again, it hands out %q, want %q", got, want)
+	}
+	orders, _ := c.server(first).topics.get("orders")
+	if got := shareAcknowledge(t, c.server(first), "jobs", "ana", 2, of(orders, 0, one(1, 1, ackAccept))); got.errorCode != errorShareSessionNotFound {
+		t.Errorf("a session from the first time: error %d, want %d", got.errorCode, errorShareSessionNotFound)
+	}
+}
+
+// ---- checkpoints ----
+
+// Every broker makes its own checkpoints. A broker that was away for a little
+// while still gets what it has missed.
+func TestCheckpointsOfSeveralBrokers(t *testing.T) {
+	captureLog(t)
+	c := newTestCluster(t, 3)
+	c.journalSize = 3000 // about 25 messages
+	c.startAll()
+	leader := c.waitForLeader()
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	c.waitForCopies(leader)
+	away := leader%3 + 1
+	for range 15 {
+		c.stop(away)
+		for range 20 {
+			store(t, c.storage(leader).topics, "orders", 0, "some message")
+		}
+		c.start(away)
+		c.expectCopies(leader)
+	}
+
+	for id := range c.all() {
+		c.stop(id)
+		files := strings.Fields(journalFileNames(t, c.dirs[id-1]))
+		if len(files) < 2 || len(files) > 3 || files[0] == "1" {
+			t.Errorf("the journal of broker %d has the files %s, want the last two or three", id, files)
+		}
+	}
+	c.startAll()
+	c.expectCopies(c.waitForLeader())
+}
+
+// A broker was away for so long that nobody has the changes any more that it
+// needs. For now it cannot catch up. But the others go on without it, and it
+// does not disturb them.
+func TestABrokerThatWasAwayForTooLong(t *testing.T) {
+	lines := captureLog(t)
+	c := newTestCluster(t, 3)
+	c.journalSize = 1000
+	c.startAll()
+	leader := c.waitForLeader()
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	c.waitForCopies(leader)
+	away := leader%3 + 1
+	c.stop(away)
+	for range 100 {
+		store(t, c.storage(leader).topics, "orders", 0, "some message")
+	}
+	c.start(away)
+	eventually(t, "the leader notices that the broker is too far behind", func() bool {
+		return strings.Contains(lines.String(), fmt.Sprintf("broker %d is too far behind", away))
+	})
+	for range 50 {
+		store(t, c.storage(leader).topics, "orders", 0, "some message")
+		time.Sleep(testTick)
+	}
+	if err := c.storage(leader).journal.ready(); err != nil {
+		t.Errorf("the leader does not lead any more: %v", err)
+	}
+	if who, carriedOut := c.storage(away).journal.progress(); who != leader || carriedOut > 10 {
+		t.Errorf("the broker thinks that broker %d leads and has carried out %d changes, want broker %d and only the first ones", who, carriedOut, leader)
+	}
+	if got := strings.Count(lines.String(), "is too far behind"); got != 1 {
+		t.Errorf("that a broker is too far behind was logged %d times, want once", got)
+	}
 }
 
 // ---- the list of brokers ----
@@ -110,6 +780,46 @@ func TestTheListOfBrokers(t *testing.T) {
 			t.Errorf("broker %d of %q: got error %v, want one with %q in it", bad.id, bad.addresses, err, bad.want)
 		}
 	}
+}
+
+// Brokers that were started with different lists do not belong together. If
+// they talked to each other, there could be two leaders.
+func TestWhoIsWelcome(t *testing.T) {
+	lines := captureLog(t)
+	c := newTestCluster(t, 3)
+	c.start(1)
+	for _, h := range []hello{
+		{from: 2, to: 1, brokers: 5},
+		{from: 2, to: 3, brokers: 3},
+		{from: 4, to: 1, brokers: 3},
+		{from: 1, to: 1, brokers: 3},
+	} {
+		before := strings.Count(lines.String(), "all brokers need the same list")
+		conn := connect(t, c.addresses[0])
+		send(t, conn, h.bytes())
+		expectClosed(t, conn)
+		eventually(t, "the refusal is logged", func() bool {
+			return strings.Count(lines.String(), "all brokers need the same list") > before
+		})
+	}
+
+	// This one is right. After the hello it can send as many messages as it
+	// likes, until one is damaged.
+	conn := connect(t, c.addresses[0])
+	send(t, conn, hello{from: 2, to: 1, brokers: 3}.bytes())
+	vote := messageFrame(message{term: 7, body: voteRequest{}})
+	for range 3 {
+		if _, err := conn.Write(vote); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "the broker has voted in term 7", func() bool {
+		e, err := readOnlyEntry(filepath.Join(c.dirs[0], voteFileName))
+		return err == nil && e.term == 7
+	})
+	vote[len(vote)-1] ^= 1
+	conn.Write(vote)
+	expectClosed(t, conn)
 }
 
 // ---- links ----
