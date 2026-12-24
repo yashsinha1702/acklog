@@ -127,8 +127,23 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration, 
 		defer server.serving.Done()
 		server.groups.run()
 	}()
+	if len(all.others()) > 0 {
+		go server.stopIfUseless()
+	}
 	all.start()
 	return server, nil
+}
+
+// stopIfUseless closes the server when its disk fails. It is only for a broker
+// that has others. Clients would stay connected to this one, although it cannot
+// do anything for them any more. When their connections end, they go and look
+// for the new leader.
+func (s *Server) stopIfUseless() {
+	select {
+	case <-s.storage.journal.failed:
+		s.Close()
+	case <-s.closing:
+	}
 }
 
 // Addr returns the address the server is listening on, like "127.0.0.1:9092".
@@ -180,11 +195,13 @@ func (s *Server) Close() error {
 
 // Serve accepts connections until Close is called. Each connection runs in
 // its own goroutine, so one slow client cannot hold up the others.
+//
+// If the server had to stop because its disk failed, the error says so.
 func (s *Server) Serve() error {
 	for {
 		conn, err := s.listener.Accept()
 		if errors.Is(err, net.ErrClosed) {
-			return nil // Close was called; this is a normal shutdown
+			return s.storage.journal.failure() // Close was called
 		}
 		if err != nil {
 			return err

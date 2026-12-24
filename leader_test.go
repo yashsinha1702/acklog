@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -614,6 +616,66 @@ func TestClosingABrokerWhileClientsWaitForALeader(t *testing.T) {
 	c.stop(1)
 	if took := time.Since(start); took > 5*time.Second {
 		t.Errorf("closing took %v: the broker has waited for the leader", took)
+	}
+}
+
+// ---- a broker that cannot do anything any more ----
+
+// The disk of the leader fails. If it just went on without one, its clients
+// would stay with it. So it stops, and they find the next leader.
+func TestABrokerWithoutADiskStops(t *testing.T) {
+	lines := captureLog(t)
+	c, old := startedCluster(t, 3)
+	mustCreate(t, c.storage(old).topics, "orders", 1)
+	store(t, c.storage(old).topics, "orders", 0, "a")
+	c.waitForCopies(old)
+	client := connect(t, c.addresses[old-1])
+	send(t, client, fetchRequest(6, "orders", 0, 1, 60000, 1)) // it waits for more
+
+	ended := make(chan error, 1)
+	server := c.server(old)
+	go func() { ended <- server.Serve() }() // next to the one that is running already
+	server.storage.journal.files.file.Close()
+	produceOne(t, server, 7, produceRequest(7, 1, "orders", 0, makeBatch("b")))
+
+	expectClosed(t, client)
+	select {
+	case err := <-ended:
+		if err == nil || !errors.Is(err, os.ErrClosed) {
+			t.Errorf("the program is told %v, want what is wrong with the disk", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the broker goes on")
+	}
+	if conn, err := net.DialTimeout("tcp", c.addresses[old-1], time.Second); err == nil {
+		conn.Close()
+		t.Errorf("the broker still takes connections")
+	}
+	leader := c.waitForLeader(old)
+	if got := decodeMetadata(t, 6, c.ask(leader, metadataRequest(6, nil))); got.controller != leader {
+		t.Errorf("the next leader is broker %d, and it says that broker %d leads", leader, got.controller)
+	}
+	if !strings.Contains(lines.String(), "cannot store anything until it is started again") {
+		t.Errorf("the broker logged %q", lines)
+	}
+}
+
+// Clients of a single broker have nowhere else to go. It goes on without its
+// disk, and lets them read what is there.
+func TestASingleBrokerWithoutADiskLetsClientsRead(t *testing.T) {
+	captureLog(t)
+	server := startServerIn(t, t.TempDir())
+	mustCreate(t, server.topics, "orders", 1)
+	store(t, server.topics, "orders", 0, "a")
+	server.storage.journal.files.file.Close()
+	if got := produceOne(t, server, 7, produceRequest(7, 1, "orders", 0, makeBatch("b"))); got.errorCode != errorKafkaStorage {
+		t.Errorf("Produce: error %d, want %d", got.errorCode, errorKafkaStorage)
+	}
+	time.Sleep(50 * time.Millisecond)
+	conn := connect(t, server.Addr())
+	send(t, conn, fetchRequest(6, "orders", 0, 0, 0, 0))
+	if got := decodeFetch(t, 6, receive(t, conn))[0]; got.errorCode != errorNone || got.highWatermark != 1 || len(got.batches) == 0 {
+		t.Errorf("Fetch: got %+v, want the message that is there", got)
 	}
 }
 

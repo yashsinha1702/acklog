@@ -672,10 +672,11 @@ func TestClosingALeaderThatIsCutOff(t *testing.T) {
 	}
 }
 
-// The disk of the leader fails. It cannot store anything any more, and tells the
-// client that. It does not keep the others from going on.
+// The disk of the leader fails. It tells the client that it cannot store
+// anything any more, and it does not keep the others from going on. (That it
+// stops then is in leader_test.go.)
 func TestTheDiskOfTheLeaderFails(t *testing.T) {
-	lines := captureLog(t)
+	captureLog(t)
 	c, old := startedCluster(t, 3)
 	mustCreate(t, c.storage(old).topics, "orders", 1)
 	store(t, c.storage(old).topics, "orders", 0, "a")
@@ -692,9 +693,6 @@ func TestTheDiskOfTheLeaderFails(t *testing.T) {
 	}
 	if end := orders.partitions[0].end(); end != 1 {
 		t.Errorf("the partition ends at offset %d on the broker without a disk, want 1", end)
-	}
-	if !strings.Contains(lines.String(), "cannot store anything until it is started again") {
-		t.Errorf("the broker logged %q", lines)
 	}
 	c.stop(old)
 	c.start(old)

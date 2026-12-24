@@ -123,7 +123,8 @@ type journal struct {
 	checkpointing   bool    // whether a checkpoint is being stored
 	oldest          int64   // the oldest change that is still in the files, as of the last checkpoint
 
-	leaderChanged *signal // announced when leading or leader changes
+	leaderChanged *signal       // announced when leading or leader changes
+	failed        chan struct{} // closed when something went wrong, see fail
 
 	// The files, the rules and the fields below belong to the goroutine in run.
 	// Nobody else uses them while it is running.
@@ -190,6 +191,7 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 		up:              []int32{vote.id},
 		inSync:          []int32{vote.id},
 		leaderChanged:   newSignal(),
+		failed:          make(chan struct{}),
 		knownLeader:     nobody,
 		knownLost:       make(map[int32]bool),
 	}
@@ -538,13 +540,15 @@ func (j *journal) brokers() (up, inSync []int32) {
 
 // fail records that something went wrong: with writing the journal, with
 // carrying out a change, or with a checkpoint. From now on the broker stores
-// nothing more, and everyone who asks for a change is told so. It does not
-// talk to the other brokers any more either, so if it was the leader, they
-// choose another one.
+// nothing more, and everyone who asks for a change is told so.
 //
 // Going on would be wrong. After a failed write nobody knows how much of it is
 // in the file, and a change may not be carried out if the one before it was
 // not. When the broker is started again, it goes by what the disk has.
+//
+// A single broker still lets clients read. If there are other brokers, this one
+// does not talk to them any more, and if it was the leader, they choose another
+// one. Clients should go there, so this broker stops (see Listen).
 func (j *journal) fail(err error) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -552,6 +556,7 @@ func (j *journal) fail(err error) error {
 	if j.broken == nil {
 		j.broken = fmt.Errorf("the broker cannot store anything until it is started again: %w", err)
 		log.Print(j.broken)
+		close(j.failed)
 	}
 	return j.broken
 }

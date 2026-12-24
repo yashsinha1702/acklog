@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -124,7 +126,7 @@ func receive(t *testing.T, conn net.Conn) []byte {
 func expectClosed(t *testing.T, conn net.Conn) {
 	t.Helper()
 	_, err := conn.Read(make([]byte, 1))
-	if err != io.EOF {
+	if err != io.EOF && !errors.Is(err, syscall.ECONNRESET) { // the second one if there was something that the server had not read
 		t.Fatalf("expected the server to close the connection, got: %v", err)
 	}
 }
