@@ -128,10 +128,14 @@ type journal struct {
 
 	// The files, the rules and the fields below belong to the goroutine in run.
 	// Nobody else uses them while it is running.
-	waiting     []*pendingChange // the changes that are in the journal and do not count yet, in order
-	knownLeader int32            // who led after the last round
-	knownTerm   int64            // and in which term
-	knownLost   map[int32]bool   // which brokers were too far behind
+	waiting []*pendingChange // the changes that are in the journal and do not count yet, in order
+
+	// What was true after the last round, for the log.
+	knownLeader    int32
+	knownTerm      int64
+	knownLost      map[int32]bool  // which brokers were too far behind
+	knownNewcomers map[int32]int64 // the numbers of their disks, see raft.go
+	knownNewcomer  bool            // whether this broker is one
 
 	checkpoints sync.WaitGroup // counts the checkpoint that is being stored
 }
@@ -194,6 +198,7 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 		failed:          make(chan struct{}),
 		knownLeader:     nobody,
 		knownLost:       make(map[int32]bool),
+		knownNewcomers:  make(map[int32]int64),
 	}
 }
 
@@ -365,7 +370,7 @@ func (j *journal) work(somebodyWaits bool) error {
 
 	unsaved := j.raft.unsaved()
 	if unsaved.newVote {
-		if err := j.vote.store(unsaved.term, unsaved.votedFor); err != nil {
+		if err := j.vote.store(unsaved.term, unsaved.votedFor, unsaved.newcomer); err != nil {
 			return err
 		}
 	}
@@ -398,7 +403,7 @@ func (j *journal) carryOutEntry(e entry) error {
 	var err error
 	if len(e.change) > 0 {
 		result, err = j.carryOut(e.change)
-	} else if j.raft.role == leading && e.term == j.raft.term {
+	} else if j.raft.role == leading && e.term == j.raft.term && e.term != j.leading {
 		// This is the empty change that this broker began with as the leader. So
 		// everything from the leaders before it has been carried out by now.
 		if err = j.takeOver(); err == nil {
@@ -429,6 +434,10 @@ func (j *journal) noteLeader() {
 	}
 	j.setLeader(j.raft.leader)
 
+	if j.knownNewcomer && !j.raft.newcomer {
+		log.Print("this broker has everything that it needs, and votes from now on")
+	}
+	j.knownNewcomer = j.raft.newcomer
 	if j.raft.leader == j.knownLeader && j.raft.term == j.knownTerm {
 		return
 	}
@@ -443,7 +452,7 @@ func (j *journal) noteLeader() {
 }
 
 // noteOthers looks how the other brokers are doing, if this one leads. When one
-// of them turns out to be too far behind, there is a line in the log.
+// of them is too far behind, or has lost its disk, there is a line in the log.
 func (j *journal) noteOthers() {
 	if len(j.raft.others) == 0 {
 		return
@@ -451,14 +460,17 @@ func (j *journal) noteOthers() {
 	up, inSync := []int32{j.raft.id}, []int32{j.raft.id}
 	for _, p := range j.raft.others {
 		lost := j.raft.role == leading && p.lost
+		if p.newcomer != 0 && p.newcomer != j.knownNewcomers[p.id] {
+			log.Printf("broker %d has started with an empty folder: until it has everything, it does not vote, and its copies do not count", p.id)
+		}
 		if lost && !j.knownLost[p.id] {
 			log.Printf("broker %d is too far behind: it needs change %d, and this broker only has the changes from %d on. "+
 				"It gets no copies of anything new until that changes", p.id, p.next, j.raft.entries[0].number+1)
 		}
-		j.knownLost[p.id] = lost
+		j.knownLost[p.id], j.knownNewcomers[p.id] = lost, p.newcomer
 		if p.isUp() {
 			up = append(up, p.id)
-			if !lost {
+			if !lost && p.newcomer == 0 {
 				inSync = append(inSync, p.id)
 			}
 		}
@@ -652,7 +664,7 @@ func (j *journal) forgetOldChanges() {
 // start. The storage is where it was at the checkpoint, which was made after
 // the change with this number and term.
 func (j *journal) open(others []int32, checkpoint entry) error {
-	term, votedFor, err := j.vote.load()
+	disk, err := j.vote.load()
 	if err != nil {
 		return err
 	}
@@ -660,18 +672,22 @@ func (j *journal) open(others []int32, checkpoint entry) error {
 	if err != nil {
 		return err
 	}
-	if len(files) == 0 && term == 0 {
+	if len(files) == 0 && disk.term == 0 {
 		// Nothing has ever been stored here.
 		if err := j.files.goOn(0, nil); err != nil {
 			return err
 		}
 	}
-	entries, err := j.files.open(checkpoint)
-	if err != nil {
+	disk.checkpoint = checkpoint.number
+	if disk.entries, err = j.files.open(checkpoint); err != nil {
 		return err
 	}
 
-	j.raft = newRaft(j.vote.id, others, remembered{term: term, votedFor: votedFor, entries: entries, checkpoint: checkpoint.number}, rand.IntN)
+	j.raft = newRaft(j.vote.id, others, disk, rand.IntN)
+	if j.knownNewcomer = j.raft.newcomer; j.knownNewcomer {
+		log.Print("this broker has an empty folder. Either all brokers are new, or it has lost its disk. " +
+			"It does not vote until it has heard from all others, or has everything that the leader has")
+	}
 	for _, e := range j.raft.takeCommitted() {
 		if len(e.change) == 0 {
 			continue

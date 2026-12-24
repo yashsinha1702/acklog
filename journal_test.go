@@ -154,6 +154,13 @@ func (l *logLines) Write(line []byte) (int, error) {
 	return l.lines.Write(line)
 }
 
+// clear forgets everything that was logged so far.
+func (l *logLines) clear() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines.Reset()
+}
+
 func (l *logLines) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -309,7 +316,7 @@ func TestASingleBrokerLeadsRightAway(t *testing.T) {
 func journalBefore(t *testing.T, contents []byte) (dir, path string) {
 	t.Helper()
 	dir = t.TempDir()
-	if err := newVoteFile(dir, 1, 1).store(1, 1); err != nil {
+	if err := newVoteFile(dir, 1, 1).store(1, 1, false); err != nil {
 		t.Fatal(err)
 	}
 	return dir, writeJournalFile(t, dir, 1, contents)
@@ -387,7 +394,7 @@ func TestTheBrokerDoesNotStartWithoutItsJournal(t *testing.T) {
 // there was a journal. That is no reason to worry.
 func TestAFirstStartThatWasCutShort(t *testing.T) {
 	dir := t.TempDir()
-	if err := newVoteFile(dir, 1, 1).store(0, nobody); err != nil {
+	if err := newVoteFile(dir, 1, 1).store(0, nobody, false); err != nil {
 		t.Fatal(err)
 	}
 	d := openDiary(t, dir, true)

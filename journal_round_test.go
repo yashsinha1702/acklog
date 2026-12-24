@@ -20,12 +20,23 @@ type journalByHand struct {
 	did []string // what it has done in this round
 }
 
-// newJournalByHand returns a broker that is started for the first time.
+// newJournalByHand returns a broker that is started for the first time. It is not
+// a newcomer: it knows that it has nothing to know.
 func newJournalByHand(t *testing.T) *journalByHand {
+	t.Helper()
+	dir := t.TempDir()
+	if err := newVoteFile(dir, 1, 3).store(0, nobody, false); err != nil {
+		t.Fatal(err)
+	}
+	return newJournalIn(t, dir)
+}
+
+// newJournalIn returns a broker with this folder.
+func newJournalIn(t *testing.T, dir string) *journalByHand {
 	t.Helper()
 	h := &journalByHand{t: t}
 	syncFile = h.newFile
-	h.start(t.TempDir())
+	h.start(dir)
 	t.Cleanup(func() {
 		h.files.close()
 		syncFile = (*os.File).Sync
@@ -89,8 +100,8 @@ func (h *journalByHand) note(format string, args ...any) {
 func (h *journalByHand) newFile(file *os.File) error {
 	if strings.HasPrefix(filepath.Base(file.Name()), voteFileName) {
 		vote := voteFile{path: file.Name(), id: 1, brokers: 3}
-		term, votedFor, err := vote.load()
-		h.note("writes down term %d and vote %d", term, votedFor)
+		disk, err := vote.load()
+		h.note("writes down term %d and vote %d%s", disk.term, disk.votedFor, map[bool]string{true: ", as a newcomer"}[disk.newcomer])
 		return err
 	}
 	h.note("begins a new file with %q", showAll(entriesInFile(h.t, file.Name())))
@@ -109,7 +120,7 @@ func inShort(m message) string {
 	case appendRequest:
 		return strings.TrimSpace(fmt.Sprintf("after change %d, and %d count: %s", body.after, body.committed, showAll(body.entries)))
 	case appendAnswer:
-		return fmt.Sprintf("fits: %t, I have %d", body.fits, body.has)
+		return fmt.Sprintf("fits: %t, I have %d%s", body.fits, body.has, map[bool]string{true: ", and I am a newcomer"}[body.newcomer != 0])
 	}
 	return "?"
 }
@@ -384,6 +395,61 @@ func TestWhichBrokersAreUp(t *testing.T) {
 	expect(1, 2, 3)
 }
 
+// A broker can be up, and still not keep up: it has lost its disk, or it needs
+// changes that the leader has forgotten. The log says so once.
+func TestWhichBrokersKeepUp(t *testing.T) {
+	lines := captureLog(t)
+	h := newJournalByHand(t)
+	h.lead()
+	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
+	h.round(input{changes: []*pendingChange{changeOf("a", false)}},
+		"to 2 in term 1: after change 1, and 1 count: a1",
+		"sync")
+	h.round(from(2, 1, appendAnswer{fits: true, has: 2}), "carries out a")
+	h.raft.forget(2)
+	for _, c := range []struct {
+		what   string
+		answer appendAnswer
+		inSync []int32
+		logged string
+	}{
+		{"it does not have change 1", appendAnswer{fits: false, has: 0}, []int32{1, 2}, "broker 3 is too far behind: it needs change 1, and this broker only has the changes from 3 on"},
+		{"it has a copy", appendAnswer{fits: true, has: 2}, []int32{1, 2, 3}, ""},
+		{"it has lost its disk", appendAnswer{fits: true, has: 2, newcomer: 7}, []int32{1, 2}, "broker 3 has started with an empty folder"},
+		{"it has everything again", appendAnswer{fits: true, has: 3}, []int32{1, 2, 3}, ""},
+		{"it has lost the next disk", appendAnswer{fits: true, has: 3, newcomer: 8}, []int32{1, 2}, "broker 3 has started with an empty folder"},
+	} {
+		lines.clear()
+		for range 3 {
+			h.journal.round(from(3, 1, c.answer).messages, nil, false, false)
+		}
+		if up, inSync := h.brokers(); !slices.Equal(up, []int32{1, 2, 3}) || !slices.Equal(inSync, c.inSync) {
+			t.Errorf("%s: brokers %v are up, and %v keep up, want all of them and %v", c.what, up, inSync, c.inSync)
+		}
+		if got := strings.Count(lines.String(), "\n"); c.logged == "" && got != 0 || c.logged != "" && (got != 1 || !strings.Contains(lines.String(), c.logged)) {
+			t.Errorf("%s: the log has %q, want one line with %q", c.what, lines, c.logged)
+		}
+	}
+}
+
+// For a broker that has lost its disk the leader adds an empty change, like the one
+// that it began with. But it leads already. If it took over once more, it would
+// forget what the clients have done since.
+func TestTakingOverOnlyOnce(t *testing.T) {
+	captureLog(t)
+	h := newJournalByHand(t)
+	h.lead()
+	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
+	h.round(from(3, 1, appendAnswer{fits: true, has: 1, newcomer: 7}),
+		"to 2 in term 1: after change 1, and 1 count: -1",
+		"to 3 in term 1: after change 1, and 1 count: -1",
+		"sync")
+	h.round(from(2, 1, appendAnswer{fits: true, has: 2}))
+	if h.raft.carriedOut != 2 {
+		t.Errorf("%d changes were carried out, want 2", h.raft.carriedOut)
+	}
+}
+
 // A new leader finds changes in its journal from the leaders before it. It takes
 // over when it has carried out all of them, and not before.
 func TestTakingOverComesLast(t *testing.T) {
@@ -462,15 +528,59 @@ func TestACheckpointBeforeALazyChangeIsSafe(t *testing.T) {
 		"checkpoint after change 1 of term 1",
 		`begins a new file with "a1"`)
 	h.checkpoints.Wait()
+	h.forgetOldChanges() // if the checkpoint was quick, this has happened already
 	h.setSize(1000)
 
 	// The disk has everything, so a tick only gives the others a sign of life.
 	h.round(input{ticked: true},
 		"to 2 in term 1: after change 1, and 1 count:",
-		"to 3 in term 1: after change 0, and 1 count:")
+		"to 3 in term 1: after change 1, and 1 count:")
 	h.round(input{changes: []*pendingChange{changeOf("b", false)}},
 		"sync")
 	if got, want := showAll(entriesIn(t, h.files.dir)), "-1 a1 a1 b1"; got != want {
 		t.Errorf("the files have %q, want %q", got, want)
+	}
+}
+
+// A broker with an empty folder does not vote, until it has everything that the
+// leader wants it to have. That it is a newcomer no more is a promise as well: the
+// others hear of it when it is on the disk.
+func TestRoundsOfANewcomer(t *testing.T) {
+	lines := captureLog(t)
+	h := newJournalIn(t, t.TempDir())
+	if got := strings.Count(lines.String(), "this broker has an empty folder"); got != 1 {
+		t.Errorf("that the folder is empty was logged %d times, want once", got)
+	}
+	disk := h.raft.disks[0]
+	h.did = nil
+	h.round(from(3, 3, voteRequest{lastNumber: 9, lastTerm: 2}),
+		"writes down term 3 and vote -1, as a newcomer",
+		"to 3 in term 3: yes: false")
+	h.round(from(2, 3, appendRequest{entries: wordsFrom(1, 3, "a"), committed: 1}),
+		"sync",
+		"to 2 in term 3: fits: true, I have 1, and I am a newcomer",
+		"carries out a")
+
+	// The leader has heard of it. Change 2 is the one that decides, and it is not
+	// enough to have it in memory.
+	sign := appendRequest{after: 2, afterTerm: 3, committed: 2, newcomer: disk, enough: 2}
+	h.round(from(2, 3, appendRequest{after: 1, afterTerm: 3, committed: 2, newcomer: disk, enough: 2, entries: wordsFrom(2, 3, "b")}),
+		"sync",
+		"to 2 in term 3: fits: true, I have 2, and I am a newcomer",
+		"carries out b")
+	h.restart()
+	h.round(from(2, 3, appendRequest{after: 2, afterTerm: 3, committed: 2, newcomer: disk + 1, enough: 2}),
+		"to 2 in term 3: fits: true, I have 2, and I am a newcomer",
+		"carries out a",
+		"carries out b")
+	h.round(from(2, 3, sign),
+		"writes down term 3 and vote -1",
+		"to 2 in term 3: fits: true, I have 2")
+	h.restart()
+	h.round(from(3, 4, voteRequest{lastNumber: 2, lastTerm: 3}),
+		"writes down term 4 and vote 3",
+		"to 3 in term 4: yes: true")
+	if got := strings.Count(lines.String(), "votes from now on"); got != 1 {
+		t.Errorf("that the broker votes again was logged %d times, want once", got)
 	}
 }
