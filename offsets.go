@@ -125,7 +125,8 @@ func (s *offsetStore) writeTo(fields *writer) {
 	}
 }
 
-// readFrom reads the offsets back from a checkpoint.
+// readFrom reads the offsets back from a checkpoint. If there are some already,
+// they are older, and these take their place.
 func (s *offsetStore) readFrom(fields *reader) {
 	count := fields.arrayLength()
 	for i := 0; i < count && fields.err == nil; i++ {

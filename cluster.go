@@ -165,10 +165,10 @@ const (
 	outboxSize = 16
 
 	// These are in ticks. sendTicks is how long it may take to connect to
-	// another broker, or to send it one message. retryTicks is how long a link
+	// another broker, or to send it one message. retryTicks is how long a broker
 	// waits before it tries to connect again. And quietTicks is how long nothing
-	// may come back on a connection before the broker gives it up (see link, and
-	// ask in leader.go).
+	// may come back on a connection before the broker gives it up (see link, ask in
+	// leader.go, and getCopy in copy.go).
 	sendTicks  = 10
 	retryTicks = 3
 	quietTicks = 20

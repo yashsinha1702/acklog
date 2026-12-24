@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -41,6 +42,13 @@ type testCluster struct {
 	blocked map[route]bool // on these routes every message gets lost
 	lossy   int            // and of all others, this many percent
 	forGood bool           // a connection that has lost something never works again
+
+	askedForCopy atomic.Int64 // how often a broker has asked for a copy
+	copied       atomic.Int64 // how many bytes brokers have received in copies
+	breakAfter   atomic.Int64 // a connection for a copy breaks after this many bytes; 0 is never
+	noMoreAfter  atomic.Int64 // and after this many bytes in all, there are no more copies
+	damageAt     atomic.Int64 // this byte arrives damaged, counted from 1 like the bytes above
+	slowCopies   atomic.Bool  // whether there is not much that arrives at once
 }
 
 // newTestCluster prepares some brokers. They are not started yet.
@@ -189,9 +197,43 @@ type badConn struct {
 	cluster *testCluster
 	at      route
 	isDead  bool // see forGood
+
+	isForCopy atomic.Bool // whether a copy comes back on it
+	received  int64
+}
+
+func (conn *badConn) Read(p []byte) (int, error) {
+	if conn.isForCopy.Load() {
+		if limit := conn.cluster.breakAfter.Load(); limit > 0 {
+			if conn.received >= limit {
+				return 0, errors.New("the connection broke")
+			}
+			p = p[:min(int64(len(p)), limit-conn.received)]
+		}
+		if conn.cluster.slowCopies.Load() {
+			time.Sleep(time.Millisecond)
+			p = p[:min(len(p), 1000)]
+		}
+		if limit := conn.cluster.noMoreAfter.Load(); limit > 0 && conn.cluster.copied.Load() > limit {
+			return 0, errors.New("the connection broke")
+		}
+	}
+	n, err := conn.Conn.Read(p)
+	if conn.isForCopy.Load() {
+		conn.received += int64(n)
+		copied := conn.cluster.copied.Add(int64(n))
+		if at := conn.cluster.damageAt.Load(); at > copied-int64(n) && at <= copied {
+			p[at-copied+int64(n)-1] ^= 1
+		}
+	}
+	return n, err
 }
 
 func (conn *badConn) Write(frame []byte) (int, error) {
+	if isCopyRequest(frame[4:]) {
+		conn.isForCopy.Store(true)
+		conn.cluster.askedForCopy.Add(1)
+	}
 	if conn.isDead || !isHello(frame[4:]) && conn.cluster.loses(conn.at) {
 		conn.isDead = conn.cluster.forGood
 		return len(frame), nil
@@ -808,49 +850,6 @@ func TestCheckpointsOfSeveralBrokers(t *testing.T) {
 	c.expectCopies(c.waitForLeader())
 }
 
-// A broker was away for so long that nobody has the changes any more that it
-// needs. For now it cannot catch up. But the others go on without it, and it
-// does not disturb them.
-func TestABrokerThatWasAwayForTooLong(t *testing.T) {
-	lines := captureLog(t)
-	c := newTestCluster(t, 3)
-	c.journalSize = 1000
-	c.startAll()
-	leader := c.waitForLeader()
-	mustCreate(t, c.storage(leader).topics, "orders", 1)
-	c.waitForCopies(leader)
-	away := leader%3 + 1
-	c.stop(away)
-	for range 100 {
-		store(t, c.storage(leader).topics, "orders", 0, "some message")
-	}
-	c.start(away)
-	eventually(t, "the leader notices that the broker is too far behind", func() bool {
-		return strings.Contains(lines.String(), fmt.Sprintf("broker %d is too far behind", away))
-	})
-	for range 50 {
-		store(t, c.storage(leader).topics, "orders", 0, "some message")
-		time.Sleep(testTick)
-	}
-	if err := c.storage(leader).journal.ready(); err != nil {
-		t.Errorf("the leader does not lead any more: %v", err)
-	}
-	who, _ := c.storage(away).journal.currentLeader()
-	if carriedOut := c.storage(away).journal.progress(); who != leader || carriedOut > 10 {
-		t.Errorf("the broker thinks that broker %d leads and has carried out %d changes, want broker %d and only the first ones", who, carriedOut, leader)
-	}
-	if got := strings.Count(lines.String(), "is too far behind"); got != 1 {
-		t.Errorf("that a broker is too far behind was logged %d times, want once", got)
-	}
-
-	// Clients can connect to it. But its copy is not up to date.
-	about := decodeMetadata(t, 6, c.ask(leader, metadataRequest(6, nil)))
-	others := slices.DeleteFunc([]int32{1, 2, 3}, func(id int32) bool { return id == away })
-	if who := about.whoLeads[0]; !slices.Equal(who.inSync, others) || who.offline != nil {
-		t.Errorf("clients are told %+v; want that %v have an up-to-date copy, and that nobody is down", who, others)
-	}
-}
-
 // ---- the list of brokers ----
 
 func TestTheListOfBrokers(t *testing.T) {
@@ -897,13 +896,15 @@ func TestWhoIsWelcome(t *testing.T) {
 		{from: 4, to: 1, brokers: 3},
 		{from: 1, to: 1, brokers: 3},
 	} {
-		before := strings.Count(lines.String(), "all brokers need the same list")
-		conn := connect(t, c.addresses[0])
-		send(t, conn, h.bytes())
-		expectClosed(t, conn)
-		eventually(t, "the refusal is logged", func() bool {
-			return strings.Count(lines.String(), "all brokers need the same list") > before
-		})
+		for _, request := range [][]byte{h.bytes(), copyRequest(h)} {
+			before := strings.Count(lines.String(), "all brokers need the same list")
+			conn := connect(t, c.addresses[0])
+			send(t, conn, request)
+			expectClosed(t, conn)
+			eventually(t, "the refusal is logged", func() bool {
+				return strings.Count(lines.String(), "all brokers need the same list") > before
+			})
+		}
 	}
 
 	// This one is right. After the hello it can send as many messages as it

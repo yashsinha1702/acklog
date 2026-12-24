@@ -23,7 +23,9 @@ package main
 // the only vote, so it leads right away.
 //
 // If a broker is stopped somewhere in between, nothing is lost. At the next
-// start it carries out what is in the journal, and is back where it was.
+// start it carries out what is in the journal, and is back where it was. If it
+// was away for so long that the others do not have the changes any more that it
+// has missed, or if its disk is gone, it gets a copy of everything (copy.go).
 //
 // This writes every message twice. It is worth it for three reasons:
 //
@@ -475,8 +477,8 @@ func (j *journal) noteOthers() {
 			log.Printf("broker %d has started with an empty folder: until it has everything, it does not vote, and its copies do not count", p.id)
 		}
 		if lost && !j.knownLost[p.id] {
-			log.Printf("broker %d is too far behind: it needs change %d, and this broker only has the changes from %d on. "+
-				"It gets no copies of anything new until that changes", p.id, p.next, j.raft.entries[0].number+1)
+			log.Printf("broker %d is too far behind: it needs change %d, and this broker only has the changes from %d on. So it gets a copy of everything",
+				p.id, p.next, j.raft.entries[0].number+1)
 		}
 		j.knownLost[p.id], j.knownNewcomers[p.id] = lost, p.newcomer
 		if p.isUp() {

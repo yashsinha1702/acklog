@@ -203,15 +203,34 @@ func (s *topicStore) writeTo(fields *writer) {
 	}
 }
 
-// readFrom reads the topics back from a checkpoint, and opens their files.
-func (s *topicStore) readFrom(fields *reader) error {
+// topicNote is what a checkpoint says about a topic.
+type topicNote struct {
+	name    string
+	id      topicID
+	lengths []int64 // how long the file of each partition is
+}
+
+// readTopicNotes reads the topics in a checkpoint.
+func readTopicNotes(fields *reader) (topics []topicNote) {
 	topicCount := fields.arrayLength()
 	for i := 0; i < topicCount && fields.err == nil; i++ {
-		t := &topic{name: fields.string(), id: fields.uuid()}
-		s.put(t)
+		t := topicNote{name: fields.string(), id: fields.uuid()}
 		partitionCount := fields.arrayLength()
 		for j := 0; j < partitionCount && fields.err == nil; j++ {
-			partition, err := openPartitionLog(s.partitionPath(t, j), fields.int64())
+			t.lengths = append(t.lengths, fields.int64())
+		}
+		topics = append(topics, t)
+	}
+	return topics
+}
+
+// readFrom reads the topics back from a checkpoint, and opens their files.
+func (s *topicStore) readFrom(fields *reader) error {
+	for _, note := range readTopicNotes(fields) {
+		t := &topic{name: note.name, id: note.id}
+		s.put(t)
+		for i, length := range note.lengths {
+			partition, err := openPartitionLog(s.partitionPath(t, i), length)
 			if err != nil {
 				return err
 			}

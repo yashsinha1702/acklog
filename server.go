@@ -128,6 +128,7 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration, 
 		server.groups.run()
 	}()
 	if len(all.others()) > 0 {
+		go server.catchUp()
 		go server.stopIfUseless()
 	}
 	all.start()
@@ -264,9 +265,13 @@ func (s *Server) handleConnection(conn net.Conn) {
 			log.Printf("%s: reading request: %v", conn.RemoteAddr(), err)
 			return
 		}
-		if isHello(request) {
+		if isHello(request) || isCopyRequest(request) {
 			// It is not a client, but another broker.
-			if err := s.listenTo(conn, request); err != nil {
+			talk := s.listenTo
+			if isCopyRequest(request) {
+				talk = s.giveCopy
+			}
+			if err := talk(conn, &reader{buf: request}); err != nil {
 				log.Printf("%s: %v", conn.RemoteAddr(), err)
 			}
 			return
@@ -298,8 +303,8 @@ func (s *Server) handleConnection(conn net.Conn) {
 
 // listenTo takes in what another broker has to say, until the connection ends.
 // It has begun with a hello.
-func (s *Server) listenTo(conn net.Conn, request []byte) error {
-	h, err := readHello(&reader{buf: request})
+func (s *Server) listenTo(conn net.Conn, request *reader) error {
+	h, err := readHello(request)
 	if err != nil {
 		return err
 	}

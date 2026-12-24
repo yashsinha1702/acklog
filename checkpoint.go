@@ -49,21 +49,30 @@ func (st *storage) checkpointPath() string {
 // takeCheckpoint notes how everything stands after the change with the given
 // number and term. The function that it returns stores the note on the disk.
 func (st *storage) takeCheckpoint(number, term int64) (store func() error) {
-	var fields writer
-	st.producerIDs.writeTo(&fields)
-	st.topics.writeTo(&fields)
-	st.offsets.writeTo(&fields)
-	st.shares.writeTo(&fields)
-
+	checkpoint := st.noteEverything(number, term)
 	return func() error {
 		// The checkpoint will say that the messages up to here are in the
 		// files of their partitions. So the disk has to have them first.
 		if err := st.topics.makeSafe(); err != nil {
 			return err
 		}
-		contents := appendEntry(nil, entry{number: number, term: term, change: fields.buf})
-		return replaceFile(st.checkpointPath(), contents, true)
+		return st.storeCheckpoint(checkpoint)
 	}
+}
+
+// noteEverything returns the entry that says how everything stands now, after the
+// change with the given number and term.
+func (st *storage) noteEverything(number, term int64) entry {
+	var fields writer
+	st.producerIDs.writeTo(&fields)
+	st.topics.writeTo(&fields)
+	st.offsets.writeTo(&fields)
+	st.shares.writeTo(&fields)
+	return entry{number: number, term: term, change: fields.buf}
+}
+
+func (st *storage) storeCheckpoint(checkpoint entry) error {
+	return replaceFile(st.checkpointPath(), appendEntry(nil, checkpoint), true)
 }
 
 // loadCheckpoint brings everything back to where it was at the last

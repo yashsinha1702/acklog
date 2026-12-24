@@ -97,7 +97,8 @@ func (st *shareStore) writeTo(fields *writer) {
 	}
 }
 
-// readFrom reads the notes back from a checkpoint.
+// readFrom reads the notes back from a checkpoint. If there are some already, they
+// are older, and these take their place.
 func (st *shareStore) readFrom(fields *reader) {
 	count := fields.arrayLength()
 	for i := 0; i < count && fields.err == nil; i++ {
