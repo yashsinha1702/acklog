@@ -111,6 +111,8 @@ func (s *topicStore) create(name string, partitions int, checkOnly bool) (int16,
 	switch {
 	case err == errTopicExists:
 		return errorTopicAlreadyExists, fmt.Sprintf("topic %q already exists", name)
+	case err == errNotLeader:
+		return errorNotController, "this broker does not lead, and only the one that does can create topics"
 	case err != nil:
 		log.Printf("creating topic %q: %v", name, err)
 		return errorKafkaStorage, "the broker could not store the topic on its disk"

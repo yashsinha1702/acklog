@@ -112,7 +112,7 @@ func (s *Server) takeInAcknowledgements(group, memberID string, partitions []*re
 			continue
 		}
 		if _, err := p.change.wait(); err != nil {
-			p.ackErrorCode = errorKafkaStorage
+			p.ackErrorCode = notStored(err, errorNotLeader)
 		}
 	}
 }

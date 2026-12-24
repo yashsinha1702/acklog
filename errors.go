@@ -8,7 +8,9 @@ const (
 	errorOffsetOutOfRange            int16 = 1  // a consumer asked for an offset the partition does not hold
 	errorCorruptMessage              int16 = 2  // a batch of messages is damaged or malformed
 	errorUnknownTopicOrPartition     int16 = 3  // the topic does not exist
+	errorNotLeader                   int16 = 6  // another broker leads this partition
 	errorOffsetMetadataTooLarge      int16 = 12 // the note attached to a committed offset is too long
+	errorNotCoordinator              int16 = 16 // another broker looks after this group
 	errorInvalidTopic                int16 = 17 // the topic name is not allowed
 	errorInvalidRequiredAcks         int16 = 21 // "acks" in a produce request is not 0, 1 or -1
 	errorIllegalGeneration           int16 = 22 // the group has rebalanced since this member last joined
@@ -23,6 +25,7 @@ const (
 	errorInvalidReplicationFactor    int16 = 38 // more copies asked for than there are brokers
 	errorInvalidReplicaAssignment    int16 = 39
 	errorInvalidConfig               int16 = 40
+	errorNotController               int16 = 41  // another broker creates the topics
 	errorInvalidRequest              int16 = 42  // the request asks for something the broker cannot do
 	errorUnsupportedForMessageFormat int16 = 43  // the messages are in a format the broker does not store
 	errorOutOfOrderSequenceNumber    int16 = 45  // a numbered batch does not follow the last one from its producer
@@ -37,3 +40,16 @@ const (
 	errorShareSessionNotFound        int16 = 122 // the member has no share session
 	errorInvalidShareSessionEpoch    int16 = 123 // a request is not the one that the share session expects next
 )
+
+// notStored returns the error code for a change that the journal did not take.
+//
+// If that is because this broker does not lead, the client has to go to the one
+// that does. Here that is the same broker for everything, but in Kafka it is
+// not, so there are three codes for it: errorNotLeader, errorNotCoordinator
+// and errorNotController. notLeader is the one that fits to the request.
+func notStored(err error, notLeader int16) int16 {
+	if err == errNotLeader {
+		return notLeader
+	}
+	return errorKafkaStorage
+}

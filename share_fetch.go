@@ -224,6 +224,9 @@ func (s *Server) shareFetch(connection connectionID, req *shareFetchRequest) (er
 	if err != nil {
 		return errorNone, "", err
 	}
+	if errorCode == errorNotLeader {
+		return errorCode, "this broker does not lead, and only the one that does hands out messages", nil
+	}
 	if errorCode != errorNone {
 		return errorCode, "the broker cannot store what becomes of messages, so it hands out none; its log says why", nil
 	}
@@ -266,11 +269,11 @@ func (s *Server) handOutOrWait(req *shareFetchRequest, partitions []topicPartiti
 		errorCode := errorNone
 		pieces, unlockIn, err := s.shares.handOut(req.group, req.memberID, partitions, req.maxRecords, maxBytes)
 		if err != nil {
-			// The journal cannot be written, so there is nothing for anyone.
+			// The journal does not take changes, so there is nothing for anyone.
 			// The consumer hears about it, but not before its time is up: it
 			// asks again as soon as it has an answer, thousands of times a
 			// second if we let it.
-			errorCode = errorKafkaStorage
+			errorCode = notStored(err, errorNotLeader)
 		}
 		timeLeft := time.Until(deadline)
 		if len(pieces) > 0 || !mayWait || timeLeft <= 0 {

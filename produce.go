@@ -151,6 +151,8 @@ func waitUntilStored(change *pendingChange, topicName string, partition int32) (
 		return -1, errorOutOfOrderSequenceNumber
 	case err == errOldProducerEpoch:
 		return -1, errorInvalidProducerEpoch
+	case err == errNotLeader:
+		return -1, errorNotLeader
 	case err != nil:
 		log.Printf("storing a batch for %s partition %d: %v", topicName, partition, err)
 		return -1, errorKafkaStorage

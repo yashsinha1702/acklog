@@ -316,8 +316,8 @@ func (st *shareStore) acknowledge(group, member string, at topicPartition, acks 
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if st.journal.ready() != nil {
-		return nil, errorKafkaStorage
+	if err := st.journal.ready(); err != nil {
+		return nil, notStored(err, errorNotLeader)
 	}
 
 	p := st.partitionFor(group, at)
@@ -349,7 +349,7 @@ type handedOut struct {
 // first lock in these partitions runs out, and with it the next chance of
 // there being something. It is 0 if nothing is locked.
 //
-// An error means that the journal cannot be written. Then nothing is handed
+// An error means that the journal does not take changes. Then nothing is handed
 // out: what becomes of the messages could not be written down either.
 func (st *shareStore) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) (pieces []handedOut, unlockIn time.Duration, err error) {
 	st.mu.Lock()

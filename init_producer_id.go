@@ -28,8 +28,10 @@ func (s *Server) handleInitProducerId(header requestHeader, r *reader) ([]byte, 
 	if nameLength >= 0 {
 		errorCode = errorInvalidRequest // transactions are not supported
 	} else if id, err := s.producerIDs.take(); err != nil {
-		log.Printf("handing out a producer ID: %v", err)
-		errorCode = errorKafkaStorage
+		if err != errNotLeader {
+			log.Printf("handing out a producer ID: %v", err)
+		}
+		errorCode = notStored(err, errorNotCoordinator)
 	} else {
 		// A new producer starts in epoch 0.
 		producerID, epoch = id, 0

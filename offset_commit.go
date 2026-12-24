@@ -70,11 +70,13 @@ func (s *Server) handleOffsetCommit(header requestHeader, r *reader) ([]byte, er
 	}
 
 	if err := s.offsets.commit(group, accepted); err != nil {
-		log.Printf("storing offsets for group %q: %v", group, err)
+		if err != errNotLeader {
+			log.Printf("storing offsets for group %q: %v", group, err)
+		}
 		for i := range topics {
 			for j := range topics[i].partitions {
 				if p := &topics[i].partitions[j]; p.errorCode == errorNone {
-					p.errorCode = errorKafkaStorage
+					p.errorCode = notStored(err, errorNotCoordinator)
 				}
 			}
 		}

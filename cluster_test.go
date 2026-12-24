@@ -429,6 +429,43 @@ func TestALossyNetworkBetweenBrokers(t *testing.T) {
 	c.expectCopies(c.waitForLeader())
 }
 
+// ---- a broker that does not lead ----
+
+// It refuses everything that would change something, and says so with the error
+// codes that make a client look for the right broker.
+func TestABrokerThatDoesNotLeadRefusesChanges(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	fillStorage(t, c.storage(leader))
+	before := c.expectCopies(leader)
+
+	server := c.server(leader%3 + 1)
+	orders, _ := server.topics.get("orders")
+	if got := produceOne(t, server, 7, produceRequest(7, 1, "orders", 0, makeBatch("x"))); got.errorCode != errorNotLeader {
+		t.Errorf("Produce: error %d, want %d", got.errorCode, errorNotLeader)
+	}
+	if code, _ := server.topics.create("new", 1, false); code != errorNotController {
+		t.Errorf("CreateTopics: error %d, want %d", code, errorNotController)
+	}
+	if code := commitOne(t, server, offsetCommitRequest(4, "new group", -1, "", "orders", 0, 1, "")); code != errorNotCoordinator {
+		t.Errorf("OffsetCommit: error %d, want %d", code, errorNotCoordinator)
+	}
+	if got := askForProducerID(t, server, initProducerIDRequest(1, false, "")); got.errorCode != errorNotCoordinator || got.producerID != -1 {
+		t.Errorf("InitProducerId: error %d and ID %d, want error %d and no ID", got.errorCode, got.producerID, errorNotCoordinator)
+	}
+	if got := shareFetch(t, server, 1, shareFetchFor("jobs", "bo", 0, of(orders, 0))); got.errorCode != errorNotLeader || !strings.Contains(got.errorMessage, "does not lead") {
+		t.Errorf("ShareFetch: error %d (%s), want %d", got.errorCode, got.errorMessage, errorNotLeader)
+	}
+	if got := shareAcknowledge(t, server, "jobs", "bo", 1, of(orders, 0, one(1, 1, ackAccept))); got.partitions[0].errorCode != errorNotLeader {
+		t.Errorf("ShareAcknowledge: error %d, want %d", got.partitions[0].errorCode, errorNotLeader)
+	}
+
+	time.Sleep(3 * testTick)
+	if after := c.expectCopies(leader); after != before {
+		t.Errorf("something has changed. Now there is\n%s\nand before there was\n%s", after, before)
+	}
+}
+
 // ---- when brokers come and go ----
 
 // The leader is stopped, again and again. Every time another broker takes over
@@ -527,10 +564,45 @@ func TestALeaderThatIsCutOff(t *testing.T) {
 	c, old := startedCluster(t, 3)
 	mustCreate(t, c.storage(old).topics, "orders", 1)
 	store(t, c.storage(old).topics, "orders", 0, "a")
+	takeAll(t, c.server(old), "ana", 0)
 	c.waitForCopies(old)
 	c.cutOff(old)
-	orders, _ := c.storage(old).topics.get("orders")
-	lost := c.storage(old).topics.addBatch(orders, 0, makeBatch("lost"))
+
+	// Now there is a client for every kind of change, and all of them wait.
+	server := c.server(old)
+	orders, _ := server.topics.get("orders")
+	lost := server.topics.addBatch(orders, 0, makeBatch("lost"))
+	var clients sync.WaitGroup
+	for what, client := range map[string]struct {
+		ask  func() int16
+		want int16
+	}{
+		"Produce": {func() int16 {
+			return produceOne(t, server, 7, produceRequest(7, 1, "orders", 0, makeBatch("x"))).errorCode
+		}, errorNotLeader},
+		"CreateTopics": {func() int16 {
+			code, _ := server.topics.create("new", 1, false)
+			return code
+		}, errorNotController},
+		"OffsetCommit": {func() int16 {
+			return commitOne(t, server, offsetCommitRequest(4, "billing", -1, "", "orders", 0, 1, ""))
+		}, errorNotCoordinator},
+		"InitProducerId": {func() int16 {
+			return askForProducerID(t, server, initProducerIDRequest(1, false, "")).errorCode
+		}, errorNotCoordinator},
+		"ShareAcknowledge": {func() int16 {
+			return shareAcknowledge(t, server, "jobs", "ana", 1, of(orders, 0, one(0, 0, ackAccept))).partitions[0].errorCode
+		}, errorNotLeader},
+	} {
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			if got := client.ask(); got != client.want {
+				t.Errorf("%s: a client of the old leader got error %d, want %d", what, got, client.want)
+			}
+		}()
+	}
+	clients.Wait()
 	if _, err := lost.wait(); err != errNotLeader {
 		t.Errorf("the leader is alone, and a client is told %v, want %q", err, errNotLeader)
 	}
