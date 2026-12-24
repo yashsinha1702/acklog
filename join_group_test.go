@@ -259,7 +259,7 @@ func TestTwoConsumersInAGroupOverTCP(t *testing.T) {
 // one after the other are members from the first generation on. Here the wait
 // is 300 ms, on the real clock.
 func TestConsumersThatStartTogetherShareTheFirstGeneration(t *testing.T) {
-	server, err := Listen("127.0.0.1:0", t.TempDir(), false, 300*time.Millisecond)
+	server, err := Listen("127.0.0.1:0", t.TempDir(), false, 300*time.Millisecond, alone())
 	if err != nil {
 		t.Fatalf("starting server: %v", err)
 	}

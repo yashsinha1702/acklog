@@ -38,12 +38,19 @@ const (
 //
 // With syncWrites the broker waits for the disk to confirm every change before
 // it tells a client that the change is made.
-func openStorage(dir string, syncWrites bool) (*storage, error) {
+//
+// all is the list of brokers that keep the same journal, and which one this is.
+func openStorage(dir string, syncWrites bool, all *cluster) (*storage, error) {
 	if err := makeDir(dir); err != nil {
 		return nil, err
 	}
 
-	j := newJournal(dir, syncWrites)
+	files := newJournalFiles(dir, syncWrites)
+	if len(all.others()) > 0 {
+		files.keepOld = 1
+	}
+	j := newJournal(files, newVoteFile(dir, all.id, all.size()))
+	j.send, j.tickTime, j.maxChange = all.send, all.tickTime, all.maxBatch()+maxOtherFields
 	st := &storage{
 		dir:         dir,
 		journal:     j,
@@ -53,26 +60,28 @@ func openStorage(dir string, syncWrites bool) (*storage, error) {
 		producerIDs: &producerIDs{journal: j},
 	}
 	j.carryOut = st.carryOut
+	j.takeOver = st.takeOver
 	j.takeCheckpoint = st.takeCheckpoint
 
-	if err := st.load(); err != nil {
+	err := st.load(all.others())
+	if err == nil {
+		err = j.start()
+	}
+	if err != nil {
 		st.topics.close()
-		if j.file != nil {
-			j.file.Close()
-		}
+		j.files.close()
 		return nil, err
 	}
-	go j.run()
 	return st, nil
 }
 
-// load reads the last checkpoint, and carries out the changes that came after
-// it.
+// load reads the last checkpoint and the journal, and carries out the changes
+// after the checkpoint that are known to count.
 //
 // If something is wrong with the files, load returns an error, and the broker
 // does not start. The files are then still as they were, for whoever wants to
 // rescue something. That is why cutting off what is not needed comes last.
-func (st *storage) load() error {
+func (st *storage) load(others []int32) error {
 	if err := st.checkFolder(); err != nil {
 		return err
 	}
@@ -80,32 +89,45 @@ func (st *storage) load() error {
 	if err != nil {
 		return err
 	}
-	if err := st.journal.open(checkpoint); err != nil {
+	if err := st.journal.open(others, checkpoint); err != nil {
 		return err
 	}
-	if err := st.shares.carryOn(st.topics); err != nil {
+	if _, err := st.shares.readStored(st.topics); err != nil {
+		return err // this is only to see whether it works
+	}
+	if err := st.topics.cutOff(); err != nil {
 		return err
 	}
-	return st.topics.cutOff()
+	return st.journal.files.tidyUp(checkpoint.number)
 }
 
 // checkFolder refuses a data folder that an older version of acklog has left
-// behind. There was no journal then, and the files were kept in another way.
-// To this version the folder would look like an empty one.
+// behind. To this version it would look damaged, or like an empty one. Every
+// folder that this version can read has a vote in it (vote.go).
 func (st *storage) checkFolder() error {
-	if exists(st.checkpointPath()) {
+	if exists(st.journal.vote.path) {
 		return nil
 	}
-	if files, err := st.journal.files(); err != nil || len(files) > 0 {
+	found, err := filepath.Glob(filepath.Join(st.dir, "*", partitionFile(0)))
+	if err != nil {
 		return err
 	}
-	logs, err := filepath.Glob(filepath.Join(st.dir, "*", partitionFile(0)))
-	if err != nil || len(logs) == 0 {
+	files, err := st.journal.files.list()
+	if err != nil {
 		return err
 	}
-	return fmt.Errorf("the folder %q has messages in it (%s), but no journal and no checkpoint. "+
-		"Either those files were deleted, or the folder is from an older version of acklog, which this version cannot read. "+
-		"Start with another folder", st.dir, logs[0])
+	if len(files) > 0 {
+		found = append(found, st.journal.files.pathOf(files[0]))
+	}
+	if exists(st.checkpointPath()) {
+		found = append(found, st.checkpointPath())
+	}
+	if len(found) == 0 {
+		return nil // it is a new folder
+	}
+	return fmt.Errorf("the folder %q has something in it already (%s), but no file %s. "+
+		"Either that file was deleted, or the folder is from an older version of acklog, which this version cannot read. "+
+		"Start with another folder", st.dir, found[0], voteFileName)
 }
 
 // carryOut does what a change says. Changes come one after another, in the
@@ -141,6 +163,12 @@ func (st *storage) carryOut(change []byte) (outcome, error) {
 		err = fields.err // the change ended before all its fields were read
 	}
 	return result, err
+}
+
+// takeOver is called when this broker begins to lead. Until then another one
+// has talked to the clients, and all that this one has is what the journal says.
+func (st *storage) takeOver() error {
+	return st.shares.takeOver(st.topics)
 }
 
 // close finishes what is still to be stored, and closes the files.

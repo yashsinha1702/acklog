@@ -36,7 +36,8 @@ type Server struct {
 	shares      *shareStore
 	producerIDs *producerIDs
 
-	groups *groupStore // which consumers are in each group; this is only in memory
+	groups  *groupStore // which consumers are in each group; this is only in memory
+	cluster *cluster    // the brokers that keep the same journal
 
 	// A consumer that has read everything waits for more. Producers announce
 	// new messages here, and the waiting consumers look again.
@@ -61,7 +62,7 @@ type Server struct {
 
 // newServer makes a server around what is stored on the disk. It is not
 // listening yet.
-func newServer(st *storage) *Server {
+func newServer(st *storage, all *cluster) *Server {
 	closing := make(chan struct{})
 	return &Server{
 		storage:      st,
@@ -70,6 +71,7 @@ func newServer(st *storage) *Server {
 		shares:       st.shares,
 		producerIDs:  st.producerIDs,
 		groups:       newGroupStore(closing, st.topics.get),
+		cluster:      all,
 		newMessages:  newSignal(),
 		maxFetchWait: time.Minute,
 		connections:  make(map[net.Conn]bool),
@@ -85,8 +87,10 @@ func newServer(st *storage) *Server {
 //
 // groupDelay is how long a new consumer group waits for more consumers to join
 // before it shares out the partitions for the first time.
-func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) (*Server, error) {
-	st, err := openStorage(dataDir, syncWrites)
+//
+// all is the list of brokers that keep the same data, and which one this is.
+func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration, all *cluster) (*Server, error) {
+	st, err := openStorage(dataDir, syncWrites, all)
 	if err != nil {
 		return nil, fmt.Errorf("opening the data folder: %w", err)
 	}
@@ -104,7 +108,7 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration) 
 		host = "localhost"
 	}
 
-	server := newServer(st)
+	server := newServer(st, all)
 	server.listener = listener
 	server.host = host
 	server.port = int32(listeningOn.Port)

@@ -22,7 +22,7 @@ func startServer(t *testing.T) string {
 // use it to stop a server and start a new one on the same data.
 func startServerIn(t *testing.T, dataDir string) *Server {
 	t.Helper()
-	server, err := Listen("127.0.0.1:0", dataDir, false, 0)
+	server, err := Listen("127.0.0.1:0", dataDir, false, 0, alone())
 	if err != nil {
 		t.Fatalf("starting server: %v", err)
 	}
@@ -43,7 +43,7 @@ func newTestServer(t testing.TB) *Server {
 // in it already.
 func openTestServer(t testing.TB, dataDir string) *Server {
 	t.Helper()
-	server := newServer(openTestStorage(t, dataDir, false))
+	server := newServer(openTestStorage(t, dataDir, false), alone())
 	server.host = "127.0.0.1"
 	server.port = 9092
 	return server
@@ -323,11 +323,11 @@ func FuzzHandleRequest(f *testing.F) {
 // one place where that is decided: the journal.
 func TestTheFlagFsyncReachesTheJournal(t *testing.T) {
 	for _, syncWrites := range []bool{true, false} {
-		server, err := Listen("127.0.0.1:0", t.TempDir(), syncWrites, 0)
+		server, err := Listen("127.0.0.1:0", t.TempDir(), syncWrites, 0, alone())
 		if err != nil {
 			t.Fatalf("starting server: %v", err)
 		}
-		if waits := server.storage.journal.syncWrites; waits != syncWrites {
+		if waits := server.storage.journal.files.syncWrites; waits != syncWrites {
 			t.Errorf("with -fsync=%v, waiting for the disk is %v", syncWrites, waits)
 		}
 		server.Close()

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"log"
 	"os"
 	"path/filepath"
@@ -18,8 +17,8 @@ import (
 
 // ---- helpers ----
 
-// diary is a tiny broker for these tests. A change is a word, and all that the
-// diary does is to remember the words in order.
+// diary is a tiny broker for these tests, without any others. A change is a
+// word, and all that the diary does is to remember the words in order.
 type diary struct {
 	*journal
 	t     *testing.T
@@ -30,38 +29,51 @@ type diary struct {
 	begun       atomic.Int64 // how many checkpoints the diary has begun to store
 }
 
+// diaryTick is how long a tick is for a diary. A test that cannot have a tick in
+// the wrong moment makes it an hour, see stopTheClock.
+var diaryTick = tickTime
+
+func stopTheClock(t *testing.T) {
+	diaryTick = time.Hour
+	t.Cleanup(func() { diaryTick = tickTime })
+}
+
 // diaryCheckpoint is the name of the file for a diary's checkpoints.
 const diaryCheckpoint = "all words so far"
 
 // tryDiary opens the diary in a folder, like a broker that starts.
 func tryDiary(t *testing.T, dir string, syncWrites bool) (*diary, error) {
 	t.Helper()
-	d := &diary{journal: newJournal(dir, syncWrites), t: t, storing: func() error { return nil }}
+	j := newJournal(newJournalFiles(dir, syncWrites), newVoteFile(dir, 1, 1))
+	j.tickTime = diaryTick
+	d := &diary{journal: j, t: t, storing: func() error { return nil }}
 	d.carryOut = d.remember
-	d.takeCheckpoint = func(number int64) func() error {
+	d.takeCheckpoint = func(number, term int64) func() error {
 		d.checkpoints = append(d.checkpoints, number)
-		contents := strings.Join(d.words, "\n")
+		contents := bytesOf([]entry{{number: number, term: term, change: []byte(strings.Join(d.words, "\n"))}})
 		return func() error {
 			d.begun.Add(1)
 			if err := d.storing(); err != nil {
 				return err
 			}
-			return replaceFile(filepath.Join(dir, diaryCheckpoint), []byte(contents))
+			return replaceFile(filepath.Join(dir, diaryCheckpoint), contents, true)
 		}
 	}
 
-	// The checkpoint is a file with all the words so far. So the number of
-	// the last change in it is the number of words.
-	if contents, err := os.ReadFile(filepath.Join(dir, diaryCheckpoint)); err == nil {
-		d.words = strings.Split(string(contents), "\n")
+	checkpoint, err := readOnlyEntry(filepath.Join(dir, diaryCheckpoint))
+	if err == nil {
+		d.words = strings.Split(string(checkpoint.change), "\n")
 	}
-	if err := d.open(int64(len(d.words))); err != nil {
-		if d.file != nil {
-			d.file.Close()
-		}
+	if err = d.open(nil, entry{number: checkpoint.number, term: checkpoint.term}); err == nil {
+		err = d.files.tidyUp(checkpoint.number)
+	}
+	if err == nil {
+		err = d.start()
+	}
+	if err != nil {
+		d.files.close()
 		return nil, err
 	}
-	go d.run()
 	t.Cleanup(d.close)
 	return d, nil
 }
@@ -79,7 +91,7 @@ func openDiary(t *testing.T, dir string, syncWrites bool) *diary {
 func (d *diary) restarted() *diary {
 	d.t.Helper()
 	d.close()
-	return openDiary(d.t, d.dir, d.syncWrites)
+	return openDiary(d.t, d.files.dir, d.files.syncWrites)
 }
 
 var (
@@ -129,58 +141,6 @@ func (d *diary) expect(when string, want ...string) {
 	}
 }
 
-// journalFiles returns the names of the files that the journal in a folder
-// has, without the zeroes and in order.
-func journalFiles(t testing.TB, dir string) string {
-	t.Helper()
-	files, err := newJournal(dir, false).files()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return strings.Trim(fmt.Sprint(files), "[]")
-}
-
-// lastJournalFile returns the path of the file that the journal in a folder
-// ends with.
-func lastJournalFile(t testing.TB, dir string) string {
-	t.Helper()
-	j := newJournal(dir, false)
-	files, err := j.files()
-	if err != nil || len(files) == 0 {
-		t.Fatalf("the folder %s has no journal (error %v)", dir, err)
-	}
-	return j.pathOf(files[len(files)-1])
-}
-
-// changesIn returns the changes that are in the journal of a data folder.
-func changesIn(t testing.TB, dir string) (changes [][]byte) {
-	t.Helper()
-	j := newJournal(dir, false)
-	files, err := j.files()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, first := range files {
-		contents, err := os.ReadFile(j.pathOf(first))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for rest := bytes.NewReader(contents); rest.Len() > 0; {
-			change, err := readEntry(rest, int64(rest.Len()))
-			if err != nil || change == nil {
-				t.Fatalf("%s has something in it that is not a change", j.pathOf(first))
-			}
-			changes = append(changes, change)
-		}
-	}
-	return changes
-}
-
-// entryOf returns a change the way it is in the journal.
-func entryOf(change string) []byte {
-	return appendEntry(nil, []byte(change), crc32.Checksum([]byte(change), crc32c))
-}
-
 // logLines is what the broker has logged. A test can look at it while the broker
 // goes on.
 type logLines struct {
@@ -217,61 +177,6 @@ func copyFolder(t testing.TB, dir string) string {
 		t.Fatalf("copying the data folder: %v", err)
 	}
 	return copied
-}
-
-// ---- entries ----
-
-// The layout of an entry, byte by byte. A later version of the broker has to
-// read what this one writes, so this may not change.
-func TestJournalEntryBytes(t *testing.T) {
-	checksum := crc32.Checksum([]byte("hi"), crc32c)
-	want := []byte{
-		0, 0, 0, 6, // how many bytes follow
-		byte(checksum >> 24), byte(checksum >> 16), byte(checksum >> 8), byte(checksum),
-		'h', 'i',
-	}
-	got := entryOf("hi")
-	if !bytes.Equal(got, want) {
-		t.Fatalf("entry bytes\n got: %v\nwant: %v", got, want)
-	}
-
-	// More bytes after it belong to the next entry.
-	more := append(got, 0, 0, 0)
-	change, err := readEntry(bytes.NewReader(more), int64(len(more)))
-	if err != nil || string(change) != "hi" {
-		t.Errorf("read back: %q and error %v, want hi", change, err)
-	}
-}
-
-func TestWhatIsNotAWholeEntryIsNotRead(t *testing.T) {
-	read := func(contents []byte) []byte {
-		change, err := readEntry(bytes.NewReader(contents), int64(len(contents)))
-		if err != nil {
-			t.Fatalf("reading %v: %v", contents, err)
-		}
-		return change
-	}
-
-	entry := entryOf("hello")
-	for length := range entry {
-		if change := read(entry[:length]); change != nil {
-			t.Errorf("the first %d of %d bytes were read as %q", length, len(entry), change)
-		}
-	}
-	for i := range entry {
-		damaged := bytes.Clone(entry)
-		damaged[i] ^= 0x40
-		if change := read(damaged); change != nil {
-			t.Errorf("an entry with a changed byte at position %d was read as %q", i, change)
-		}
-	}
-	// Lengths that make no sense, among them that of an entry without a
-	// change. (The checksum of nothing is 0.)
-	for _, length := range [][]byte{{0, 0, 0, 0}, {0, 0, 0, 3}, {0, 0, 0, 4}, {0xff, 0xff, 0xff, 0xff}} {
-		if change := read(append(length, 0, 0, 0, 0, 0, 0)); change != nil {
-			t.Errorf("an entry with the length %v was read as %q", length, change)
-		}
-	}
 }
 
 // ---- adding changes ----
@@ -343,7 +248,7 @@ func TestAChangeThatIsRefused(t *testing.T) {
 		t.Errorf("got error %v, want %q", err, errNotInHere)
 	}
 	d.put("b")
-	if err := d.check(); err != nil {
+	if err := d.ready(); err != nil {
 		t.Errorf("the journal is called broken: %v", err)
 	}
 	// It is in the journal, so it is refused again in every restart.
@@ -372,26 +277,55 @@ func TestCloseFinishesWhatIsInLine(t *testing.T) {
 	d.expect("after a restart", words...)
 }
 
-// ---- how a file can end ----
+// ---- when the broker starts ----
+
+// A single broker leads as soon as it is started, and begins with an empty
+// change every time. Then it drops everything from its memory.
+func TestASingleBrokerLeadsRightAway(t *testing.T) {
+	d := openDiary(t, t.TempDir(), true)
+	for start := int64(1); start <= 3; start++ {
+		if err := d.ready(); err != nil {
+			t.Errorf("right after start %d the journal says %q", start, err)
+		}
+		if d.raft.role != leading || d.raft.term != start {
+			t.Errorf("after start %d the broker has role %d in term %d, want role %d in term %d", start, d.raft.role, d.raft.term, leading, start)
+		}
+		if _, err := os.Stat(d.vote.path); err != nil {
+			t.Errorf("after start %d: %v", start, err)
+		}
+		d.put(fmt.Sprint("word ", start))
+		d = d.restarted()
+	}
+	d.close()
+	if got, want := showAll(entriesIn(t, d.files.dir)), "-1 word 11 -2 word 22 -3 word 33 -4"; got != want {
+		t.Errorf("the journal has %q, want %q", got, want)
+	}
+	if kept := len(d.raft.entries); kept != 1 {
+		t.Errorf("%d changes are still in memory, want only the last one", kept)
+	}
+}
+
+// journalBefore prepares a folder with a journal in it from an earlier start.
+func journalBefore(t *testing.T, contents []byte) (dir, path string) {
+	t.Helper()
+	dir = t.TempDir()
+	if err := newVoteFile(dir, 1, 1).store(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	return dir, writeJournalFile(t, dir, 1, contents)
+}
 
 // A broker can be stopped at any moment, also in the middle of a write. However
 // much of the last change is in the file, the journal has to be readable, and
 // it must be possible to go on with it.
 func TestAPieceOfAChangeIsCutOffAtTheStart(t *testing.T) {
-	whole := append(entryOf("a"), entryOf("b")...)
-	last := entryOf("hello")
+	whole := bytesOf(wordsFrom(1, 1, "a", "b"))
+	last := bytesOf(wordsFrom(3, 1, "hello"))
 	for length := range last {
 		lines := captureLog(t)
-		dir := t.TempDir()
-		path := newJournal(dir, false).pathOf(1)
-		if err := os.WriteFile(path, append(bytes.Clone(whole), last[:length]...), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		dir, _ := journalBefore(t, append(bytes.Clone(whole), last[:length]...))
 		d := openDiary(t, dir, true)
 		d.expect(fmt.Sprintf("with %d bytes of the last change", length), "a", "b")
-		if size := fileSize(t, path); size != int64(len(whole)) {
-			t.Fatalf("with %d bytes of the last change the file has %d bytes after the start, want %d", length, size, len(whole))
-		}
 		if said := strings.Contains(lines.String(), fmt.Sprintf("removing the last %d bytes", length)); said != (length > 0) {
 			t.Errorf("with %d bytes of the last change the broker logged %q", length, lines)
 		}
@@ -404,15 +338,12 @@ func TestAPieceOfAChangeIsCutOffAtTheStart(t *testing.T) {
 // A change with a wrong checksum cannot be trusted, and neither can anything
 // after it, because the length may be wrong too.
 func TestADamagedChangeIsCutOffWithEverythingAfterIt(t *testing.T) {
-	for damaged := range entryHeaderSize + len("b") {
+	a, b := bytesOf(wordsFrom(1, 1, "a")), bytesOf(wordsFrom(2, 1, "b"))
+	for damaged := range b {
 		captureLog(t)
-		dir := t.TempDir()
-		path := newJournal(dir, false).pathOf(1)
-		contents := slices.Concat(entryOf("a"), entryOf("b"), entryOf("c"))
-		contents[len(entryOf("a"))+damaged] ^= 1
-		if err := os.WriteFile(path, contents, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		contents := slices.Concat(a, b, bytesOf(wordsFrom(3, 1, "c")))
+		contents[len(a)+damaged] ^= 1
+		dir, _ := journalBefore(t, contents)
 		d := openDiary(t, dir, true)
 		d.expect(fmt.Sprintf("with byte %d of the second change damaged", damaged), "a")
 		d.put("d")
@@ -424,19 +355,43 @@ func TestADamagedChangeIsCutOffWithEverythingAfterIt(t *testing.T) {
 // A change is whole, and the broker cannot carry it out. Leaving it out would
 // be wrong, because somebody was told that it is stored.
 func TestTheBrokerDoesNotStartIfAChangeCannotBeCarriedOut(t *testing.T) {
-	dir := t.TempDir()
-	path := newJournal(dir, false).pathOf(1)
-	contents := slices.Concat(entryOf("a"), entryOf("too much"), entryOf("c"))
-	if err := os.WriteFile(path, contents, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	dir, path := journalBefore(t, bytesOf(wordsFrom(1, 1, "a", "too much", "c")))
+	before := everyFile(t, dir)
 	_, err := tryDiary(t, dir, false)
 	if !errors.Is(err, errOutOfPaper) || !strings.Contains(err.Error(), "change 2") || !strings.Contains(err.Error(), path) {
 		t.Errorf("got error %v, want one that names the file and the change, and says why", err)
 	}
-	if left, _ := os.ReadFile(path); !bytes.Equal(left, contents) {
-		t.Errorf("the file was changed")
+	for path, contents := range everyFile(t, dir) {
+		if contents != before[path] {
+			t.Errorf("the file %s was changed", path)
+		}
 	}
+}
+
+// The vote says that this broker has taken part in elections. So it had a
+// journal, and that must not be gone.
+func TestTheBrokerDoesNotStartWithoutItsJournal(t *testing.T) {
+	dir, path := journalBefore(t, nil)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tryDiary(t, dir, true); err == nil || !strings.Contains(err.Error(), path) {
+		t.Errorf("got error %v, want one that names %s", err, path)
+	}
+	if got := journalFileNames(t, dir); got != "" {
+		t.Errorf("the journal has the files %s now, want none", got)
+	}
+}
+
+// The first start may have ended right after the vote was written, and before
+// there was a journal. That is no reason to worry.
+func TestAFirstStartThatWasCutShort(t *testing.T) {
+	dir := t.TempDir()
+	if err := newVoteFile(dir, 1, 1).store(0, nobody); err != nil {
+		t.Fatal(err)
+	}
+	d := openDiary(t, dir, true)
+	d.put("a")
 }
 
 // ---- waiting for the disk ----
@@ -446,7 +401,7 @@ func TestTheBrokerDoesNotStartIfAChangeCannotBeCarriedOut(t *testing.T) {
 func TestChangesShareDiskSyncs(t *testing.T) {
 	d := openDiary(t, t.TempDir(), true)
 	var syncs atomic.Int64
-	d.waitForDisk = func(*os.File) error {
+	d.files.waitForDisk = func(*os.File) error {
 		time.Sleep(20 * time.Millisecond)
 		syncs.Add(1)
 		return nil
@@ -473,12 +428,12 @@ func TestChangesShareDiskSyncs(t *testing.T) {
 // goroutines at once, while the journal goes on in new files all the time.
 func TestWhatIsAnsweredWasCoveredByASync(t *testing.T) {
 	d := openDiary(t, t.TempDir(), true)
-	d.checkpointAfter = 1000
+	d.setSize(1000)
 
 	// What the disk has for sure. A sync confirms what was in the file when
 	// it began.
 	var confirmed sync.Map
-	d.waitForDisk = func(file *os.File) error {
+	d.files.waitForDisk = func(file *os.File) error {
 		contents, err := os.ReadFile(file.Name())
 		if err != nil {
 			return err
@@ -486,14 +441,11 @@ func TestWhatIsAnsweredWasCoveredByASync(t *testing.T) {
 		time.Sleep(50 * time.Microsecond)
 		rest := bytes.NewReader(contents)
 		for {
-			change, err := readEntry(rest, int64(rest.Len()))
-			if err != nil {
+			e, found, err := readEntry(rest, int64(rest.Len()))
+			if err != nil || !found {
 				return err
 			}
-			if change == nil {
-				return nil
-			}
-			confirmed.Store(string(change), true)
+			confirmed.Store(string(e.change), true)
 		}
 	}
 
@@ -555,7 +507,7 @@ func TestBigChangesAreSpreadOverSeveralRounds(t *testing.T) {
 	if order != "abcdef" {
 		t.Errorf("the changes were carried out in the order %s, want abcdef", order)
 	}
-	d.waitForDisk = (*os.File).Sync
+	d.files.waitForDisk = (*os.File).Sync
 }
 
 // blockDisk makes every sync of the journal wait for the test. It says on the
@@ -563,7 +515,7 @@ func TestBigChangesAreSpreadOverSeveralRounds(t *testing.T) {
 // second: the error that the sync is to return.
 func blockDisk(j *journal) (begins chan bool, finish chan error) {
 	begins, finish = make(chan bool), make(chan error)
-	j.waitForDisk = func(*os.File) error {
+	j.files.waitForDisk = func(*os.File) error {
 		begins <- true
 		return <-finish
 	}
@@ -622,13 +574,13 @@ func TestARunningSyncDoesNotCount(t *testing.T) {
 		}
 	}
 	d.expect("in the end", "a", "b", "c")
-	d.waitForDisk = (*os.File).Sync
+	d.files.waitForDisk = (*os.File).Sync
 }
 
 func TestWithoutFsyncNobodyWaitsForTheDisk(t *testing.T) {
 	d := openDiary(t, t.TempDir(), false)
-	d.checkpointAfter = 100
-	d.waitForDisk = func(*os.File) error {
+	d.setSize(100)
+	d.files.waitForDisk = func(*os.File) error {
 		t.Error("waited for the disk")
 		return nil
 	}
@@ -640,22 +592,20 @@ func TestWithoutFsyncNobodyWaitsForTheDisk(t *testing.T) {
 // A change that nobody waits for is written like any other, but it does not
 // keep the disk busy. The next one that somebody waits for covers both.
 func TestALazyChangeIsNoReasonToWaitForTheDisk(t *testing.T) {
+	stopTheClock(t)
 	d := openDiary(t, t.TempDir(), true)
 	var syncs atomic.Int64
-	d.waitForDisk = func(*os.File) error {
+	d.files.waitForDisk = func(*os.File) error {
 		syncs.Add(1)
 		return nil
 	}
-	path := d.pathOf(1)
+	path := d.files.pathOf(1)
+	size := fileSize(t, path)
 
 	d.addLazily([]byte("a"))
 	d.addLazily([]byte("b"))
-	want := int64(len(entryOf("a")) + len(entryOf("b")))
-	for deadline := time.Now().Add(5 * time.Second); fileSize(t, path) != want; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the file has %d bytes, want %d: both changes", fileSize(t, path), want)
-		}
-	}
+	want := size + int64(len(bytesOf(wordsFrom(2, 1, "a", "b"))))
+	eventually(t, "both changes are in the file", func() bool { return fileSize(t, path) == want })
 	if count := syncs.Load(); count != 0 {
 		t.Errorf("two changes that nobody waits for led to %d syncs", count)
 	}
@@ -667,6 +617,25 @@ func TestALazyChangeIsNoReasonToWaitForTheDisk(t *testing.T) {
 	d.expect("in the end", "a", "b", "c")
 	d = d.restarted()
 	d.expect("after a restart", "a", "b", "c")
+	if got, want := showAll(entriesIn(t, d.files.dir)), "-1 a1 b1 c1 -2"; got != want {
+		t.Errorf("the journal has %q, want %q", got, want)
+	}
+}
+
+// If nobody waits for anything, the next tick takes care of those changes.
+func TestALazyChangeIsSafeAfterATick(t *testing.T) {
+	d := openDiary(t, t.TempDir(), true)
+	var syncs atomic.Int64
+	d.files.waitForDisk = func(*os.File) error {
+		syncs.Add(1)
+		return nil
+	}
+	for range 100 {
+		d.addLazily([]byte("a"))
+	}
+	eventually(t, "the disk has the changes", func() bool { return syncs.Load() > 0 })
+	d.put("b")
+	d.expect("in the end", append(slices.Repeat([]string{"a"}, 100), "b")...)
 }
 
 // It does not matter in which order they come: as soon as somebody waits for one
@@ -695,7 +664,7 @@ func TestALazyChangeDoesNotKeepOthersFromWaiting(t *testing.T) {
 			t.Errorf("lazy change first: %v. The other one was answered without a sync", lazyFirst)
 		}
 		b.wait()
-		d.waitForDisk = (*os.File).Sync
+		d.files.waitForDisk = (*os.File).Sync
 	}
 }
 
@@ -707,14 +676,14 @@ func TestALazyChangeDoesNotKeepOthersFromWaiting(t *testing.T) {
 func TestTheJournalTakesNothingMoreAfterAFailure(t *testing.T) {
 	broken := errors.New("the disk is on fire")
 	failures := map[string]func(d *diary){
-		"a write fails": func(d *diary) { d.file.Close() },
-		"a sync fails":  func(d *diary) { d.waitForDisk = func(*os.File) error { return broken } },
+		"a write fails": func(d *diary) { d.files.file.Close() },
+		"a sync fails":  func(d *diary) { d.files.waitForDisk = func(*os.File) error { return broken } },
 	}
 	for what, breakIt := range failures {
 		lines := captureLog(t)
 		d := openDiary(t, t.TempDir(), true)
 		d.put("a")
-		if err := d.check(); err != nil {
+		if err := d.ready(); err != nil {
 			t.Errorf("%s: a journal that works is called broken: %v", what, err)
 		}
 
@@ -724,14 +693,14 @@ func TestTheJournalTakesNothingMoreAfterAFailure(t *testing.T) {
 			t.Errorf("%s: the change was called stored", what)
 		}
 		// Even if the disk works again: nobody knows what is in the file now.
-		d.waitForDisk = func(*os.File) error { return nil }
+		d.files.waitForDisk = func(*os.File) error { return nil }
 		d.addLazily([]byte("c"))
 		for range 2 {
 			if _, err := d.add([]byte("d")).wait(); err != first {
 				t.Errorf("%s: a later change got the error %v, want the same as the first: %v", what, err, first)
 			}
 		}
-		if err := d.check(); err != first {
+		if err := d.ready(); err != first {
 			t.Errorf("%s: check returned %v, want %v", what, err, first)
 		}
 		d.expect(what+":", "a")
@@ -767,7 +736,7 @@ func TestAFailureIsToldToEveryoneWhoIsWaiting(t *testing.T) {
 	}
 	<-begins
 	inLine := d.add([]byte("d"))
-	size := fileSize(t, d.pathOf(1))
+	size := fileSize(t, d.files.pathOf(1))
 	broken := errors.New("the disk is on fire")
 	finish <- broken
 	for name, p := range map[string]*pendingChange{"b": second, "c": third, "d": inLine} {
@@ -776,7 +745,7 @@ func TestAFailureIsToldToEveryoneWhoIsWaiting(t *testing.T) {
 		}
 	}
 	d.expect("after the failure", "a")
-	if now := fileSize(t, d.pathOf(1)); now != size {
+	if now := fileSize(t, d.files.pathOf(1)); now != size {
 		t.Errorf("the file grew from %d to %d bytes after the failure", size, now)
 	}
 }
@@ -803,7 +772,7 @@ func TestAChangeThatCannotBeCarriedOut(t *testing.T) {
 	if _, err := c.wait(); !errors.Is(err, errOutOfPaper) {
 		t.Errorf("the change after it: error %v, want %q", err, errOutOfPaper)
 	}
-	if err := d.check(); !errors.Is(err, errOutOfPaper) {
+	if err := d.ready(); !errors.Is(err, errOutOfPaper) {
 		t.Errorf("check returned %v, want %q", err, errOutOfPaper)
 	}
 	d.expect("after the failure", "a", "b")
@@ -815,8 +784,8 @@ func TestAChangeThatCannotBeCarriedOut(t *testing.T) {
 func TestNoCheckpointAfterAFailure(t *testing.T) {
 	captureLog(t)
 	d := openDiary(t, t.TempDir(), false)
-	d.checkpointAfter = int64(len(entryOf("a"))) + 1
 	d.put("a")
+	d.setSize(d.files.size + 1)
 	if _, err := d.add([]byte("too much")).wait(); err == nil {
 		t.Errorf("a change that could not be carried out was called stored")
 	}
@@ -824,7 +793,7 @@ func TestNoCheckpointAfterAFailure(t *testing.T) {
 	if len(d.checkpoints) != 0 {
 		t.Errorf("there was a checkpoint after change %d, which failed", d.checkpoints[0])
 	}
-	if got := changesIn(t, d.dir); len(got) != 2 {
+	if got := changesIn(t, d.files.dir); len(got) != 2 {
 		t.Errorf("there are %d changes in the journal, want both", len(got))
 	}
 }
@@ -835,19 +804,19 @@ func TestNoCheckpointAfterAFailure(t *testing.T) {
 func TestTwoFailuresAtTheSameTime(t *testing.T) {
 	lines := captureLog(t)
 	d := openDiary(t, t.TempDir(), false)
-	d.checkpointAfter = int64(len(entryOf("a"))) + 1
 	begins, finish := make(chan bool), make(chan error)
 	d.storing = func() error {
 		begins <- true
 		return <-finish
 	}
 	d.put("a")
+	d.setSize(d.files.size + 1)
 	d.put("b")
 	<-begins
 	_, first := d.add([]byte("too much")).wait()
 	finish <- errors.New("the disk is on fire")
 	d.journal.checkpoints.Wait()
-	if err := d.check(); err != first || !errors.Is(err, errOutOfPaper) {
+	if err := d.ready(); err != first || !errors.Is(err, errOutOfPaper) {
 		t.Errorf("check returned %v, want the first failure: %v", err, first)
 	}
 	if logged := strings.Count(lines.String(), "\n"); logged != 1 {
@@ -861,7 +830,7 @@ func TestTwoFailuresAtTheSameTime(t *testing.T) {
 // are deleted.
 func TestCheckpointsKeepTheJournalShort(t *testing.T) {
 	d := openDiary(t, t.TempDir(), true)
-	d.checkpointAfter = 200
+	d.setSize(200)
 	var words []string
 	for i := range 500 {
 		words = append(words, fmt.Sprint("word ", i))
@@ -870,16 +839,16 @@ func TestCheckpointsKeepTheJournalShort(t *testing.T) {
 	d.close()
 	d.expect("after adding 500 words", words...)
 
-	// Every file has about 200 bytes, which is 12 words.
-	if count := len(d.checkpoints); count < 10 || count > 42 {
-		t.Errorf("there were %d checkpoints, want 10 to 42", count)
+	// Every file has about 200 bytes, which is 7 words.
+	if count := len(d.checkpoints); count < 10 || count > 72 {
+		t.Errorf("there were %d checkpoints, want 10 to 72", count)
 	}
 	last := d.checkpoints[len(d.checkpoints)-1]
-	if got, want := journalFiles(t, d.dir), fmt.Sprint(last+1); got != want {
+	if got, want := journalFileNames(t, d.files.dir), fmt.Sprint(last+1); got != want {
 		t.Errorf("the journal has the files %s, want only %s, the one after the last checkpoint", got, want)
 	}
 
-	d = openDiary(t, d.dir, true)
+	d = openDiary(t, d.files.dir, true)
 	d.expect("after a restart", words...)
 	d.put("one more")
 	d = d.restarted()
@@ -894,21 +863,21 @@ func TestChangesGoOnWhileACheckpointIsBeingStored(t *testing.T) {
 		<-mayFinish
 		return nil
 	}
-	d.checkpointAfter = 20
-	d.put("a")
+	d.put("a") // this is change 2, because change 1 is the empty one
+	d.setSize(d.files.size + 30)
 	d.put("this makes the file long enough")
 	d.put("b")
 	d.put("this one is long enough as well, but the checkpoint is still being stored")
 	d.put("c")
 
 	// Until the checkpoint is there, the old file is needed.
-	if got := journalFiles(t, d.dir); got != "1 3" {
-		t.Errorf("the journal has the files %s, want 1 and 3", got)
+	if got := journalFileNames(t, d.files.dir); got != "1 4" {
+		t.Errorf("the journal has the files %s, want 1 and 4", got)
 	}
-	if !slices.Equal(d.checkpoints, []int64{2}) {
-		t.Errorf("there were checkpoints after the changes %v, want only one after change 2", d.checkpoints)
+	if !slices.Equal(d.checkpoints, []int64{3}) {
+		t.Errorf("there were checkpoints after the changes %v, want only one after change 3", d.checkpoints)
 	}
-	d = openDiary(t, copyFolder(t, d.dir), true)
+	d = openDiary(t, copyFolder(t, d.files.dir), true)
 	d.expect("if the broker is killed now, the next one has", "a", "this makes the file long enough", "b",
 		"this one is long enough as well, but the checkpoint is still being stored", "c")
 	mayFinish <- true
@@ -923,23 +892,26 @@ func TestTheNextCheckpointWaitsForTheLastOne(t *testing.T) {
 		<-mayFinish
 		return nil
 	}
-	d.checkpointAfter = 1
 	d.put("a")
+	d.setSize(1)
 	<-begins
 	d.put("b")
 	d.put("c")
+	d.setSize(1000)
 	mayFinish <- true
 	d.waitForCheckpoint(1)
-	if got := journalFiles(t, d.dir); got != "2" {
-		t.Errorf("after the first checkpoint the journal has the files %s, want 2", got)
+	if got := journalFileNames(t, d.files.dir); got != "3" {
+		t.Errorf("after the first checkpoint the journal has the files %s, want 3", got)
 	}
 
 	d.put("d")
+	d.setSize(1)
 	<-begins
 	mayFinish <- true
+	d.setSize(1000)
 	d.close()
-	if got := journalFiles(t, d.dir); got != "5" || !slices.Equal(d.checkpoints, []int64{1, 4}) {
-		t.Errorf("the journal has the files %s after checkpoints at %v, want 5 after checkpoints at 1 and 4", got, d.checkpoints)
+	if got := journalFileNames(t, d.files.dir); got != "6" || !slices.Equal(d.checkpoints, []int64{2, 5}) {
+		t.Errorf("the journal has the files %s after checkpoints at %v, want 6 after checkpoints at 2 and 5", got, d.checkpoints)
 	}
 	d = d.restarted()
 	d.expect("after a restart", "a", "b", "c", "d")
@@ -949,54 +921,38 @@ func TestTheNextCheckpointWaitsForTheLastOne(t *testing.T) {
 // that matter: before the checkpoint has taken the place of the last one, and
 // after that, when the old file is not deleted yet.
 func TestACrashDuringACheckpoint(t *testing.T) {
-	oldFile := slices.Concat(entryOf("a"), entryOf("b"), entryOf("c"))
 	d := openDiary(t, t.TempDir(), true)
-	d.checkpointAfter = int64(len(oldFile))
 	before := make(chan string, 1)
 	d.storing = func() error {
-		before <- copyFolder(t, d.dir)
+		before <- copyFolder(t, d.files.dir)
 		return nil
 	}
 	d.put("a")
 	d.put("b")
+	d.setSize(d.files.size + 1)
 	d.put("c")
 	d.close()
 
-	early := openDiary(t, <-before, true)
-	early.expect("killed before the checkpoint was there,", "a", "b", "c")
-	if got := journalFiles(t, early.dir); got != "1 4" {
-		t.Errorf("killed before the checkpoint was there: the journal has the files %s, want 1 and 4", got)
+	dir := <-before
+	oldFile, err := os.ReadFile(newJournalFiles(dir, true).pathOf(1))
+	if err != nil {
+		t.Fatal(err)
 	}
+	if got := journalFileNames(t, dir); got != "1 5" {
+		t.Errorf("killed before the checkpoint was there: the journal has the files %s, want 1 and 5", got)
+	}
+	early := openDiary(t, dir, true)
+	early.expect("killed before the checkpoint was there,", "a", "b", "c")
 	early.put("d") // this goes into the last file
 	early = early.restarted()
 	early.expect("after adding a word and a restart", "a", "b", "c", "d")
 
-	late := copyFolder(t, d.dir)
-	if err := os.WriteFile(newJournal(late, true).pathOf(1), oldFile, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	late := copyFolder(t, d.files.dir)
+	writeJournalFile(t, late, 1, oldFile)
 	next := openDiary(t, late, true)
 	next.expect("killed before the old file was deleted,", "a", "b", "c")
-	if got := journalFiles(t, late); got != "4" {
-		t.Errorf("killed before the old file was deleted: the journal has the files %s, want only 4", got)
-	}
-}
-
-// Before the journal goes on in a new file, the disk has to have all of the old
-// one, also the changes that nobody waited for. Otherwise a power cut could
-// leave a gap in the journal.
-func TestTheOldFileIsSafeBeforeThereIsANewOne(t *testing.T) {
-	d := openDiary(t, t.TempDir(), true)
-	var syncs []string
-	d.waitForDisk = func(file *os.File) error {
-		syncs = append(syncs, fmt.Sprintf("%s has %d bytes, files: %s", filepath.Base(file.Name())[len(journalFilePrefix)+19:], fileSize(t, file.Name()), journalFiles(t, d.dir)))
-		return nil
-	}
-	d.checkpointAfter = 1
-	d.addLazily([]byte("a"))
-	d.close()
-	if want := []string{"1 has 9 bytes, files: 1"}; !slices.Equal(syncs, want) {
-		t.Errorf("the syncs were %q, want %q", syncs, want)
+	if got := journalFileNames(t, late); got != "5" {
+		t.Errorf("killed before the old file was deleted: the journal has the files %s, want only 5", got)
 	}
 }
 
@@ -1008,8 +964,8 @@ func TestACheckpointThatCannotBeStored(t *testing.T) {
 	d := openDiary(t, t.TempDir(), false)
 	broken := errors.New("the disk is on fire")
 	d.storing = func() error { return broken }
-	d.checkpointAfter = 1
 	d.put("a")
+	d.setSize(1)
 	d.waitForCheckpoint(1)
 
 	if _, err := d.add([]byte("b")).wait(); !errors.Is(err, broken) {
@@ -1028,12 +984,9 @@ func TestACheckpointThatCannotBeStored(t *testing.T) {
 func TestANewFileThatCannotBeStarted(t *testing.T) {
 	captureLog(t)
 	d := openDiary(t, t.TempDir(), false)
-	inTheWay := d.pathOf(3)
-	if err := os.WriteFile(inTheWay, []byte("what is this?"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d.checkpointAfter = 10
+	inTheWay := writeJournalFile(t, d.files.dir, 4, []byte("what is this?"))
 	d.put("a")
+	d.setSize(d.files.size + 1)
 	d.put("b") // this one is stored, and then the next file cannot be made
 	if _, err := d.add([]byte("c")).wait(); err == nil {
 		t.Errorf("a word was called stored, and there is no file for it")
@@ -1055,19 +1008,19 @@ func TestANewFileThatCannotBeStarted(t *testing.T) {
 func TestAnOldFileThatCannotBeDeleted(t *testing.T) {
 	lines := captureLog(t)
 	d := openDiary(t, t.TempDir(), false)
-	d.checkpointAfter = 20
 	d.storing = func() error {
 		// Put a folder with something in it in the place of the old file.
-		if err := os.Remove(d.pathOf(1)); err != nil {
+		if err := os.Remove(d.files.pathOf(1)); err != nil {
 			return err
 		}
-		return os.MkdirAll(filepath.Join(d.pathOf(1), "x"), 0o755)
+		return os.MkdirAll(filepath.Join(d.files.pathOf(1), "x"), 0o755)
 	}
 	d.put("a")
+	d.setSize(d.files.size + 30)
 	d.put("this makes the file long enough")
 	d.put("b")
 	d.waitForCheckpoint(1)
-	if err := d.check(); err != nil {
+	if err := d.ready(); err != nil {
 		t.Errorf("the journal is called broken: %v", err)
 	}
 
@@ -1075,123 +1028,10 @@ func TestAnOldFileThatCannotBeDeleted(t *testing.T) {
 	d.expect("after a restart", "a", "this makes the file long enough", "b")
 	d.put("c")
 	d.close()
-	if got := journalFiles(t, d.dir); got != "1 3" {
-		t.Errorf("the journal has the files %s, want 1 and 3", got)
+	if got := journalFileNames(t, d.files.dir); got != "1 4" {
+		t.Errorf("the journal has the files %s, want 1 and 4", got)
 	}
 	if got := strings.Count(lines.String(), "deleting an old file"); got != 2 {
 		t.Errorf("the broker logged %q, want two lines about the old file", lines)
-	}
-}
-
-// The last changes may be in a file without the disk having them, because the
-// broker was killed before it could wait for that. At the start they are
-// carried out like all the others, and from then on people rely on them. So
-// the broker waits for the disk first.
-func TestWhatIsReadAtTheStartIsMadeSafe(t *testing.T) {
-	prepare := func() *journal {
-		j := newJournal(t.TempDir(), true)
-		os.WriteFile(j.pathOf(1), slices.Concat(entryOf("a"), entryOf("b")), 0o644)
-		os.WriteFile(j.pathOf(3), entryOf("c"), 0o644)
-		return j
-	}
-	var happened []string
-	j := prepare()
-	j.carryOut = func(change []byte) (outcome, error) {
-		happened = append(happened, string(change))
-		return outcome{}, nil
-	}
-	j.waitForDisk = func(file *os.File) error {
-		happened = append(happened, "sync "+strings.TrimLeft(filepath.Base(file.Name()), journalFilePrefix+"0"))
-		return nil
-	}
-	if err := j.open(0); err != nil {
-		t.Fatalf("opening the journal: %v", err)
-	}
-	defer j.file.Close()
-	if want := []string{"a", "b", "sync 1", "c", "sync 3"}; !slices.Equal(happened, want) {
-		t.Errorf("at the start there was %q, want %q", happened, want)
-	}
-
-	broken := errors.New("the disk is on fire")
-	j = prepare()
-	j.carryOut = func([]byte) (outcome, error) { return outcome{}, nil }
-	j.waitForDisk = func(*os.File) error { return broken }
-	if err := j.open(0); !errors.Is(err, broken) {
-		t.Errorf("the disk does not confirm the journal: got error %v, want %q", err, broken)
-	}
-}
-
-// ---- files that are missing ----
-
-// The checkpoint says that the journal goes on in a file, and that file is not
-// there. Starting without it would quietly forget everything in it.
-func TestTheBrokerDoesNotStartIfAFileIsMissing(t *testing.T) {
-	for what, files := range map[string][]int64{"no file at all": nil, "only a later file": {7}, "only an earlier file": {1}} {
-		for _, syncWrites := range []bool{true, false} {
-			dir := t.TempDir()
-			os.WriteFile(filepath.Join(dir, diaryCheckpoint), []byte("a\nb"), 0o644)
-			for _, first := range files {
-				os.WriteFile(newJournal(dir, false).pathOf(first), entryOf("x"), 0o644)
-			}
-			_, err := tryDiary(t, dir, syncWrites)
-			if missing := newJournal(dir, false).pathOf(3); err == nil || !strings.Contains(err.Error(), missing) {
-				t.Errorf("%s: got error %v, want one that names %s", what, err, missing)
-			}
-		}
-	}
-
-	// The same without a checkpoint: the first change is missing.
-	dir := t.TempDir()
-	os.WriteFile(newJournal(dir, false).pathOf(5), entryOf("x"), 0o644)
-	if _, err := tryDiary(t, dir, false); err == nil {
-		t.Errorf("the broker started with a journal that begins with change 5")
-	}
-	if got := journalFiles(t, dir); got != "5" {
-		t.Errorf("the journal has the files %s now, want 5 as before", got)
-	}
-}
-
-// The first of two files has lost its end, so the second one does not go on
-// where the first one ends.
-func TestAGapInTheJournal(t *testing.T) {
-	prepare := func() (dir string) {
-		dir = t.TempDir()
-		j := newJournal(dir, false)
-		os.WriteFile(j.pathOf(1), slices.Concat(entryOf("a"), entryOf("b"), entryOf("c")[:5]), 0o644)
-		os.WriteFile(j.pathOf(4), entryOf("d"), 0o644)
-		os.WriteFile(j.pathOf(5), entryOf("e"), 0o644)
-		return dir
-	}
-
-	// With -fsync=false a power cut can do that. What came before the gap is
-	// kept, and the rest is of no use.
-	lines := captureLog(t)
-	d := openDiary(t, prepare(), false)
-	d.expect("without fsync", "a", "b")
-	if got := journalFiles(t, d.dir); got != "1" {
-		t.Errorf("without fsync the journal has the files %s, want only 1", got)
-	}
-	if got := strings.Count(lines.String(), "is of no use and is deleted"); got != 2 {
-		t.Errorf("without fsync the broker logged %q", lines)
-	}
-	d.put("f")
-	d = d.restarted()
-	d.expect("without fsync, and after a restart", "a", "b", "f")
-
-	// With fsync the disk had confirmed the first file before the second was
-	// made. So it has lost something that it had confirmed.
-	// Whoever looks into that needs the files as they are.
-	dir := prepare()
-	firstFile := newJournal(dir, false).pathOf(1)
-	before, _ := os.ReadFile(firstFile)
-	_, err := tryDiary(t, dir, true)
-	if err == nil || !strings.Contains(err.Error(), "ends with change 2") || !strings.Contains(err.Error(), "starts with change 4") {
-		t.Errorf("with fsync: got error %v, want one that says where the gap is", err)
-	}
-	if got := journalFiles(t, dir); got != "1 4 5" {
-		t.Errorf("with fsync the journal has the files %s, want all three as before", got)
-	}
-	if after, _ := os.ReadFile(firstFile); !bytes.Equal(before, after) {
-		t.Errorf("with fsync the first file has %d bytes now, want the same %d bytes as before", len(after), len(before))
 	}
 }

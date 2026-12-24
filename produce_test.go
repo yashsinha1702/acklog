@@ -261,7 +261,7 @@ func TestAllBatchesOfARequestShareOneSync(t *testing.T) {
 	server := newTestServer(t)
 	server.topics.create("orders", 3, false)
 	orders, _ := server.topics.get("orders")
-	server.storage.journal.syncWrites = true
+	server.storage.journal.files.syncWrites = true
 	begins, finish := blockDisk(server.storage.journal)
 	server.topics.addBatch(orders, 0, makeBatch("x"))
 	<-begins // the disk is busy with something else when the request comes
@@ -285,7 +285,7 @@ func TestAllBatchesOfARequestShareOneSync(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
 	}
-	server.storage.journal.waitForDisk = (*os.File).Sync
+	server.storage.journal.files.waitForDisk = (*os.File).Sync
 }
 
 // Every version we support must store the batch and answer in its own format.
@@ -341,7 +341,7 @@ func TestProduceWhenTheDiskFails(t *testing.T) {
 	server := newTestServer(t)
 	server.topics.create("orders", 1, false)
 	produceTo(t, server, "orders", 0, 1)
-	server.storage.journal.file.Close() // from now on every write fails
+	server.storage.journal.files.file.Close() // from now on every write fails
 
 	for _, acks := range []int16{1, -1} {
 		result := produceOne(t, server, 7, produceRequest(7, acks, "orders", 0, makeBatch("a")))

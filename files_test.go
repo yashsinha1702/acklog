@@ -20,13 +20,34 @@ func TestReplacingAFile(t *testing.T) {
 		n, _ := file.Read(got)
 		return string(got[:n])
 	}
-	for _, want := range []string{"one", "", "three"} {
-		if err := replaceFile(path, []byte(want)); err != nil || contents() != want {
+	for i, want := range []string{"one", "", "two", "three"} {
+		if err := replaceFile(path, []byte(want), i%2 == 0); err != nil || contents() != want {
 			t.Errorf("the file holds %q (error %v), want %q", contents(), err, want)
 		}
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
 		t.Errorf("something was left behind: %v", entries)
+	}
+
+	// The disk has all of the new contents before they take the place of the old
+	// ones. Otherwise a power cut could leave a file with neither of them.
+	syncs := 0
+	syncFile = func(file *os.File) error {
+		syncs++
+		if saved, err := os.ReadFile(file.Name()); err != nil || string(saved) != "four" || contents() != "three" {
+			t.Errorf("the disk was asked to save %q (error %v), and the file held %q at that moment", saved, err, contents())
+		}
+		return nil
+	}
+	defer func() { syncFile = (*os.File).Sync }()
+	for _, syncWrites := range []bool{false, true} {
+		syncs = 0
+		if err := replaceFile(path, []byte("four"), syncWrites); err != nil || syncs != map[bool]int{false: 0, true: 1}[syncWrites] {
+			t.Errorf("with syncWrites %t there were %d syncs (error %v)", syncWrites, syncs, err)
+		}
+		if err := os.WriteFile(path, []byte("three"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Something with the name of the file cannot be replaced: a folder that is
@@ -35,7 +56,7 @@ func TestReplacingAFile(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(folder, "x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceFile(folder, []byte("four")); err == nil {
+	if err := replaceFile(folder, []byte("four"), true); err == nil {
 		t.Errorf("a folder was replaced by a file")
 	}
 
@@ -47,7 +68,7 @@ func TestReplacingAFile(t *testing.T) {
 	if err := os.Symlink(fullDisk, path+"~new"); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceFile(path, []byte("five")); err == nil || contents() != "three" {
+	if err := replaceFile(path, []byte("five"), true); err == nil || contents() != "three" {
 		t.Errorf("on a full disk the file holds %q (error %v), want the old contents and an error", contents(), err)
 	}
 }

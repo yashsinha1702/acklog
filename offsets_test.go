@@ -120,7 +120,7 @@ func TestACommitWaitsForTheDisk(t *testing.T) {
 	st := openTestStorage(t, t.TempDir(), true)
 	store := st.offsets
 	syncs := 0
-	st.journal.waitForDisk = func(*os.File) error {
+	st.journal.files.waitForDisk = func(*os.File) error {
 		syncs++
 		return nil
 	}
@@ -148,7 +148,7 @@ func TestAFailedCommitIsNotShown(t *testing.T) {
 	st := openTestStorage(t, t.TempDir(), true)
 	commitOffset(t, st.offsets, "billing", 0, 10)
 
-	st.journal.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+	st.journal.files.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
 	failing := offsetCommit{topic: "orders", partition: 0, committedOffset: committedOffset{offset: 11}}
 	for range 2 {
 		if err := st.offsets.commit("billing", []offsetCommit{failing}); err == nil {

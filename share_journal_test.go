@@ -220,23 +220,23 @@ func TestWhatShareGroupsWriteAndWhen(t *testing.T) {
 	all := []topicPartition{p0, p1, p2}
 
 	var syncs atomic.Int64
-	journal.waitForDisk = func(*os.File) error {
+	journal.files.waitForDisk = func(*os.File) error {
 		syncs.Add(1)
 		return nil
 	}
 	settle(t, ts.storage)
-	written := journal.next
+	written := lastChange(t, ts.storage.dir)
 	syncs.Store(0)
 	expect := func(what string, changes, waits int64) {
 		t.Helper()
 		settle(t, ts.storage) // this is one change and one wait itself
-		if got := journal.next - written - 1; got != changes {
+		if got := lastChange(t, ts.storage.dir) - written - 1; got != changes {
 			t.Errorf("%s: %d changes, want %d", what, got, changes)
 		}
 		if got := syncs.Load() - 1; got != waits {
 			t.Errorf("%s: the broker waited for the disk %d times, want %d", what, got, waits)
 		}
-		written = journal.next
+		written = lastChange(t, ts.storage.dir)
 		syncs.Store(0)
 	}
 
@@ -291,7 +291,7 @@ func TestWhatShareGroupsWriteAndWhen(t *testing.T) {
 // next broker finds.
 func TestShareGroupsAndCheckpoints(t *testing.T) {
 	ts := newTestShares(t)
-	ts.storage.journal.checkpointAfter = 2000
+	ts.storage.journal.setSize(2000)
 	p0, p1 := ts.partition("orders", 0), ts.partition("orders", 1)
 	ts.fill(p0, 300)
 	ts.fill(p1, 300)
@@ -311,8 +311,8 @@ func TestShareGroupsAndCheckpoints(t *testing.T) {
 		again.expectPicture("g", again.partition("orders", 0), strings.ReplaceAll(ts.picture("g", p0), "a", "."))
 		again.expectPicture("g", again.partition("orders", 1), strings.ReplaceAll(ts.picture("g", p1), "a", "."))
 	}
-	// 900 changes of 60 to 80 bytes went through the journal.
-	if files := journalFiles(t, ts.storage.dir); files == "1" {
+	// 900 changes of 80 to 100 bytes went through the journal.
+	if files := journalFileNames(t, ts.storage.dir); files == "1" {
 		t.Errorf("there was no checkpoint, so this test does not mean much")
 	}
 }
@@ -323,7 +323,7 @@ func TestShareGroupsAndCheckpoints(t *testing.T) {
 // taken in, they are on the disk. This goes for both requests.
 func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 	server, orders := serverWithOrders(t, 6, 1)
-	server.storage.journal.syncWrites = true
+	server.storage.journal.files.syncWrites = true
 	begins, finish := blockDisk(server.storage.journal)
 
 	// Handing out waits for no disk. If it did, this would never return.
@@ -382,7 +382,7 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 	if code := shareAcknowledge(t, server, "workers", "cy", 1, of(orders, 0, one(3, 3, ackAccept))).errorOf(t, orders, 0); code != errorInvalidRecordState {
 		t.Errorf("acknowledging a message that is done: error %d", code)
 	}
-	server.storage.journal.waitForDisk = (*os.File).Sync
+	server.storage.journal.files.waitForDisk = (*os.File).Sync
 }
 
 // While the disk is busy with something else, all partitions of the request get
@@ -392,7 +392,7 @@ func TestAllPartitionsOfARequestShareOneSync(t *testing.T) {
 	produceTo(t, server, "orders", 1, 3)
 	produceTo(t, server, "orders", 2, 3)
 	shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0), of(orders, 1), of(orders, 2)))
-	server.storage.journal.syncWrites = true
+	server.storage.journal.files.syncWrites = true
 	begins, finish := blockDisk(server.storage.journal)
 	server.topics.addBatch(orders, 0, makeBatch("a"))
 	<-begins
@@ -408,7 +408,7 @@ func TestAllPartitionsOfARequestShareOneSync(t *testing.T) {
 	<-begins
 	finish <- nil
 	<-answered
-	server.storage.journal.waitForDisk = (*os.File).Sync
+	server.storage.journal.files.waitForDisk = (*os.File).Sync
 }
 
 // Thirty consumers each finish a message at the same moment, on a disk that
@@ -417,8 +417,8 @@ func TestConsumersShareSyncs(t *testing.T) {
 	const consumers = 30
 	server, orders := serverWithOrders(t, consumers)
 	var syncs atomic.Int64
-	server.storage.journal.syncWrites = true
-	server.storage.journal.waitForDisk = func(*os.File) error {
+	server.storage.journal.files.syncWrites = true
+	server.storage.journal.files.waitForDisk = func(*os.File) error {
 		time.Sleep(20 * time.Millisecond)
 		syncs.Add(1)
 		return nil
@@ -456,10 +456,10 @@ func TestConsumersShareSyncs(t *testing.T) {
 // started again. What was stored before is still there then.
 func TestShareGroupsStopWhenTheJournalCannotBeWritten(t *testing.T) {
 	failures := map[string]func(j *journal){
-		"a write fails": func(j *journal) { j.file.Close() },
+		"a write fails": func(j *journal) { j.files.file.Close() },
 		"a sync fails": func(j *journal) {
-			j.syncWrites = true
-			j.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+			j.files.syncWrites = true
+			j.files.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
 		},
 	}
 	for what, breakJournal := range failures {
@@ -488,8 +488,8 @@ func TestShareGroupsStopWhenTheJournalCannotBeWritten(t *testing.T) {
 					continue
 				}
 				answer := shareFetch(t, server, 1, shareFetchFor("workers", "ana", epoch, of(orders, 1), of(orders, 0, one(3, 3, ackAccept))))
-				if answer.errorCode != errorKafkaStorage || answer.errorMessage == "" || len(answer.partitions) != 0 {
-					t.Fatalf("ShareFetch %d: error %d (%q) and %d partitions; want error %d, a message and no partitions",
+				if answer.errorCode != errorKafkaStorage || !strings.Contains(answer.errorMessage, "cannot store") || len(answer.partitions) != 0 {
+					t.Fatalf("ShareFetch %d: error %d (%q) and %d partitions; want error %d, a message that says why and no partitions",
 						epoch, answer.errorCode, answer.errorMessage, len(answer.partitions), errorKafkaStorage)
 				}
 			}
@@ -529,8 +529,8 @@ func TestAFailedSyncIsToldForEveryPartition(t *testing.T) {
 	produceTo(t, server, "orders", 2, 3)
 	shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0), of(orders, 1), of(orders, 2)))
 
-	server.storage.journal.syncWrites = true
-	server.storage.journal.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+	server.storage.journal.files.syncWrites = true
+	server.storage.journal.files.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
 	answer := shareAcknowledge(t, server, "workers", "ana", 1,
 		of(orders, 0, one(0, 2, ackAccept)), of(orders, 1, one(7, 7, ackAccept)), of(orders, 2, one(0, 0, ackRelease)))
 	for index, want := range []int16{errorKafkaStorage, errorInvalidRecordState, errorKafkaStorage} {
@@ -547,7 +547,7 @@ func TestAFailedSyncIsToldForEveryPartition(t *testing.T) {
 func TestAHandOutThatCannotBeWrittenDown(t *testing.T) {
 	captureLog(t)
 	server, orders := serverWithOrders(t, 3)
-	server.storage.journal.file.Close()
+	server.storage.journal.files.file.Close()
 
 	expectLocked(t, shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0))), orders, 0, lockedRange{first: 0, last: 2, deliveries: 1})
 	if code := shareAcknowledge(t, server, "workers", "ana", 1, of(orders, 0, one(0, 2, ackAccept))).errorOf(t, orders, 0); code != errorKafkaStorage {
@@ -568,7 +568,7 @@ func TestAHandOutThatCannotBeWrittenDown(t *testing.T) {
 func TestAConsumerWaitsForTheNewsThatTheJournalIsBroken(t *testing.T) {
 	captureLog(t)
 	server, orders := serverWithOrders(t, 3)
-	server.storage.journal.file.Close()
+	server.storage.journal.files.file.Close()
 	if code, _ := server.topics.create("payments", 1, false); code != errorKafkaStorage {
 		t.Errorf("creating a topic: error %d, want %d", code, errorKafkaStorage)
 	}
@@ -698,8 +698,8 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 	// begin makes a broker out of what is in a folder.
 	begin := func(dir string) {
 		st := openTestStorage(t, dir, true)
-		st.journal.waitForDisk = func(*os.File) error { return nil } // the disk is pretended here
-		st.journal.checkpointAfter = 3000
+		st.journal.files.waitForDisk = func(*os.File) error { return nil } // the disk is pretended here
+		st.journal.setSize(3000)
 		ts = &testShares{shareStore: st.shares, t: t, storage: st, clock: after(0)}
 		ts.now = func() time.Time { return ts.clock }
 		partitions = []topicPartition{ts.partition("orders", 0), ts.partition("orders", 1)}
@@ -719,7 +719,7 @@ func playThroughCrashes(t *testing.T, seed int64, totals map[string]int) {
 
 	crash := func(powerCut bool) {
 		dir := copyOf(t, ts.storage)
-		if files := journalFiles(t, dir); files != "1" {
+		if files := journalFileNames(t, dir); files != "1" {
 			totals["checkpoint"]++
 		}
 		if powerCut {

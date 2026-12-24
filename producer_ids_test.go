@@ -34,7 +34,8 @@ func TestProducerIDsReserveMoreWhenTheyRunOut(t *testing.T) {
 		if got := takeID(t, ids); got != want {
 			t.Fatalf("got producer ID %d, want %d", got, want)
 		}
-		if changes, wantChanges := st.journal.next-1, 1+want/reservedAtOnce; changes != wantChanges {
+		// The first change is the empty one that every leader begins with.
+		if changes, wantChanges := lastChange(t, st.dir)-1, 1+want/reservedAtOnce; changes != wantChanges {
 			t.Fatalf("after producer ID %d there are %d changes in the journal, want %d", want, changes, wantChanges)
 		}
 	}
@@ -104,7 +105,7 @@ func TestProducerIDsCanBeTakenFromManyGoroutines(t *testing.T) {
 func TestNoProducerIDIsHandedOutWhenTheDiskFails(t *testing.T) {
 	captureLog(t)
 	st := openTestStorage(t, t.TempDir(), true)
-	st.journal.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
+	st.journal.files.waitForDisk = func(*os.File) error { return errors.New("the disk is on fire") }
 	for range 2 {
 		if id, err := st.producerIDs.take(); err == nil {
 			t.Fatalf("got producer ID %d although the disk failed", id)

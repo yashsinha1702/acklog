@@ -47,12 +47,16 @@ import (
 // because its consumer went away. The journal goes on saying that the message
 // is locked. That does no harm, because of what happens at the next start.
 //
-// # Starting again
+// # Taking over
 //
-// When the broker starts, there are no consumers yet, so nobody can have a
-// lock. Whatever the journal says is locked is given back, by the same rules
-// as when a consumer disconnects: the message is free again, or given up on
-// if that was the fifth time.
+// With several brokers, only the leader hands out messages. The others just
+// take note of what the journal says. When one of them begins to lead, it goes
+// on from there. It is the same when a single broker starts.
+//
+// There are no consumers yet at that moment, so nobody can have a lock.
+// Whatever the journal says is locked is given back, by the same rules as when
+// a consumer disconnects: the message is free again, or given up on if that was
+// the fifth time.
 //
 // # When the disk fails
 //
@@ -78,7 +82,7 @@ func shareChange(key sharedPartitionKey, p *sharedPartition) []byte {
 //
 // There is nothing to change in the partition that the store works with: it is
 // where the change says already, or further. The note is for the next
-// checkpoint, and for the next start.
+// checkpoint, and for whoever takes over.
 func (st *shareStore) carryOut(fields *reader) {
 	key := readPartitionKey(fields)
 	st.stored[key] = fields.buf // the rest of the change
@@ -102,26 +106,44 @@ func (st *shareStore) readFrom(fields *reader) {
 	}
 }
 
-// carryOn makes the store go on where the journal ends. This is at the start
-// of the broker, when no consumer is connected yet.
-func (st *shareStore) carryOn(topics *topicStore) error {
+// readStored returns how the journal says that the partitions stand.
+func (st *shareStore) readStored(topics *topicStore) (map[sharedPartitionKey]*sharedPartition, error) {
+	partitions := make(map[sharedPartitionKey]*sharedPartition)
 	for key, state := range st.stored {
 		t, found := topics.getByID(key.topic)
 		if !found || int(key.index) >= len(t.partitions) {
-			return fmt.Errorf("share group %q has messages from a partition that does not exist", key.group)
+			return nil, fmt.Errorf("share group %q has messages from a partition that does not exist", key.group)
 		}
 		fields := &reader{buf: state}
 		p := readSharedPartition(fields)
 		if fields.err != nil {
-			return fmt.Errorf("reading what share group %q has done: %w", key.group, fields.err)
+			return nil, fmt.Errorf("reading what share group %q has done: %w", key.group, fields.err)
 		}
 		p.name = sharedPartitionName(key.group, topicPartition{topic: t, index: key.index})
+		partitions[key] = p
+	}
+	return partitions, nil
+}
 
+// takeOver makes the store go on where the journal ends.
+//
+// If this broker has led before, it still has what it knew back then. That is
+// out of date, and so are the share sessions from that time.
+func (st *shareStore) takeOver(topics *topicStore) error {
+	partitions, err := st.readStored(topics)
+	if err != nil {
+		return err
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	for _, p := range partitions {
 		// The journal does not say until when a message is locked, so to
 		// unlockExpired all of these locks ran out long ago.
 		p.unlockExpired(st.now())
-		st.partitions[key] = p
 	}
+	st.partitions = partitions
+	st.sessions = make(map[sessionKey]*shareSession)
 	return nil
 }
 

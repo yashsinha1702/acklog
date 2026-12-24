@@ -54,7 +54,7 @@ func TestCreateTopicTwice(t *testing.T) {
 	store := openStore(t, t.TempDir())
 	mustCreate(t, store, "orders", 1)
 
-	size := store.journal.size
+	size := store.journal.files.size
 	for _, checkOnly := range []bool{false, true} {
 		if code, _ := store.create("orders", 1, checkOnly); code != errorTopicAlreadyExists {
 			t.Errorf("checkOnly %v: got error %d, want %d (topic already exists)", checkOnly, code, errorTopicAlreadyExists)
@@ -62,13 +62,14 @@ func TestCreateTopicTwice(t *testing.T) {
 	}
 	// Many programs ask for their topics every time they start. That leaves
 	// nothing in the journal.
-	if store.journal.size != size {
-		t.Errorf("asking for a topic that exists added %d bytes to the journal", store.journal.size-size)
+	if store.journal.files.size != size {
+		t.Errorf("asking for a topic that exists added %d bytes to the journal", store.journal.files.size-size)
 	}
 }
 
 func TestCheckOnlyDoesNotCreate(t *testing.T) {
 	store := openStore(t, t.TempDir())
+	before := store.journal.files.size
 
 	code, _ := store.create("orders", 1, true)
 
@@ -78,8 +79,8 @@ func TestCheckOnlyDoesNotCreate(t *testing.T) {
 	if _, found := store.get("orders"); found {
 		t.Errorf("the topic was created even though we only asked for a check")
 	}
-	if size := store.journal.size; size != 0 {
-		t.Errorf("a check left %d bytes in the journal", size)
+	if size := store.journal.files.size; size != before {
+		t.Errorf("a check left %d bytes in the journal", size-before)
 	}
 }
 

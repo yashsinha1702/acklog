@@ -41,7 +41,7 @@ func benchServer(b *testing.B, syncWrites bool, partitions int) *Server {
 	}
 	b.Cleanup(func() { os.RemoveAll(dataDir) })
 
-	server, err := Listen("127.0.0.1:0", dataDir, syncWrites, 0)
+	server, err := Listen("127.0.0.1:0", dataDir, syncWrites, 0, alone())
 	if err != nil {
 		b.Fatalf("starting server: %v", err)
 	}
@@ -279,7 +279,7 @@ func benchmarkShareGroup(b *testing.B, syncWrites bool, consumers int, pretendSy
 // it puts a wait in the place of the sync.
 func countSyncs(server *Server, pretendSyncTakes time.Duration) *atomic.Int64 {
 	var syncs atomic.Int64
-	server.storage.journal.waitForDisk = func(file *os.File) error {
+	server.storage.journal.files.waitForDisk = func(file *os.File) error {
 		syncs.Add(1)
 		if pretendSyncTakes > 0 {
 			time.Sleep(pretendSyncTakes)

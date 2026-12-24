@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"os"
 	"path/filepath"
 )
@@ -32,10 +30,11 @@ import (
 // # On disk
 //
 // The checkpoint is one file, "~checkpoint", with one entry in it, which looks
-// like an entry of the journal. Its fields:
+// like an entry of the journal (journal_files.go). Its number and its term are
+// those of the last change that is in the checkpoint. Where the journal has
+// the change, there are these fields:
 //
 //	bytes  what
-//	8      the number of the last change that is in it
 //	...    how many producer IDs are reserved (producer_ids.go)
 //	...    the topics, and how long the file of each partition is (topics.go)
 //	...    the committed offsets (offsets.go)
@@ -48,10 +47,9 @@ func (st *storage) checkpointPath() string {
 }
 
 // takeCheckpoint notes how everything stands after the change with the given
-// number. The function that it returns stores the note on the disk.
-func (st *storage) takeCheckpoint(number int64) (store func() error) {
+// number and term. The function that it returns stores the note on the disk.
+func (st *storage) takeCheckpoint(number, term int64) (store func() error) {
 	var fields writer
-	fields.int64(number)
 	st.producerIDs.writeTo(&fields)
 	st.topics.writeTo(&fields)
 	st.offsets.writeTo(&fields)
@@ -63,40 +61,34 @@ func (st *storage) takeCheckpoint(number int64) (store func() error) {
 		if err := st.topics.makeSafe(); err != nil {
 			return err
 		}
-		return replaceFile(st.checkpointPath(), appendEntry(nil, fields.buf, crc32.Checksum(fields.buf, crc32c)))
+		contents := appendEntry(nil, entry{number: number, term: term, change: fields.buf})
+		return replaceFile(st.checkpointPath(), contents, true)
 	}
 }
 
 // loadCheckpoint brings everything back to where it was at the last
-// checkpoint. It returns the number of the last change that is in it, or 0 if
-// there is no checkpoint yet.
-func (st *storage) loadCheckpoint() (number int64, err error) {
+// checkpoint. It returns the last change that is in it, without what is in that
+// change: only its number and its term. If there is no checkpoint yet, both
+// are 0.
+func (st *storage) loadCheckpoint() (last entry, err error) {
 	path := st.checkpointPath()
-	contents, err := os.ReadFile(path)
+	checkpoint, err := readOnlyEntry(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		return entry{}, nil
 	}
 	if err != nil {
-		return 0, err
+		return entry{}, fmt.Errorf("%w, so the broker cannot know what is stored", err)
 	}
 
-	// A checkpoint is never half written (see replaceFile). So if it is not
-	// whole, the disk has damaged it, and nobody knows how things stood.
-	entry, err := readEntry(bytes.NewReader(contents), int64(len(contents)))
-	if err != nil || len(entry)+entryHeaderSize != len(contents) {
-		return 0, fmt.Errorf("%s is damaged, so the broker cannot know what is stored", path)
-	}
-
-	fields := &reader{buf: entry}
-	number = fields.int64()
+	fields := &reader{buf: checkpoint.change}
 	st.producerIDs.readFrom(fields)
 	if err := st.topics.readFrom(fields); err != nil {
-		return 0, err
+		return entry{}, err
 	}
 	st.offsets.readFrom(fields)
 	st.shares.readFrom(fields)
 	if fields.err != nil {
-		return 0, fmt.Errorf("%s: %w", path, fields.err)
+		return entry{}, fmt.Errorf("%s: %w", path, fields.err)
 	}
-	return number, nil
+	return entry{number: checkpoint.number, term: checkpoint.term}, nil
 }

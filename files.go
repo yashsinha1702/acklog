@@ -9,33 +9,42 @@ import (
 	"runtime"
 )
 
-// replaceFile gives a file new contents, in one step: whenever the broker or
-// the machine stops, the file has either all of the old contents or all of the
-// new ones. When replaceFile returns, the disk has the new ones.
+// syncFile waits until the disk has everything that is in a file. Tests put
+// their own in its place.
+var syncFile = (*os.File).Sync
+
+// replaceFile gives a file new contents, in one step: whenever the broker
+// stops, the file has either all of the old contents or all of the new ones.
+//
+// With syncWrites that is also true when the machine stops, and when
+// replaceFile returns, the disk has the new contents.
 //
 // The new contents go into another file, which is then renamed. A rename
 // happens in one step.
-func replaceFile(path string, contents []byte) error {
+func replaceFile(path string, contents []byte, syncWrites bool) error {
 	unfinished := path + "~new"
-	if err := writeAndSync(unfinished, contents); err != nil {
+	if err := writeFile(unfinished, contents, syncWrites); err != nil {
 		return err
 	}
 	if err := os.Rename(unfinished, path); err != nil {
 		return err
 	}
+	if !syncWrites {
+		return nil
+	}
 	return syncDir(filepath.Dir(path))
 }
 
-// writeAndSync creates a file with the given contents and waits for the disk
-// to confirm them.
-func writeAndSync(path string, contents []byte) error {
+// writeFile creates a file with the given contents. With syncWrites it waits
+// for the disk to confirm them.
+func writeFile(path string, contents []byte, syncWrites bool) error {
 	file, err := os.Create(path)
 	if err != nil {
 		return err
 	}
 	_, err = file.Write(contents)
-	if err == nil {
-		err = file.Sync()
+	if err == nil && syncWrites {
+		err = syncFile(file)
 	}
 	if closeErr := file.Close(); err == nil {
 		err = closeErr

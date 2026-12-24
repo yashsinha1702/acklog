@@ -187,7 +187,7 @@ func TestOffsetCommitWithGoodAndBadPartitionsInOneRequest(t *testing.T) {
 // If the disk fails, the consumer must be told that its offset was not stored.
 func TestOffsetCommitReportsADiskFailure(t *testing.T) {
 	server, _, _ := serverWithMessages(t)
-	server.storage.journal.file.Close() // from now on every write fails
+	server.storage.journal.files.file.Close() // from now on every write fails
 
 	if got := commitOne(t, server, offsetCommitRequest(4, "billing", -1, "", "orders", 0, 3, "")); got != errorKafkaStorage {
 		t.Errorf("got error code %d, want %d", got, errorKafkaStorage)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"maps"
 	"math"
 	"math/rand"
 	"os"
@@ -18,11 +19,19 @@ import (
 
 // ---- helpers ----
 
+// stillClock returns the cluster of a broker without others, whose clock does
+// not tick. So nothing happens in the journal unless the test does something.
+func stillClock() *cluster {
+	all := alone()
+	all.tickTime = time.Hour
+	return all
+}
+
 // openTestStorage opens the storage in a data folder, and closes it again when
 // the test ends.
 func openTestStorage(t testing.TB, dataDir string, syncWrites bool) *storage {
 	t.Helper()
-	st, err := openStorage(dataDir, syncWrites)
+	st, err := openStorage(dataDir, syncWrites, stillClock())
 	if err != nil {
 		t.Fatalf("opening the storage: %v", err)
 	}
@@ -36,7 +45,7 @@ func openTestStorage(t testing.TB, dataDir string, syncWrites bool) *storage {
 func restartedStorage(t testing.TB, st *storage) *storage {
 	t.Helper()
 	st.close()
-	return openTestStorage(t, st.dir, st.journal.syncWrites)
+	return openTestStorage(t, st.dir, st.journal.files.syncWrites)
 }
 
 // settle waits until the journal has written and carried out everything that
@@ -101,21 +110,19 @@ func endOfJournal(t testing.TB, st *storage) (file string, size, number int64) {
 	settle(t, st)
 	resume := pauseCheckpoints(st.journal) // otherwise the journal may just be moving on to a new file
 	defer resume()
-	return filepath.Base(st.journal.file.Name()), st.journal.size, st.journal.next - 1
+	return filepath.Base(st.journal.files.file.Name()), st.journal.files.size, lastChange(t, st.dir)
 }
 
 // checkpointNow makes a checkpoint, and waits until it is stored.
 func checkpointNow(t testing.TB, st *storage) {
 	t.Helper()
 	pauseCheckpoints(st.journal) // wait for one that may be going on
-	st.journal.mu.Lock()
-	st.journal.checkpointAfter = 1
-	st.journal.mu.Unlock()
+	st.journal.setSize(1)
 	settle(t, st) // the change that this makes is followed by a checkpoint
 
-	files := func() string { return journalFiles(t, st.dir) }
+	files := func() string { return journalFileNames(t, st.dir) }
 	for deadline := time.Now().Add(5 * time.Second); files() == "1" || strings.Contains(files(), " "); time.Sleep(time.Millisecond) {
-		if err := st.journal.check(); err != nil {
+		if err := st.journal.ready(); err != nil {
 			t.Fatalf("making a checkpoint: %v", err)
 		}
 		if time.Now().After(deadline) {
@@ -259,11 +266,10 @@ func TestTheBytesOfACheckpoint(t *testing.T) {
 	if _, err := st.producerIDs.take(); err != nil {
 		t.Fatal(err)
 	}
-	checkpointNow(t, st) // this adds a change of its own, number 6
+	checkpointNow(t, st) // this adds a change of its own, number 7
 
 	id := hi.id[:]
 	fields := slices.Concat([]byte{
-		0, 0, 0, 0, 0, 0, 0, 6, // after change 6
 		0, 0, 0, 0, 0, 0, 3, 0xe8, // 1000 producer IDs are reserved
 		0, 0, 0, 1, // one topic
 		0, 2, 'h', 'i',
@@ -284,7 +290,7 @@ func TestTheBytesOfACheckpoint(t *testing.T) {
 		0, 0, 0, 1, // one run
 		1, 0, 1, 0, 0, 0, 1, // locked, handed out once, one message
 	})
-	want := appendEntry(nil, fields, crc32.Checksum(fields, crc32c))
+	want := bytesOf([]entry{{number: 7, term: 1, change: fields}})
 	got, err := os.ReadFile(filepath.Join(st.dir, "~checkpoint"))
 	if err != nil {
 		t.Fatal(err)
@@ -331,7 +337,8 @@ func TestEverythingSurvivesARestart(t *testing.T) {
 	}
 }
 
-// A new data folder has nothing in it but the first file of the journal.
+// A new data folder has nothing in it but the first file of the journal, and
+// the vote that the broker gave itself.
 func TestANewDataFolder(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "new", "data")
 	st := openTestStorage(t, dir, true)
@@ -339,7 +346,7 @@ func TestANewDataFolder(t *testing.T) {
 		t.Errorf("a new storage has the contents %q, want %q", got, want)
 	}
 	entries, _ := os.ReadDir(dir)
-	if len(entries) != 1 || entries[0].Name() != "~journal-00000000000000000001" {
+	if len(entries) != 2 || entries[0].Name() != "~journal-00000000000000000001" || entries[1].Name() != "~vote" {
 		t.Errorf("a new data folder holds %v", entries)
 	}
 	st = restartedStorage(t, st)
@@ -362,31 +369,45 @@ func TestClosingTheStorage(t *testing.T) {
 			t.Fatalf("batch %d got offset %d and error %v", i, offset, err)
 		}
 	}
-	for _, file := range []*os.File{st.journal.file, orders.partitions[0].file, orders.partitions[1].file, orders.partitions[2].file} {
+	for _, file := range []*os.File{st.journal.files.file, orders.partitions[0].file, orders.partitions[1].file, orders.partitions[2].file} {
 		if err := file.Close(); !errors.Is(err, os.ErrClosed) {
 			t.Errorf("%s was still open", file.Name())
 		}
 	}
 }
 
-// An older version of acklog kept its files in another way. To this version
-// such a folder would look empty, and all of its topics would be gone.
+// Older versions of acklog kept their files in another way. To this version
+// such a folder would look empty or damaged. None of them had a vote in it.
 func TestTheFolderOfAnOlderVersionIsRefused(t *testing.T) {
-	dir := t.TempDir()
-	os.Mkdir(filepath.Join(dir, "orders"), 0o755)
-	os.WriteFile(filepath.Join(dir, "orders", "0.log"), makeBatch("a"), 0o644)
-	os.WriteFile(filepath.Join(dir, "~offsets"), nil, 0o644)
+	for what, files := range map[string][]string{
+		"before there was a journal": {"~offsets", "orders/0.log"},
+		"with a journal":             {"~journal-00000000000000000001"},
+		"with a checkpoint":          {"~checkpoint", "~journal-00000000000000000005", "orders-U0y8XYjNSeSI0zgHnZabaA/0.log"},
+		"with only a checkpoint":     {"~checkpoint"},
+	} {
+		dir := t.TempDir()
+		for _, name := range files {
+			path := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, makeBatch("a"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := everyFile(t, dir)
 
-	st, err := openStorage(dir, false)
-	if err == nil {
-		st.close()
-		t.Fatalf("the folder of an older version was opened as if it were empty")
-	}
-	if !strings.Contains(err.Error(), "older version") || !strings.Contains(err.Error(), dir) {
-		t.Errorf("the error %q does not say what is wrong", err)
-	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
-		t.Errorf("the broker put something into the folder: %v", entries)
+		st, err := openStorage(dir, false, alone())
+		if err == nil {
+			st.close()
+			t.Fatalf("%s: the folder of an older version was opened", what)
+		}
+		if !strings.Contains(err.Error(), "older version") || !strings.Contains(err.Error(), dir) {
+			t.Errorf("%s: the error %q does not say what is wrong", what, err)
+		}
+		if after := everyFile(t, dir); !maps.Equal(before, after) {
+			t.Errorf("%s: the broker changed something in the folder", what)
+		}
 	}
 }
 
@@ -416,14 +437,18 @@ func TestTheBrokerDoesNotStartWithADamagedCheckpoint(t *testing.T) {
 		damaged[fmt.Sprintf("with byte %d changed", i)] = changed
 	}
 	// A whole entry, and it ends too early.
-	short := good[entryHeaderSize : len(good)-1]
-	damaged["with a field missing"] = appendEntry(nil, short, crc32.Checksum(short, crc32c))
+	whole, err := readOnlyEntry(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole.change = whole.change[:len(whole.change)-1]
+	damaged["with a field missing"] = bytesOf([]entry{whole})
 
 	for what, contents := range damaged {
 		if err := os.WriteFile(path, contents, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if again, err := openStorage(st.dir, false); err == nil {
+		if again, err := openStorage(st.dir, false, alone()); err == nil {
 			again.close()
 			t.Errorf("the broker started with a checkpoint %s", what)
 		} else if !strings.Contains(err.Error(), path) {
@@ -435,7 +460,7 @@ func TestTheBrokerDoesNotStartWithADamagedCheckpoint(t *testing.T) {
 	if err := os.Mkdir(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := openStorage(st.dir, false); err == nil {
+	if again, err := openStorage(st.dir, false, alone()); err == nil {
 		again.close()
 		t.Errorf("the broker started with a checkpoint that it cannot read")
 	} else if !strings.Contains(err.Error(), path) {
@@ -455,7 +480,7 @@ func TestTheBrokerDoesNotStartWithADamagedCheckpoint(t *testing.T) {
 	if err := os.Remove(missing); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := openStorage(st.dir, false); err == nil {
+	if again, err := openStorage(st.dir, false, alone()); err == nil {
 		again.close()
 		t.Errorf("the broker started without its journal")
 	} else if !strings.Contains(err.Error(), missing) {
@@ -499,7 +524,7 @@ func TestTheBrokerDoesNotStartWithoutMessagesThatWereStored(t *testing.T) {
 		if err := damage(path); err != nil {
 			t.Fatal(err)
 		}
-		if again, err := openStorage(st.dir, false); err == nil {
+		if again, err := openStorage(st.dir, false, alone()); err == nil {
 			again.close()
 			t.Errorf("the broker started, and the file of a partition %s", what)
 		} else if !strings.Contains(err.Error(), path) {
@@ -515,12 +540,13 @@ func TestTheBrokerDoesNotStartWithAChangeItCannotRead(t *testing.T) {
 	fillStorage(t, st)
 	settle(t, st)
 	st.close()
-	journal := st.journal.pathOf(1)
+	journal := st.journal.files.pathOf(1)
 	good, err := os.ReadFile(journal)
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	last := entriesIn(t, st.dir)[len(entriesIn(t, st.dir))-1]
 	unreadable := map[string][]byte{
 		"of a kind that does not exist":         {99, 1, 2, 3},
 		"with a batch for an unknown topic":     slices.Concat([]byte{2}, make([]byte, 16), []byte{0, 0, 0, 0}, makeBatch("a")),
@@ -543,11 +569,11 @@ func TestTheBrokerDoesNotStartWithAChangeItCannotRead(t *testing.T) {
 		unreadable[fmt.Sprintf("of kind %d with nothing in it", change[0])] = change[:1]
 	}
 	for what, change := range unreadable {
-		contents := appendEntry(bytes.Clone(good), change, crc32.Checksum(change, crc32c))
+		contents := appendEntry(bytes.Clone(good), entry{number: last.number + 1, term: last.term, change: change})
 		if err := os.WriteFile(journal, contents, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if again, err := openStorage(st.dir, false); err == nil {
+		if again, err := openStorage(st.dir, false, alone()); err == nil {
 			again.close()
 			t.Errorf("the broker started with a change %s", what)
 		} else if !strings.Contains(err.Error(), journal) && !strings.Contains(err.Error(), "share group \"jobs\"") {
@@ -571,9 +597,8 @@ func TestABrokerThatDoesNotStartChangesNothing(t *testing.T) {
 	stored := contentsOf(t, st)
 	st.close()
 	// The broker was killed before it could delete the old file of the journal.
-	if err := os.WriteFile(st.journal.pathOf(1), entryOf("an old change"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeJournalFile(t, st.dir, 1, bytesOf(wordsFrom(1, 1, "an old change")))
+	last := entriesIn(t, st.dir)[len(entriesIn(t, st.dir))-1]
 
 	addToJournal := func(dir string, bytes []byte) error {
 		file, err := os.OpenFile(lastJournalFile(t, dir), os.O_WRONLY|os.O_APPEND, 0)
@@ -585,14 +610,28 @@ func TestABrokerThatDoesNotStartChangesNothing(t *testing.T) {
 		return err
 	}
 	for what, damage := range map[string]func(dir string) error{
-		"the checkpoint is damaged":           func(dir string) error { return os.Truncate(filepath.Join(dir, checkpointFileName), 20) },
-		"the journal is gone":                 func(dir string) error { return os.Remove(lastJournalFile(t, dir)) },
-		"there is a change that nobody knows": func(dir string) error { return addToJournal(dir, entryOf("what is this")) },
+		"the checkpoint is damaged": func(dir string) error { return os.Truncate(filepath.Join(dir, checkpointFileName), 20) },
+		"the journal is gone":       func(dir string) error { return os.Remove(lastJournalFile(t, dir)) },
+		"the vote is gone":          func(dir string) error { return os.Remove(filepath.Join(dir, voteFileName)) },
+		"the vote is damaged":       func(dir string) error { return os.Truncate(filepath.Join(dir, voteFileName), 20) },
+		"there is a change that nobody knows": func(dir string) error {
+			return addToJournal(dir, bytesOf(wordsFrom(last.number+1, last.term, "what is this")))
+		},
+		"a share group has a partition that does not exist, and the journal ends with a piece": func(dir string) error {
+			var change writer
+			change.int8(changeShare)
+			orders, _ := st.topics.get("orders")
+			writePartitionKey(&change, sharedPartitionKey{group: "jobs", topic: orders.id, index: 99})
+			(&sharedPartition{}).writeTo(&change)
+			strange := bytesOf([]entry{{number: last.number + 1, term: last.term, change: change.buf}})
+			return addToJournal(dir, append(strange, strange[:30]...))
+		},
 		"the journal has a piece, and then a gap": func(dir string) error {
-			if err := addToJournal(dir, entryOf("a piece")[:10]); err != nil {
+			if err := addToJournal(dir, bytesOf(wordsFrom(last.number+1, last.term, "a piece"))[:30]); err != nil {
 				return err
 			}
-			return os.WriteFile(newJournal(dir, true).pathOf(1000), entryOf("far away"), 0o644)
+			writeJournalFile(t, dir, 1000, bytesOf(wordsFrom(1000, last.term, "far away")))
+			return nil
 		},
 		"the last partition's file is gone": func(dir string) error {
 			orders, _ := st.topics.get("orders")
@@ -604,7 +643,7 @@ func TestABrokerThatDoesNotStartChangesNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := everyFile(t, dir)
-		if again, err := openStorage(dir, true); err == nil {
+		if again, err := openStorage(dir, true, alone()); err == nil {
 			again.close()
 			t.Errorf("%s: the broker started", what)
 		}
@@ -636,7 +675,7 @@ func TestABrokerThatDoesNotStartChangesNothing(t *testing.T) {
 	if found := contentsOf(t, again); found != stored {
 		t.Errorf("there is\n%s\nwant\n%s", found, stored)
 	}
-	if got := journalFiles(t, dir); strings.Contains(got, " ") {
+	if got := journalFileNames(t, dir); strings.Contains(got, " ") {
 		t.Errorf("the journal has the files %s, want only the last one", got)
 	}
 	orders, _ = again.topics.get("orders")
@@ -724,11 +763,9 @@ func TestNoCheckpointBeforeTheMessagesAreSafe(t *testing.T) {
 
 	orders, _ := st.topics.get("orders")
 	orders.partitions[1].file.Close() // its sync is going to fail
-	st.journal.mu.Lock()
-	st.journal.checkpointAfter = 1
-	st.journal.mu.Unlock()
+	st.journal.setSize(1)
 	settle(t, st)
-	for deadline := time.Now().Add(5 * time.Second); st.journal.check() == nil; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); st.journal.ready() == nil; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("nobody noticed that the messages are not safe")
 		}
@@ -799,7 +836,7 @@ func TestMessagesStayHiddenUntilTheDiskHasThem(t *testing.T) {
 		if end := log.end(); end != 3 {
 			t.Errorf("in the end the log ends at offset %d, want 3: the batch is stored once", end)
 		}
-		st.journal.waitForDisk = (*os.File).Sync
+		st.journal.files.waitForDisk = (*os.File).Sync
 	}
 }
 
@@ -837,7 +874,7 @@ type crashGame struct {
 	totals map[string]int
 
 	st      *storage
-	changes [][]byte // everything that was carried out, in order
+	changes [][]byte // everything that was carried out, in order; the empty changes are nil
 
 	// What was stored when somebody was last told so.
 	toldChanges int64
@@ -851,14 +888,14 @@ type crashGame struct {
 // open starts the broker in a folder.
 func (g *crashGame) open(dir string) {
 	st := openTestStorage(g.t, dir, true)
-	st.journal.waitForDisk = func(*os.File) error { return nil } // the disk is pretended here
-	st.journal.checkpointAfter = int64(1000 + g.random.Intn(5000))
+	st.journal.files.waitForDisk = func(*os.File) error { return nil } // the disk is pretended here
+	st.journal.setSize(int64(1000 + g.random.Intn(5000)))
 	st.journal.carryOut = func(change []byte) (outcome, error) {
 		g.changes = append(g.changes, bytes.Clone(change))
 		return st.carryOut(change)
 	}
-	st.journal.takeCheckpoint = func(number int64) func() error {
-		store := st.takeCheckpoint(number)
+	st.journal.takeCheckpoint = func(number, term int64) func() error {
+		store := st.takeCheckpoint(number, term)
 		return func() error {
 			g.beforeCheckpoint = copyFolder(g.t, dir)
 			return store()
@@ -876,6 +913,7 @@ func (g *crashGame) told() {
 func (g *crashGame) play(rounds int) {
 	g.sequences = make(map[string]int32)
 	g.open(g.t.TempDir())
+	g.changes = append(g.changes, nil) // every broker begins with an empty change
 	mustCreate(g.t, g.st.topics, "orders", 3)
 	g.told()
 
@@ -989,9 +1027,9 @@ func (g *crashGame) crash() {
 	if g.beforeCheckpoint != "" && g.random.Intn(2) == 0 {
 		g.totals["crash during a checkpoint"]++
 		os.Remove(filepath.Join(dir, checkpointFileName))
-		for _, first := range strings.Fields(journalFiles(t, g.beforeCheckpoint)) {
+		for _, first := range strings.Fields(journalFileNames(t, g.beforeCheckpoint)) {
 			number, _ := strconv.ParseInt(first, 10, 64)
-			name := filepath.Base(newJournal(dir, true).pathOf(number))
+			name := filepath.Base(newJournalFiles(dir, true).pathOf(number))
 			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 				g.copyFile(g.beforeCheckpoint, dir, name)
 			}
@@ -1030,15 +1068,18 @@ func (g *crashGame) crash() {
 
 	g.damagePartitions(dir)
 	g.open(dir)
-	recovered := g.st.journal.next - 1
+	recovered := lastChange(t, dir) - 1 // without the empty change that this one has begun with
 	if recovered < g.toldChanges || recovered > int64(len(g.changes)) {
 		t.Fatalf("after a crash there are %d changes, and %d were made, %d of them for sure", recovered, len(g.changes), g.toldChanges)
 	}
-	g.changes = g.changes[:recovered]
+	g.changes = append(g.changes[:recovered], nil)
 
 	// Carry out the same changes in an empty storage.
 	again := openTestStorage(t, t.TempDir(), false)
 	for i, change := range g.changes {
+		if change == nil {
+			continue
+		}
 		if _, err := again.carryOut(bytes.Clone(change)); err != nil {
 			t.Fatalf("carrying out change %d: %v", i+1, err)
 		}
@@ -1075,21 +1116,7 @@ func (g *crashGame) crash() {
 // checkpoint speaks for. That part of the files was never confirmed by the
 // disk.
 func (g *crashGame) damagePartitions(dir string) {
-	sizes := make(map[string]int64) // of the files that the checkpoint speaks for
-	st := &storage{dir: dir, journal: newJournal(dir, false)}
-	st.topics, st.offsets, st.shares, st.producerIDs = newTopicStore(dir, nil), newOffsetStore(nil), newShareStore(nil), &producerIDs{}
-	if _, err := st.loadCheckpoint(); err != nil {
-		g.t.Fatalf("reading the checkpoint: %v", err)
-	}
-	for _, topic := range st.topics.all() {
-		for i, partition := range topic.partitions {
-			sizes[st.topics.partitionPath(topic, i)] = partition.length()
-		}
-	}
-	st.topics.close()
-
-	// Reading the checkpoint has cut the files back, so they are copied once
-	// more.
+	sizes := sizesInCheckpoint(g.t, dir)
 	paths, err := filepath.Glob(filepath.Join(g.st.dir, "*", "*.log"))
 	if err != nil {
 		g.t.Fatal(err)
@@ -1120,6 +1147,25 @@ func (g *crashGame) damagePartitions(dir string) {
 			g.t.Fatal(err)
 		}
 	}
+}
+
+// sizesInCheckpoint returns how long the file of each partition is, as far as
+// the checkpoint in a data folder speaks for it.
+func sizesInCheckpoint(t testing.TB, dir string) map[string]int64 {
+	t.Helper()
+	st := &storage{dir: dir}
+	st.topics, st.offsets, st.shares, st.producerIDs = newTopicStore(dir, nil), newOffsetStore(nil), newShareStore(nil), &producerIDs{}
+	if _, err := st.loadCheckpoint(); err != nil {
+		t.Fatalf("reading the checkpoint: %v", err)
+	}
+	defer st.topics.close()
+	sizes := make(map[string]int64)
+	for _, topic := range st.topics.all() {
+		for i, partition := range topic.partitions {
+			sizes[st.topics.partitionPath(topic, i)] = partition.length()
+		}
+	}
+	return sizes
 }
 
 func (g *crashGame) copyFile(from, to, name string) {

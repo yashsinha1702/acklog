@@ -22,7 +22,7 @@ func main() {
 		log.Fatalf("-journal-size has to be at least 1, and it is %d", *journalMegabytes)
 	}
 
-	server, err := Listen(*address, *dataDir, *syncWrites, *groupDelay)
+	server, err := Listen(*address, *dataDir, *syncWrites, *groupDelay, alone())
 	if err != nil {
 		log.Fatalf("could not start: %v", err)
 	}
@@ -33,7 +33,7 @@ func main() {
 		log.Printf("telling clients to connect to %s", *advertised)
 	}
 	server.shares.lockTime = *lockTime
-	server.storage.journal.checkpointAfter = *journalMegabytes * 1024 * 1024
+	server.storage.journal.setSize(*journalMegabytes * 1024 * 1024)
 	log.Printf("listening on %s, with %d topics loaded from the folder %q", server.Addr(), len(server.topics.all()), *dataDir)
 
 	if err := server.Serve(); err != nil {

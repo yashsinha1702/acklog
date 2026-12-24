@@ -316,7 +316,7 @@ func (st *shareStore) acknowledge(group, member string, at topicPartition, acks 
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if st.journal.check() != nil {
+	if st.journal.ready() != nil {
 		return nil, errorKafkaStorage
 	}
 
@@ -355,7 +355,7 @@ func (st *shareStore) handOut(group, member string, partitions []topicPartition,
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if err := st.journal.check(); err != nil {
+	if err := st.journal.ready(); err != nil {
 		return nil, 0, err
 	}
 

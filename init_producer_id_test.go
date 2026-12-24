@@ -137,7 +137,7 @@ func TestInitProducerIdRequestThatIsCutOff(t *testing.T) {
 func TestInitProducerIdWhenTheDiskFails(t *testing.T) {
 	captureLog(t)
 	server := newTestServer(t)
-	server.storage.journal.file.Close() // from now on every write fails
+	server.storage.journal.files.file.Close() // from now on every write fails
 
 	got := askForProducerID(t, server, initProducerIDRequest(1, false, ""))
 	if got.errorCode != errorKafkaStorage || got.producerID != -1 || got.epoch != -1 {
