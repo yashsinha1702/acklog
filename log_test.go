@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -134,8 +135,26 @@ func TestTheFirstBatchReplacesAnOldFile(t *testing.T) {
 	if offset := appendMessages(t, again, "a"); offset != 0 {
 		t.Errorf("the first message got offset %d, want 0", offset)
 	}
+	batches, next, err := again.read(0, 1000, true)
+	if want := storedAt(makeBatch("a"), 0); !bytes.Equal(batches, want) || next != 1 || err != nil {
+		t.Errorf("read %v up to offset %d (error %v), want only the one batch", batches, next, err)
+	}
+	if err := again.cutOff(); err != nil {
+		t.Fatal(err)
+	}
 	if size, want := fileSize(t, l.path), int64(len(makeBatch("a"))); size != want {
 		t.Errorf("the file has %d bytes, want the %d of the one batch", size, want)
+	}
+
+	// If no messages come, the old file is of no use at all.
+	empty := newPartitionLog(l.path)
+	for range 2 {
+		if err := empty.cutOff(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if exists(l.path) {
+		t.Errorf("there are no messages, and there is still a file")
 	}
 }
 
@@ -646,4 +665,188 @@ func TestTheLogRemembersItsProducersAfterARestart(t *testing.T) {
 	if offset, err := appendBatch(reopened, numbered(makeBatch("g"), 8, 3, 1)); err != nil || offset != 6 {
 		t.Errorf("producer 8's next batch got offset %d and error %v, want offset 6", offset, err)
 	}
+}
+
+// ---- getting a copy ----
+
+// While a copy is on its way, there are two logs for one file. The new batches go
+// into the clone, and nobody sees them. The log itself can go on in the
+// meantime, too. When the copy is complete, it goes on where the clone is.
+func TestALogAndItsClone(t *testing.T) {
+	for _, begun := range []bool{true, false} { // whether there is a file already
+		// This is what the leader has.
+		theirs := newLog(t)
+		batches := [][]byte{numbered(makeBatch("a", "b"), 7, 0, 0), makeBatch("x"), numbered(makeBatch("c"), 7, 0, 2), numbered(makeBatch("d"), 8, 0, 0)}
+		var ends []int64
+		for _, batch := range batches {
+			if _, err := appendBatch(theirs, bytes.Clone(batch)); err != nil {
+				t.Fatal(err)
+			}
+			ends = append(ends, theirs.size)
+		}
+		contents, err := os.ReadFile(theirs.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		l := newLog(t)
+		at := int64(0)
+		if begun {
+			appendBatch(l, bytes.Clone(batches[0]))
+			at = ends[0]
+			l.batches = slices.Grow(l.batches, 10)
+			l.producers[7].batches = slices.Grow(l.producers[7].batches, 10)
+		}
+		clone := l.clone()
+		if clone.length() != at || clone.end() != l.end() {
+			t.Fatalf("the clone has %d bytes and ends at offset %d, want the same as the log: %d bytes, offset %d", clone.length(), clone.end(), at, l.end())
+		}
+		if err := clone.takeIn(bytes.NewReader(contents[at:]), ends[3], true); err != nil {
+			t.Fatal(err)
+		}
+		if l.length() != at || len(l.batches) != len(clone.batches)-map[bool]int{true: 3, false: 4}[begun] {
+			t.Errorf("the log has %d bytes and %d batches while the copy is on its way, want what it had before", l.length(), len(l.batches))
+		}
+		if begun && (l.batches[:2][1] != batchPosition{} || l.producers[7].batches[:2][1] != numberedBatch{}) {
+			t.Errorf("the clone writes into the lists of the log")
+		}
+
+		// The log goes on by itself, with the same batches.
+		for i := range 3 {
+			if i == 0 && begun {
+				continue
+			}
+			if _, err := appendBatch(l, bytes.Clone(batches[i])); err != nil {
+				t.Errorf("batch %d while the copy is on its way: %v", i, err)
+			}
+			if l.length() != ends[i] || clone.length() != ends[3] {
+				t.Errorf("after batch %d the log has %d bytes and the clone %d, want %d and %d", i, l.length(), clone.length(), ends[i], ends[3])
+			}
+		}
+		if synced, err := clone.makeSafe(); !synced || err != nil {
+			t.Errorf("the disk was asked to have the copy: %t (error %v)", synced, err)
+		}
+
+		l.become(clone)
+		if got, end, err := l.read(0, 1000000, true); !bytes.Equal(got, contents) || end != 5 || err != nil {
+			t.Errorf("then the log has %d bytes up to offset %d (error %v), want %d bytes up to offset 5", len(got), end, err, len(contents))
+		}
+		if synced, err := l.makeSafe(); synced || err != nil {
+			t.Errorf("the disk was asked once more to have the copy: %t (error %v)", synced, err)
+		}
+		// It knows the producers, and goes on as usual.
+		appendAgain(t, l, batches[0], 0)
+		appendAgain(t, l, batches[3], 4)
+		if offset, err := appendBatch(l, numbered(makeBatch("e"), 7, 0, 3)); offset != 5 || err != nil {
+			t.Errorf("the next batch got offset %d and error %v, want offset 5", offset, err)
+		}
+		if again := reopen(t, l); again.end() != 6 {
+			t.Errorf("after a restart the log ends at offset %d, want 6", again.end())
+		}
+	}
+}
+
+// What another broker sends is checked before it is written: a damaged batch does
+// not get into the file, and neither does anything after it.
+func TestOnlyGoodBatchesAreTakenIn(t *testing.T) {
+	a, b := makeBatch("a"), storedAt(makeBatch("b"), 1)
+	good := append(bytes.Clone(a), b...)
+	size := int64(len(good))
+	damaged := bytes.Clone(good)
+	damaged[len(damaged)-3] ^= 0xff
+	short := bytes.Clone(good)
+	short[len(a)+11]--
+
+	for _, c := range []struct {
+		what  string
+		sent  []byte
+		size  int64 // how long the leader says that its file is
+		wants string
+	}{
+		{"everything", good, size, ""},
+		{"more than was wanted", append(bytes.Clone(good), "more"...), size, ""},
+		{"a damaged batch", damaged, size, "the batch at offset 1, position"},
+		{"a batch that is too short", short, size, "the batch at offset 1, position"},
+		{"a batch out of place", append(bytes.Clone(a), a...), size, "it says that it starts at offset 0"},
+		{"a batch that does not end where the file does", good, size - 1, "the batch at offset 1, position"},
+		{"a file that ends after a piece of a batch", good, int64(len(a)) + 10, "the batch at offset 1, position"},
+		{"not everything", good[:size-1], size, "unexpected EOF"},
+		{"only one batch", a, size, "EOF"},
+	} {
+		l := newLog(t)
+		err := l.takeIn(bytes.NewReader(c.sent), c.size, true)
+		want := good
+		if c.wants != "" {
+			want = a
+		}
+		if c.wants == "" && err != nil || c.wants != "" && (err == nil || !strings.Contains(err.Error(), c.wants)) {
+			t.Errorf("%s was sent: got the error %v, want %q", c.what, err, c.wants)
+		}
+		if contents, _ := os.ReadFile(l.path); !bytes.Equal(contents, want) || l.size != int64(len(want)) {
+			t.Errorf("%s was sent: there are %d bytes in the file and %d in the log, want the %d of the good batches", c.what, len(contents), l.size, len(want))
+		}
+	}
+}
+
+// A broker with an empty disk was stopped while it got its first copy. The file is
+// there, and nothing says how much of it is right. It has to find out itself.
+func TestWhatIsLeftOfACopy(t *testing.T) {
+	a, b, c := numbered(makeBatch("a"), 7, 0, 0), storedAt(makeBatch("b"), 1), storedAt(makeBatch("c"), 2)
+	good := append(bytes.Clone(a), b...)
+	damaged := bytes.Clone(c)
+	damaged[len(damaged)-3] ^= 0xff
+	for what, rest := range map[string][]byte{
+		"nothing":              nil,
+		"a part of a batch":    c[:30],
+		"most of a batch":      c[:len(c)-1],
+		"a damaged batch":      damaged,
+		"a batch out of place": a,
+		"zeroes":               make([]byte, 5000),
+	} {
+		l := newLog(t)
+		if err := os.MkdirAll(filepath.Dir(l.path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(l.path, append(bytes.Clone(good), rest...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.salvage(nil); err != nil {
+			t.Fatal(err)
+		}
+		if l.size != int64(len(good)) || l.end() != 2 {
+			t.Errorf("%s after two batches: %d bytes up to offset %d are left, want %d up to offset 2", what, l.size, l.end(), len(good))
+		}
+		if synced, err := l.makeSafe(); !synced || err != nil {
+			t.Errorf("%s after two batches: the disk was asked to have them: %t (error %v)", what, synced, err)
+		}
+
+		// The rest comes from the leader.
+		if err := l.takeIn(bytes.NewReader(c), int64(len(good)+len(c)), true); err != nil {
+			t.Errorf("%s after two batches: %v", what, err)
+		}
+		if err := l.cutOff(); err != nil {
+			t.Fatal(err)
+		}
+		if contents, _ := os.ReadFile(l.path); !bytes.Equal(contents, append(bytes.Clone(good), c...)) {
+			t.Errorf("%s after two batches: the file has %d bytes in the end, want %d", what, len(contents), len(good)+len(c))
+		}
+		appendAgain(t, l, a, 0)
+	}
+
+	// There does not have to be a file.
+	none := newLog(t)
+	if err := none.salvage(nil); err != nil || none.size != 0 || none.file != nil {
+		t.Errorf("without a file: got the error %v, and %d bytes", err, none.size)
+	}
+
+	// When the broker is closed, nobody has to wait until it has read a big file.
+	l := newLog(t)
+	appendMessages(t, l, "a")
+	closing := make(chan struct{})
+	close(closing)
+	again := newPartitionLog(l.path)
+	if err := again.salvage(closing); err != nil || again.size != 0 {
+		t.Errorf("it is read although the broker is being closed: %d bytes (error %v)", again.size, err)
+	}
+	again.close()
 }

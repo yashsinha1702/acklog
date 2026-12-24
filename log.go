@@ -13,11 +13,14 @@ package main
 //     message that a power cut then takes away.
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -59,7 +62,7 @@ type batchPosition struct {
 // newPartitionLog returns the log of a partition that has no messages yet. The
 // file is made when the first ones arrive.
 func newPartitionLog(path string) *partitionLog {
-	return &partitionLog{path: path, waitForDisk: (*os.File).Sync, producers: producerTable{}}
+	return &partitionLog{path: path, waitForDisk: syncFile, producers: producerTable{}}
 }
 
 // openPartitionLog opens the log of a partition that has messages. size is how
@@ -99,9 +102,16 @@ func (l *partitionLog) load(size int64) error {
 	if stat.Size() < size {
 		return fmt.Errorf("the file has %d bytes, and it should have %d", stat.Size(), size)
 	}
+	contents := bufio.NewReaderSize(io.NewSectionReader(l.file, 0, size), int(min(size, 256*1024)))
+	return l.takeIn(contents, size, false)
+}
 
+// takeIn reads batches until the log is this long. They come out of its own file
+// when the broker starts, or from another broker (copy.go). In the second case
+// they have to be written as well.
+func (l *partitionLog) takeIn(batches io.Reader, size int64, write bool) error {
 	for l.size < size {
-		batch, err := readBatchAt(l.file, l.size, size)
+		batch, err := readBatch(batches, size-l.size)
 		if err != nil {
 			return err
 		}
@@ -112,6 +122,11 @@ func (l *partitionLog) load(size int64) error {
 		if err != nil {
 			return fmt.Errorf("the batch at offset %d, position %d of the file: %w", l.nextOffset, l.size, err)
 		}
+		if write {
+			if err := l.write(batch); err != nil {
+				return err
+			}
+		}
 		l.note(info, int64(len(batch)))
 	}
 	return nil
@@ -120,10 +135,15 @@ func (l *partitionLog) load(size int64) error {
 // cutOff removes whatever is in the file behind the last batch. This is at the
 // start of the broker, when the journal has been carried out.
 func (l *partitionLog) cutOff() error {
-	if l.file == nil {
-		return nil
+	if l.file != nil {
+		return l.file.Truncate(l.size)
 	}
-	return l.file.Truncate(l.size)
+	// There are no messages. There can be a file all the same, if the broker was
+	// stopped before it had written down what the file is for.
+	if err := os.Remove(l.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // note takes a batch that is now at the end of the file into the lists.
@@ -134,26 +154,25 @@ func (l *partitionLog) note(info batchInfo, length int64) {
 	l.nextOffset += info.messages
 }
 
-// readBatchAt reads the batch that starts at the given position in the file
-// and ends at or before the given end. It returns nil if there cannot be a
-// whole batch.
-func readBatchAt(file *os.File, position, end int64) ([]byte, error) {
-	if end-position < batchHeaderSize {
+// readBatch reads the next batch. left is how many bytes there are from here on.
+// It returns nil if those cannot begin with a whole batch.
+func readBatch(batches io.Reader, left int64) ([]byte, error) {
+	if left < batchHeaderSize {
 		return nil, nil
 	}
 	header := make([]byte, batchHeaderSize)
-	if _, err := file.ReadAt(header, position); err != nil {
+	if _, err := io.ReadFull(batches, header); err != nil {
 		return nil, err
 	}
 
 	// Bytes 8-11 of the header say how long the rest of the batch is.
 	length := batchLengthCountsFrom + int64(int32(binary.BigEndian.Uint32(header[8:12])))
-	if length < batchHeaderSize || length > end-position {
+	if length < batchHeaderSize || length > left {
 		return nil, nil
 	}
 
-	batch := make([]byte, length)
-	if _, err := file.ReadAt(batch, position); err != nil {
+	batch := append(make([]byte, 0, length), header...)[:length]
+	if _, err := io.ReadFull(batches, batch[batchHeaderSize:]); err != nil {
 		return nil, err
 	}
 	return batch, nil
@@ -177,11 +196,6 @@ func (l *partitionLog) append(batch []byte, info batchInfo) (int64, error) {
 	if err := l.producers.check(info); err != nil {
 		return 0, err
 	}
-	if l.file == nil {
-		if err := l.makeFile(); err != nil {
-			return 0, err
-		}
-	}
 
 	// Fill in the two fields that only the broker knows. Neither is covered by
 	// the batch's checksum.
@@ -189,25 +203,35 @@ func (l *partitionLog) append(batch []byte, info batchInfo) (int64, error) {
 	binary.BigEndian.PutUint64(batch[0:8], uint64(baseOffset))
 	binary.BigEndian.PutUint32(batch[12:16], 0) // partition leader epoch
 
-	if _, err := l.file.WriteAt(batch, l.size); err != nil {
+	if err := l.write(batch); err != nil {
 		return 0, err
 	}
-	l.unsafe = true
 	l.note(info, int64(len(batch)))
 	return baseOffset, nil
+}
+
+// write puts a batch at the end of the file.
+func (l *partitionLog) write(batch []byte) error {
+	if l.file == nil {
+		if err := l.makeFile(); err != nil {
+			return err
+		}
+	}
+	l.unsafe = true
+	_, err := l.file.WriteAt(batch, l.size)
+	return err
 }
 
 // makeFile makes the file for the first batch, and the folder of the topic if
 // it is not there yet.
 //
-// There can be a file already, from before a restart. As far as the checkpoint
-// knows, this partition has no messages. So everything in that file comes
-// again from the journal, and the file starts empty.
+// There can be a file already, with something in it that nobody looks at: a
+// copy that was given up again, for example (copy.go). It is written over.
 func (l *partitionLog) makeFile() error {
 	if err := os.MkdirAll(filepath.Dir(l.path), 0o755); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(l.path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	file, err := os.OpenFile(l.path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return err
 	}
@@ -347,6 +371,77 @@ func (l *partitionLog) length() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.size
+}
+
+// ---- getting a copy ----
+
+// clone returns another log for the same file. It is for a copy that is on its
+// way (copy.go): the clone gets the new batches, and nobody sees them in this log
+// before the copy is complete.
+//
+// Both can write to the file at the same time. They cannot disagree about what
+// is in it, because it is the same on all brokers.
+func (l *partitionLog) clone() *partitionLog {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	c := newPartitionLog(l.path)
+	c.waitForDisk = l.waitForDisk
+	c.file, c.size, c.nextOffset, c.unsafe = l.file, l.size, l.nextOffset, l.unsafe
+	c.batches = slices.Clip(l.batches) // so the next one goes into a list of its own
+	for id, p := range l.producers {
+		c.producers[id] = &producerState{epoch: p.epoch, batches: slices.Clone(p.batches)}
+	}
+	return c
+}
+
+// salvage takes in what is in the file already. That is from a copy that this
+// broker was getting when it was stopped. The batches have checksums and offsets,
+// so it is easy to see where the good part ends. What comes behind that is
+// written over, and in the end cutOff removes the rest.
+func (l *partitionLog) salvage(closing <-chan struct{}) error {
+	file, err := os.OpenFile(l.path, os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	stat, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	l.file, l.unsafe = file, true // nobody knows whether the disk has it
+	l.takeIn(bufio.NewReaderSize(untilClosed{file, closing}, 256*1024), stat.Size(), false)
+	return nil
+}
+
+// untilClosed reads until the broker is closed.
+type untilClosed struct {
+	io.Reader
+	closing <-chan struct{}
+}
+
+func (r untilClosed) Read(p []byte) (int, error) {
+	if isClosed(r.closing) {
+		return 0, os.ErrClosed
+	}
+	return r.Reader.Read(p)
+}
+
+// become is called when the copy is complete. The log goes on where its clone is
+// now, and the clone is not used any more.
+func (l *partitionLog) become(c *partitionLog) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.file == nil {
+		l.file = c.file
+	} else if l.file != c.file {
+		c.file.Close() // there was no file at first, and then each of them has opened it
+	}
+	l.size, l.nextOffset, l.unsafe = c.size, c.nextOffset, c.unsafe
+	l.batches, l.producers = c.batches, c.producers
 }
 
 // close closes the file.
