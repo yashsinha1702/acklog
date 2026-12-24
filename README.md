@@ -38,17 +38,21 @@ number its batches, so that a batch it has to send twice is stored once.
   the broker was killed in the middle of its work. What a consumer was told
   is done stays done, and what was out at that moment comes again.
 
-**Stage 3, several brokers that keep copies of everything, has begun.** For now
-it is still one broker, but two steps are done:
+**Stage 3, several brokers that keep copies of everything, is under way.**
 
-- Everything that the broker stores goes through one list first, the journal.
-  That list is what the brokers are going to copy from each other. "How
-  messages are stored" explains it.
-- The rules by which they are going to agree on that list are written and
-  tested: who leads, and which changes count. "How several brokers agree"
-  explains them. Nothing uses them yet.
+- Three brokers can keep the same data. One of them leads: it takes what the
+  clients send, and copies it to the others. A client is told "stored" when
+  two of the three have it on their disks.
+- If the leader dies, another broker takes over within a second or two, with
+  everything that a client was told is stored. The old one can come back, and
+  then it follows.
+- What is missing: clients do not find the leader by themselves yet. They have
+  to be told its address, and told again when another broker takes over. That
+  is the next step.
 
-The plan at the end has the other steps.
+"How several brokers agree" explains how it works and how it is tested, "Run
+it" shows how to start three brokers, and the plan at the end has the other
+steps.
 
 It answers seventeen requests:
 
@@ -72,7 +76,7 @@ It answers seventeen requests:
 | `ShareFetch` | 1 | to be handed messages as a member of a share group, and to say what became of the ones it had |
 | `ShareAcknowledge` | 1 | to say what became of its messages without asking for more, and to close its share session |
 
-Real clients, used without changes (checked 23 Dec 2026):
+Real clients, used without changes (checked 24 Dec 2026, with a single broker):
 
 | Client | Version | Topics | Send messages | Read messages | Read as a group | Sent twice, stored once |
 |---|---|---|---|---|---|---|
@@ -96,10 +100,14 @@ yet" below.
 
 Not supported yet. These are refused with an error, not quietly ignored:
 
-- more than one copy of a partition (a replication factor above 1)
-- choosing which broker holds which partition
+- choosing how many copies of a partition there are, and which broker holds
+  them: several brokers each have a copy of everything, and a topic can only be
+  created with the replication factor 1 or with "you choose"
 - topic configs, such as how long messages are kept
 - more than 1000 partitions in one topic
+- passwords and encryption: whoever can reach the port can read and write
+  everything, and can also say that it is another broker (out of the box only
+  programs on the same computer can reach it)
 - transactions, and messages in the formats older than record batches
 - finding the first message written after a point in time
 - consumers that keep their place in a group across restarts (static
@@ -145,9 +153,14 @@ Where it behaves differently from Kafka:
 - A client that asks what it is allowed to do with a topic or with the
   cluster is told "not reported". The broker has no such rules. Kafka without
   such rules answers with every operation there is.
+- One broker leads for everything. In Kafka every partition has a leader of its
+  own, so the brokers share the work. Here the others only keep copies, and
+  three brokers are not faster than one.
+- With several brokers a batch can have a megabyte, which is Kafka's limit too,
+  unless it is set up otherwise. A single broker takes 16 megabytes.
 - The leader epoch of a partition, a count of how often its leader changed,
-  is always given as -1, "not known". With one broker the leader never
-  changes, and clients skip the checks they build on that count.
+  is always given as -1, "not known". Clients then skip the checks they build
+  on that count.
 - A `Metadata` request can name a topic in a way that makes no sense: by ID
   in a version that may not use IDs yet, or by neither name nor ID. Kafka
   refuses the whole request. Here that topic gets the error and the other
@@ -216,7 +229,9 @@ a batch for orders 1 ----+--> the journal --> the disk has it --> carried out,
 ```
 
 1. A change is written at the end of the journal, which is a file.
-2. The broker waits until the disk has it (`fsync`). From then on it counts.
+2. The broker waits until the disk has it (`fsync`). From then on it counts. If
+   there are several brokers, it counts when most of them have it on their
+   disks.
 3. The change is carried out. A batch gets its offset and goes into the file
    of its partition, a topic goes into the list of topics, and so on. Then
    the client gets its answer.
@@ -231,8 +246,8 @@ the file of its partition. What is gained by it:
 - **Everything fits together after a crash.** It is all in one order. So there
   is no committed offset for a message that is gone, and no share group that
   remembers one.
-- **It is what several brokers can share.** Brokers that carry out the same
-  list end up with the same data.
+- **It is what several brokers share.** Brokers that carry out the same list
+  end up with the same data.
 
 Databases work this way too; they call it a *write-ahead log*. So do the
 replicated queues of RabbitMQ.
@@ -243,6 +258,7 @@ On disk it looks like this:
 data/
   ~checkpoint
   ~journal-00000000000000184467
+  ~vote
   orders-U0y8XYjNSeSI0zgHnZabaA/
     0.log
     1.log
@@ -255,6 +271,10 @@ writes its offset into the header. The messages inside are never unpacked, so
 compressed batches are stored compressed. This is the same format that Kafka
 uses in its own log files.
 
+`~vote` says whose folder this is, and whom the broker voted for ("How several
+brokers agree"). A folder from an older version of acklog has no such file. This
+version cannot read it, and says so.
+
 ### Keeping the journal short
 
 A list that only grows would fill the disk one day. So when the journal has
@@ -263,8 +283,9 @@ become long (64 MB, or whatever `-journal-size` says), the broker makes a
 far: the topics, the committed offsets, what the share groups have done, and
 how long the file of each partition is. The changes up to there are not needed
 any more. The journal goes on in a new file, and once the disk has the
-checkpoint and all the messages it speaks for, the old file is deleted. Clients
-do not wait for any of that.
+checkpoint and all the messages it speaks for, the old file is deleted. If there
+are other brokers, the last old file stays, for one that is a little behind.
+Clients do not wait for any of that.
 
 ### Starting again
 
@@ -276,10 +297,11 @@ the journal, and are written over it.
 
 What the broker promises:
 
-- **A change it confirmed is on disk.** By default it waits for the disk before
-  it answers. Start it with `-fsync=false` to skip the wait: faster, but a
-  power cut can lose the last changes. What is left still fits together: it is
-  how things were at one moment, a little earlier.
+- **A change it confirmed is on disk**, or on most of the disks if there are
+  several brokers. By default a broker waits for the disk before it answers.
+  Start it with `-fsync=false` to skip the wait: faster, but a power cut can
+  lose the last changes. What is left still fits together: it is how things
+  were at one moment, a little earlier.
 - **A consumer is only shown messages that are on disk.** So it never reads a
   message that a power cut then takes away.
 - **A crash cannot leave half of anything behind.** If the journal ends with a
@@ -295,11 +317,11 @@ What the broker promises:
   get an error for every change until the broker is started again. What was
   stored before can still be read.
 
-`compat/power_cut.py` checks these promises from the outside. It records every
-system call of a broker while real clients work with it. Then it plays "the
-power is cut right now" at many moments: it works out what the disk may look
-like, starts a broker on that, and checks that everything that a client was
-told is there.
+`compat/power_cut.py` checks these promises from the outside, for a single
+broker. It records every system call while real clients work with it. Then it
+plays "the power is cut right now" at many moments: it works out what the disk
+may look like, starts a broker on that, and checks that everything that a client
+was told is there.
 
 ### Topic IDs
 
@@ -644,12 +666,25 @@ know how things stand, only the last one about a partition counts.
 
 ## How several brokers agree
 
-Nothing uses this yet. The next step of the plan is to let three brokers work
-together, and `raft.go` has the rules for that. The rules are called
-[Raft](https://raft.github.io).
+All brokers keep a copy of the same journal. One of them leads, and the clients
+talk to that one:
 
-All brokers keep a copy of the same journal. The rules say who may add
-something to it, and from when on a change counts:
+```
+client            broker 1 (leads)         broker 2          broker 3
+  | -- a batch ----> |                        |                 |
+  |                  | -- "change 17: ..." -> |                 |
+  |                  | -- "change 17: ..." ---+---------------> |
+  |            (writes it down)        (writes it down)  (writes it down)
+  |                  | <-- "I have 17" ------ |                 |
+  | <-- "stored" --- |                        |                 |   two of three have it
+  |                  | <----------------------+-- "I have 17" - |
+  |                  | -- "17 counts" ------> |                 |
+  |                  | -- "17 counts" --------+---------------> |   they carry it out, too
+```
+
+The rules for this are called [Raft](https://raft.github.io), and they are in
+`raft.go`. They say who may add something to the journal, and from when on a
+change counts:
 
 - **One broker leads.** Only the leader adds changes to the journal, and it
   sends them to the others. To lead, a broker needs the votes of most of the
@@ -660,10 +695,13 @@ something to it, and from when on a change counts:
   leads next needs the vote of at least one broker that has it, and a broker
   only votes for someone whose journal is at least as good as its own.
 - **If the leader dies, another broker takes over.** The leader gives a sign of
-  life at every tick of the clock. A broker that has not heard from it for 10
-  to 19 ticks wants to lead itself; how many it is depends on chance, so that
-  not all of them want to lead at once. A tick is meant to be a tenth of a
-  second.
+  life every tenth of a second. A broker that has not heard from it for one to
+  two seconds wants to lead itself. How long it waits depends on chance, so
+  that not all of them want to lead at once.
+- **The others are brought in line.** A broker that was away may have missed
+  changes, or have some that never counted. The leader finds out from its
+  answers where the two journals go separate ways, and sends it everything from
+  there on.
 
 Two more rules are not in the short version of Raft. Kafka has both of them,
 too:
@@ -672,7 +710,7 @@ too:
   they would vote for it. They say no as long as they hear from a leader. (In
   Kafka this is KIP-996, "Pre-Vote".)
 - **Stop when you are alone.** A leader that has not heard from most of the
-  brokers for 10 ticks stops leading. Nothing that it adds could count, and
+  brokers for a second stops leading. Nothing that it adds could count, and
   its clients had better look for the new leader.
 
 It is worth having both. A connection can break in one direction only: broker 1
@@ -683,6 +721,40 @@ changes have to count. Without the first rule that fails in 15 of the 37: there
 is no leader, or it changes again and again. Without the second one there is a
 leader in 42 of the 64 that goes on for ever, and nothing that it adds counts.
 With both rules, all 64 are fine.
+
+### When something breaks
+
+| What happens | What comes of it |
+|---|---|
+| A broker dies that does not lead | Clients notice nothing. When it is back, it gets what it has missed. |
+| The leader dies | One to two seconds later another broker leads. Everything that a client was told is stored is there. |
+| The leader is cut off from the others | After a second it stops leading. Whoever still waits for an answer from it is told that it does not lead any more. Nobody can say yet whether that message is stored, so the client has to send it again, to the new leader. |
+| Two of three are gone | Nothing new can be stored until one of them is back. What is there can still be read. |
+| The power goes out, for one broker or for all | Every broker goes on with what its disk has. That is everything that it has promised to the others, so nothing is missing that counts. |
+| The disk of a broker fails | It stores nothing more, and says nothing more to the others. To them it looks as if it had died. |
+
+The brokers talk to each other on the port that the clients use. Each of them
+opens one connection to every other one, says who it is, and then only sends.
+What the other one has to say comes on the connection that the other one has
+opened. The top of `broker_messages.go` has the format. It does not matter much
+if a message gets lost: a tenth of a second later there is a new one.
+
+What is not there yet, and what to look out for:
+
+- **Clients do not find the leader by themselves.** That is the next step. The
+  other brokers let clients read, and refuse whatever would have to be stored.
+- **A broker that was away for too long cannot catch up.** The others keep the
+  journal back to the checkpoint before the last one, on the disk and in memory.
+  That is 64 MB of changes or more (`-journal-size`). A broker that needs
+  something older gets nothing new any more, and the leader says so in its log.
+- **A broker must not come back with an empty folder.** It would have forgotten
+  what it has promised to the others, and could help somebody to lead who does
+  not have everything that counts.
+- **The number of brokers is fixed.** Every folder remembers whose it is, and
+  how many brokers there are. So the folder of a single broker cannot become
+  one of three.
+- **Without waiting for the disk (`-fsync=false`)** a broker that is killed
+  still loses nothing, but one whose power goes out can forget a promise.
 
 ### How this is tested
 
@@ -696,29 +768,56 @@ make up, and let everything go wrong there:
    that still gets lost (figure 8).
 2. **Random games.** Messages get lost, come late, twice or in another order,
    connections break in one direction or in both, clocks run at different
-   speeds, and brokers are killed between any two steps of their work. After
-   every step the test checks that there are not two leaders in a term, that no
-   change is lost that counts, and so on. Every run of the tests plays 1,000
-   games. A game that goes wrong can be played again by its number.
+   speeds, brokers forget the changes that are in a checkpoint, and they are
+   killed between any two steps of their work. After every step the test checks
+   that there are not two leaders in a term, that no change is lost that counts,
+   and so on. Every run of the tests plays 1,000 games. A game that goes wrong
+   can be played again by its number.
 3. **Every situation.** Until there have been three elections, three brokers can
    get into 83,191 different situations. (If two situations differ only in the
    numbers of the brokers, for example, they count as one.) The test visits all
    of them, and checks each. Up to the fourth election there are 1,709,745, and
-   that takes about two minutes.
+   that takes about two minutes. If brokers make checkpoints as well, there are
+   614,879 up to the third.
 4. **Every repair.** A leader has to bring the journals of the others in line
    with its own, and it only knows about them what their answers say, which can
-   be out of date. This test goes through all pairs of short journals, and
-   through everything that a leader could think about the other one: 7,664
-   repairs.
+   be out of date. This test goes through all pairs of short journals, through
+   everything that a leader could think about the other one, and through
+   everything that the two may have forgotten: 34,600 repairs.
 
 Would the third one notice a mistake? To find out, I took out the rule that
 figure 8 is about, which is half a line of code. The test found the trap on its
 own, and printed the shortest way into it: 16 steps, with four elections, and
 with a broker killed at just the wrong moment three times.
 
-What all this does not say: whether real networks and disks behave like the
-ones in the tests, and how long an election takes on real computers. That comes
-with the next steps.
+The rest does have a network, a disk and a clock (`journal.go`,
+`journal_files.go`, `vote.go`, `cluster.go`):
+
+5. **Round by round.** The journal works in rounds. Here the test does one after
+   another by hand, and looks at the order of everything that the broker does:
+   first the disk has it, then the others are told.
+6. **Several brokers in one program.** They talk over real connections. The
+   test cuts some of them off, loses one in five messages, stops brokers and
+   starts them again, and lets a disk fail.
+7. **Brokers that are killed.** Three brokers run as programs of their own.
+   While clients send messages to them, they are killed, and frozen for a
+   while, so that an old leader wakes up when there is a new one. The power goes
+   out, for one of them or for all at the same moment: whatever a disk had not
+   confirmed by then is gone, or it is garbage. In the end all three need to
+   have the same messages, and every message that a client was told is stored
+   has to be there, once, where the client was told. No reader may ever have
+   seen anything else in its place. Every run of the tests does that for six
+   seconds. In a run of nine minutes the leader changed 513 times, and 162,564
+   messages were stored. None got lost, and none was there twice.
+
+Would these notice a mistake? I broke the code of the last step on purpose, in
+178 places, one at a time. 43 of them went unnoticed at first. Now there are
+tests for those, or the code turned out not to be needed and is gone. (One is
+left that makes no difference.)
+
+What all this does not say: how it goes on three computers. In all of these
+tests the brokers were on one, so the network between them was as good as the
+test let it be.
 
 ## How fast it is
 
@@ -835,8 +934,8 @@ one that takes 50 at a time 180 times. Kafka would lock the whole batch for
 the first consumer that asks. That is fast, and it is 18 or 180 times what
 the consumer asked for.
 
-What these numbers leave out: a client on another machine, several share
-consumers at once with a real client, and a comparison with Kafka itself.
+What these numbers leave out: a client or a broker on another machine, several
+share consumers at once with a real client, and a comparison with Kafka itself.
 
 ## Run it
 
@@ -848,7 +947,36 @@ go test ./...      # run the tests
 go test -run NONE -bench . -benchtime 2s     # run the benchmarks (about a minute)
 go test -run TestRaftGames . -raft-games 100000              # play more random games (about four minutes)
 go test -run TestRaftInEverySituation -v . -raft-terms 4     # visit more situations (about two minutes)
+go test -run TestRaftInEverySituation -v . -raft-terms 3 -raft-checkpoints     # with checkpoints (about a minute)
+go test -run TestBrokersThatAreKilled -v . -kill-time 5m     # kill three brokers again and again, for five minutes
 ```
+
+### Three brokers
+
+Each one needs a terminal, and all of them get the same list. `-id` says which
+one in the list a broker is:
+
+```
+go build -o acklog .
+./acklog -brokers localhost:9092,localhost:9093,localhost:9094 -id 1     # first terminal
+./acklog -brokers localhost:9092,localhost:9093,localhost:9094 -id 2     # second terminal
+./acklog -brokers localhost:9092,localhost:9093,localhost:9094 -id 3     # third terminal
+```
+
+Their data goes into the folders `data1`, `data2` and `data3`. After a second or
+two each of them says who leads, for example `broker 2 leads (term 1)`. For now
+clients have to talk to that one, so here it is the second address in the list:
+
+```
+node compat/send.mjs orders "is anybody there?" localhost:9093
+python compat/watch.py orders localhost:9093
+```
+
+Now stop the leader, and the other two choose a new one. Watch the topic there,
+and the message is still there. (`send.mjs` and `watch.py` need what is installed
+below.)
+
+### Real clients
 
 To try it with real clients, keep the broker running and use a second
 terminal.
@@ -943,8 +1071,8 @@ it.
 
 | File | What it does |
 |---|---|
-| `main.go` | reads the flags (`-addr`, `-advertise`, `-data`, `-fsync`, `-group-delay`, `-journal-size`, `-lock-time`) and starts the server |
-| `server.go` | accepts connections, reads one request at a time, sends the response, and says when a connection has ended |
+| `main.go` | reads the flags (`-addr`, `-advertise`, `-brokers`, `-data`, `-fsync`, `-group-delay`, `-id`, `-journal-size`, `-lock-time`) and starts the server |
+| `server.go` | accepts connections, reads one request at a time, sends the response, says when a connection has ended, and takes in what other brokers have to say |
 | `wire.go` | turns bytes into numbers and strings, and back, in both of Kafka's formats, the old one and the newer "flexible" one |
 | `api_versions.go` | the `ApiVersions` request and its response |
 | `metadata.go` | the `Metadata` request: which brokers and topics exist, and the topics' IDs |
@@ -962,14 +1090,18 @@ it.
 | `share_requests.go` | what `ShareFetch` and `ShareAcknowledge` have in common: the partitions a request names, the acknowledgements it carries, and how those are taken in |
 | `share_sessions.go` | the share sessions, which remember a member's partitions and end with its connection, and the store that locks messages for members |
 | `share_partitions.go` | what a share group knows about one partition: which messages are free, locked or done, and how often each was handed out |
-| `share_journal.go` | what goes into the journal about share groups, and how a share group carries on after a restart |
+| `share_journal.go` | what goes into the journal about share groups, and how a share group carries on after a restart or with another leader |
 | `offset_commit.go`, `offset_fetch.go` | the requests that store and read back how far a group has read |
 | `offsets.go` | the committed offsets of consumer groups |
-| `journal.go` | the list that every change goes through: writing changes down, sharing the wait for the disk, carrying them out in order, and reading them back at startup |
+| `journal.go` | the list that every change goes through. It works in rounds: send the changes to the other brokers, write them down, share the wait for the disk, and carry out in order what counts |
+| `journal_files.go` | the journal on the disk: writing changes, reading them back at startup, and going on in a new file |
+| `vote.go` | the small file with a broker's vote. It also says whose folder this is |
 | `storage.go` | everything that is stored, held together: the kinds of changes, and how it all comes back at startup |
 | `checkpoint.go` | how everything stands after a certain change, so that the journal does not grow for ever |
 | `files.go` | replacing a file in one go, and making sure that the disk has a file or a folder |
-| `raft.go` | the rules by which several brokers are going to agree on one journal: who leads, and which changes count (nothing uses it yet) |
+| `raft.go` | the rules by which several brokers agree on one journal: who leads, and which changes count |
+| `cluster.go` | the list of brokers, and the way to each of the others |
+| `broker_messages.go` | what the brokers say to each other, as bytes |
 | `signal.go` | a way to wake up everyone who is waiting: consumers waiting for messages, group members waiting for a rebalance, share consumers waiting for a message to come free |
 | `topics.go` | the topics the broker keeps, adding batches to their partitions, and the rules for topic names |
 | `topic_id.go` | the permanent ID of a topic: making one up, and writing it as text |
@@ -981,6 +1113,7 @@ it.
 | `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
 | `raft_test.go`, `raft_game_test.go`, `raft_every_test.go` | the tests for `raft.go`: a small story for every rule, random games, and every situation that three brokers can get into |
+| `journal_round_test.go`, `cluster_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, and brokers that are killed |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
 | `compat/` | scripts that run real clients against the broker |
 
@@ -1038,7 +1171,7 @@ from the same journal:
 - [x] one journal on one broker, which every change goes through
 - [x] the rules of Raft on their own, without network, disk or clock: who
       leads, and which changes count
-- [ ] three brokers that choose a leader and copy the journal
+- [x] three brokers that choose a leader and copy the journal
 - [ ] clients find the leader, and carry on when it is killed
 - [ ] a broker that was away, or that has lost its disk, catches up
 - [ ] trying to break it: killed brokers, cut networks, slow disks, and how
