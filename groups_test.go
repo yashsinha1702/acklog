@@ -14,17 +14,19 @@ import (
 // All the tests here use one group, "billing".
 type testGroups struct {
 	*groupStore
-	t     *testing.T
-	clock time.Time
+	t       *testing.T
+	clock   time.Time
+	journal *journal // it says whether the broker leads, and does nothing else
 }
 
 func newTestGroups(t *testing.T) *testGroups {
-	tg := &testGroups{t: t, clock: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	tg := &testGroups{t: t, clock: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), journal: newJournal(nil, &voteFile{})}
+	tg.journal.setLeading(1)
 	closing := make(chan struct{})
 	t.Cleanup(func() { close(closing) }) // ends the requests that are still waiting when the test is over
 	// Consumer groups do not look up topics, so the store is given none.
 	noTopics := func(string) (*topic, bool) { return nil, false }
-	tg.groupStore = newGroupStore(closing, noTopics)
+	tg.groupStore = newGroupStore(closing, noTopics, tg.journal.leads)
 	tg.groupStore.now = func() time.Time { return tg.clock }
 	members := 0
 	tg.groupStore.newMemberID = func(string) string {
@@ -884,5 +886,73 @@ func TestClosingTheServerEndsTheWaiting(t *testing.T) {
 
 	if answer := tg.answerTo(waiting); answer.errorCode != -1 {
 		t.Errorf("the waiting request was answered with %+v, want it to end with an error", answer)
+	}
+}
+
+// ---- several brokers ----
+
+// Only the leader looks after groups. A broker that does not lead any more says
+// so to everyone. When it leads again, it does not know the members from the
+// first time: they have been with another broker in between.
+func TestGroupsAreWithTheLeader(t *testing.T) {
+	tg := newTestGroups(t)
+	ids := tg.stableGroup(2)
+	tg.getID() // and somebody has only got an ID
+
+	tg.journal.setLeading(0)
+	for what, code := range map[string]int16{
+		"JoinGroup of a new member": tg.answerTo(tg.joinLater(joinRequestFor(""))).errorCode,
+		"JoinGroup of a member":     tg.answerTo(tg.joinLater(joinRequestFor(ids[1]))).errorCode,
+		"SyncGroup":                 tg.syncAnswer(tg.syncLater(ids[1], 1)).errorCode,
+		"Heartbeat":                 tg.heartbeat("billing", ids[0], 1),
+		"LeaveGroup":                tg.leave("billing", ids[1]),
+		"a commit of a member":      tg.mayCommit("billing", ids[0], 1),
+		"a commit of a stranger":    tg.mayCommit("shipping", "", -1),
+	} {
+		if code != errorNotCoordinator {
+			t.Errorf("%s on a broker that does not lead: error code %d, want %d", what, code, errorNotCoordinator)
+		}
+	}
+	tg.advance(time.Hour)
+
+	tg.journal.setLeading(5)
+	tg.expectGroup(groupEmpty, 0, 0)
+	if code := tg.heartbeat("billing", ids[0], 1); code != errorUnknownMemberID {
+		t.Errorf("a member from the first time sends a heartbeat: error code %d, want %d", code, errorUnknownMemberID)
+	}
+	if code := tg.mayCommit("billing", ids[0], 1); code != errorIllegalGeneration {
+		t.Errorf("a member from the first time commits: error code %d, want %d", code, errorIllegalGeneration)
+	}
+	id := tg.getID()
+	if answer := tg.answerTo(tg.joinLater(joinRequestFor(id))); answer.errorCode != errorNone || answer.generation != 1 || len(answer.members) != 1 {
+		t.Errorf("the first new member got %+v, want generation 1 with nobody else in it", answer)
+	}
+}
+
+// Members whose requests are held back are told as soon as the broker does not
+// lead any more. It makes no difference if it leads again by then.
+func TestWaitingMembersHearThatTheBrokerDoesNotLead(t *testing.T) {
+	for _, next := range []int64{0, 3} {
+		tg := newTestGroups(t)
+		ids := tg.stableGroup(2)
+		join := tg.joinLater(joinRequestFor(ids[0])) // the leader of the group wants a rebalance, and the other one has not heard of it yet
+		tg.waitUntilHeld(1)
+		tg.journal.setLeading(next)
+		if answer := tg.answerTo(join); answer.errorCode != errorNotCoordinator || answer.memberID != ids[0] {
+			t.Errorf("then in term %d: the JoinGroup request got %+v, want error code %d", next, answer, errorNotCoordinator)
+		}
+
+		tg = newTestGroups(t)
+		first, second := tg.getID(), tg.getID()
+		firstJoin := tg.joinLater(joinRequestFor(first))
+		tg.waitUntilHeld(1)
+		tg.answerTo(tg.joinLater(joinRequestFor(second)))
+		tg.answerTo(firstJoin)
+		sync := tg.syncLater(second, 1) // it waits for the shares, which the first one has to send
+		tg.waitUntilHeld(1)
+		tg.journal.setLeading(next)
+		if got := tg.syncAnswer(sync); got.errorCode != errorNotCoordinator {
+			t.Errorf("then in term %d: the SyncGroup request got error code %d, want %d", next, got.errorCode, errorNotCoordinator)
+		}
 	}
 }

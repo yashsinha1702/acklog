@@ -33,6 +33,10 @@ import (
 // memory only. After a restart the consumers find that the broker has
 // forgotten them, and they join again. What they had read is not forgotten:
 // committed offsets are stored on disk, see offsets.go.
+//
+// With several brokers, the one that leads looks after all groups. When
+// another one begins to lead, that is like a restart: it knows nobody, and the
+// consumers join again there.
 
 // A group is in one of four states. The names in brackets are Kafka's.
 type groupState int
@@ -53,6 +57,9 @@ type groupStore struct {
 	closing <-chan struct{}  // closed when the server stops, to end any waiting
 	now     func() time.Time // the clock; tests replace it
 
+	// leads tells in which term this broker leads, see journal.leads.
+	leads func() (term int64, changed <-chan struct{})
+
 	// How long a group that was empty waits for more consumers before its
 	// first rebalance is decided. See startRebalance.
 	firstRebalanceDelay time.Duration
@@ -67,6 +74,7 @@ type groupStore struct {
 	// One mutex guards every group. What happens under it is quick: all the
 	// waiting is done with the mutex released.
 	mu          sync.Mutex
+	term        int64 // the term that the groups below are from, see isInCharge
 	groups      map[string]*group
 	shareGroups map[string]*shareGroup // only the share groups that have members
 }
@@ -126,10 +134,11 @@ type memberProtocol struct {
 	metadata []byte
 }
 
-func newGroupStore(closing <-chan struct{}, findTopic func(name string) (*topic, bool)) *groupStore {
+func newGroupStore(closing <-chan struct{}, findTopic func(name string) (*topic, bool), leads func() (int64, <-chan struct{})) *groupStore {
 	return &groupStore{
 		closing:     closing,
 		now:         time.Now,
+		leads:       leads,
 		newMemberID: randomMemberID,
 		findTopic:   findTopic,
 		groups:      make(map[string]*group),
@@ -146,6 +155,24 @@ func randomMemberID(clientID string) string {
 	var random [16]byte
 	rand.Read(random[:])
 	return fmt.Sprintf("%s-%x-%x-%x-%x-%x", clientID, random[0:4], random[4:6], random[6:8], random[8:10], random[10:16])
+}
+
+// isInCharge says whether this broker looks after the groups now, which is what
+// the leader does. The channel is closed as soon as it does not any more.
+//
+// If this broker has led before, others may have looked after the groups in
+// the meantime. What it still knows from back then is out of date, and is
+// forgotten.
+//
+// The caller holds the mutex.
+func (s *groupStore) isInCharge() (inCharge bool, over <-chan struct{}) {
+	term, over := s.leads()
+	if term != s.term {
+		s.term = term
+		s.groups = make(map[string]*group)
+		s.shareGroups = make(map[string]*shareGroup)
+	}
+	return term != 0, over
 }
 
 // run removes members that have gone quiet and ends rebalances that have
@@ -212,6 +239,10 @@ func (s *groupStore) join(req joinRequest) (joinAnswer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	inCharge, over := s.isInCharge()
+	if !inCharge {
+		return refuse(errorNotCoordinator)
+	}
 	if s.shareGroups[req.group] != nil {
 		// The name is in use by a share group. A group is one or the other:
 		// the two kinds of members could not work together.
@@ -308,18 +339,22 @@ func (s *groupStore) join(req joinRequest) (joinAnswer, error) {
 		s.mu.Unlock()
 		select {
 		case <-changed:
+		case <-over:
 		case <-s.closing:
 		}
 		s.mu.Lock()
 		if isClosed(s.closing) {
 			return joinAnswer{}, errors.New("the server is closing")
 		}
+		if isClosed(over) {
+			return refuse(errorNotCoordinator) // the group is another broker's business now
+		}
 	}
 }
 
-func isClosed(closing <-chan struct{}) bool {
+func isClosed(channel <-chan struct{}) bool {
 	select {
-	case <-closing:
+	case <-channel:
 		return true
 	default:
 		return false
@@ -545,6 +580,7 @@ func (s *groupStore) sync(groupName, memberID string, generation int32, assignme
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	_, over := s.isInCharge()
 	g, m, errorCode := s.find(groupName, memberID, generation)
 	if errorCode != errorNone {
 		return nil, errorCode, nil
@@ -583,11 +619,15 @@ func (s *groupStore) sync(groupName, memberID string, generation int32, assignme
 		s.mu.Unlock()
 		select {
 		case <-changed:
+		case <-over:
 		case <-s.closing:
 		}
 		s.mu.Lock()
 		if isClosed(s.closing) {
 			return nil, errorNone, errors.New("the server is closing")
+		}
+		if isClosed(over) {
+			return nil, errorNotCoordinator, nil // the group is another broker's business now
 		}
 	}
 }
@@ -595,6 +635,9 @@ func (s *groupStore) sync(groupName, memberID string, generation int32, assignme
 // find looks up a member that says it belongs to a generation of a group. The
 // caller holds the mutex.
 func (s *groupStore) find(groupName, memberID string, generation int32) (*group, *member, int16) {
+	if inCharge, _ := s.isInCharge(); !inCharge {
+		return nil, nil, errorNotCoordinator
+	}
 	g := s.groups[groupName]
 	if g == nil {
 		return nil, nil, errorUnknownMemberID
@@ -636,6 +679,9 @@ func (s *groupStore) leave(groupName, memberID string) int16 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if inCharge, _ := s.isInCharge(); !inCharge {
+		return errorNotCoordinator
+	}
 	g := s.groups[groupName]
 	if g == nil {
 		return errorUnknownMemberID
@@ -665,6 +711,9 @@ func (s *groupStore) mayCommit(groupName, memberID string, generation int32) int
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if inCharge, _ := s.isInCharge(); !inCharge {
+		return errorNotCoordinator
+	}
 	if s.shareGroups[groupName] != nil {
 		// The name is in use by a share group, and a share group does not
 		// keep its place with committed offsets.
@@ -709,6 +758,9 @@ func (s *groupStore) tick() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if inCharge, _ := s.isInCharge(); !inCharge {
+		return // and there are no groups
+	}
 	now := s.now()
 	for _, g := range s.groups {
 		for id, keepUntil := range g.promised {

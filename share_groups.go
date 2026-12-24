@@ -50,7 +50,7 @@ import (
 //
 // The members are kept in memory only, like those of a consumer group. After
 // a restart the broker has forgotten them, tells them so, and they join
-// again.
+// again. It is the same when another broker begins to lead.
 
 // Two epochs that a member can send have a meaning of their own.
 const (
@@ -138,6 +138,9 @@ func (s *groupStore) shareHeartbeat(req shareHeartbeat) shareHeartbeatAnswer {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if inCharge, _ := s.isInCharge(); !inCharge {
+		return shareRefusal(errorNotCoordinator, "this broker does not lead, and only the one that does looks after groups")
+	}
 	if req.epoch == leaveEpoch {
 		return s.shareLeave(req)
 	}
@@ -150,10 +153,10 @@ func (s *groupStore) shareHeartbeat(req shareHeartbeat) shareHeartbeatAnswer {
 
 	switch {
 	case m == nil && req.epoch != joinEpoch:
-		// The consumer thinks it is a member, and we do not know it. Either
-		// it was silent for too long and has been removed, or the broker was
-		// restarted and has forgotten everyone. This error makes it join
-		// again.
+		// The consumer thinks it is a member, and we do not know it. It was
+		// silent for too long and has been removed, or the broker was
+		// restarted and has forgotten everyone, or another broker has led
+		// until now. This error makes it join again.
 		//
 		// When the whole group is unknown, Kafka answers "there is no such
 		// group", and clients give up for good when they hear that. Kafka

@@ -572,3 +572,24 @@ func TestAConsumerThatIsHalfwayInKeepsShareConsumersOut(t *testing.T) {
 
 	expectRefusal(t, "a share consumer", answer, errorGroupIDNotFound)
 }
+
+// ---- several brokers ----
+
+// Only the leader looks after share groups, like after any other group.
+func TestShareGroupsAreWithTheLeader(t *testing.T) {
+	sg := newTestShareGroups(t)
+	orders := sg.addTopic("orders", 2)
+	expectBeat(t, "joining", sg.joinShare("ana", "orders"), 1, allOf(orders))
+
+	sg.journal.setLeading(0)
+	expectRefusal(t, "a member of a broker that does not lead any more", sg.beat("ana", 1), errorNotCoordinator)
+	expectRefusal(t, "a new member", sg.joinShare("bo", "orders"), errorNotCoordinator)
+	expectRefusal(t, "a member that leaves", sg.leaveShare("ana"), errorNotCoordinator)
+
+	sg.journal.setLeading(5)
+	expectRefusal(t, "a member from the first time", sg.beat("ana", 1), errorUnknownMemberID)
+	if members := sg.members(); members != 0 {
+		t.Errorf("the broker leads again, and the group has %d members, want none", members)
+	}
+	expectBeat(t, "joining again", sg.joinShare("ana", "orders"), 1, allOf(orders))
+}

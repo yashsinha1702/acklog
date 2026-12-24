@@ -69,7 +69,7 @@ func newServer(st *storage, all *cluster) *Server {
 		offsets:      st.offsets,
 		shares:       st.shares,
 		producerIDs:  st.producerIDs,
-		groups:       newGroupStore(closing, st.topics.get),
+		groups:       newGroupStore(closing, st.topics.get, st.journal.leads),
 		cluster:      all,
 		newMessages:  newSignal(),
 		maxFetchWait: time.Minute,
