@@ -132,6 +132,10 @@ func (s *Server) addBatch(acks int16, topicName string, partition int32, batch [
 		return nil, errorUnknownTopicOrPartition
 	}
 
+	if len(batch) > s.cluster.maxBatch() {
+		return nil, errorMessageTooLarge
+	}
+
 	_, err := checkBatch(batch)
 	if err == errOldBatchFormat {
 		return nil, errorUnsupportedForMessageFormat

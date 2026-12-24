@@ -429,6 +429,50 @@ func TestALossyNetworkBetweenBrokers(t *testing.T) {
 	c.expectCopies(c.waitForLeader())
 }
 
+// The longest batch that is allowed gets through to the other brokers, and one
+// that is a byte longer is refused right away.
+func TestTheLongestBatchThereIs(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	batchOf := func(size int) (batch []byte) {
+		for value := size; batch == nil || len(batch) > size; value-- {
+			batch = makeBatch(strings.Repeat("x", value))
+		}
+		return batch
+	}
+	for size, want := range map[int]int16{maxCopiedBatch: errorNone, maxCopiedBatch + 1: errorMessageTooLarge} {
+		batch := batchOf(size)
+		if len(batch) != size {
+			t.Fatalf("the batch has %d bytes, want %d", len(batch), size)
+		}
+		if got := produceOne(t, c.server(leader), 7, produceRequest(7, 1, "orders", 0, batch)); got.errorCode != want {
+			t.Errorf("a batch with %d bytes: error %d, want %d", size, got.errorCode, want)
+		}
+	}
+	c.expectCopies(leader)
+
+	// A single broker has nobody to send it to, so it can be longer.
+	single := newTestServer(t)
+	mustCreate(t, single.topics, "orders", 1)
+	if got := produceOne(t, single, 7, produceRequest(7, 1, "orders", 0, batchOf(5*maxCopiedBatch))); got.errorCode != errorNone {
+		t.Errorf("a single broker refuses a long batch with error %d", got.errorCode)
+	}
+
+	// The same for any other change. This one is much longer than the request
+	// that it comes from, because it has the name of the topic many times.
+	name := strings.Repeat("n", maxTopicNameLength)
+	mustCreate(t, c.storage(leader).topics, name, 1)
+	var commits []offsetCommit
+	for range 5000 {
+		commits = append(commits, offsetCommit{topic: name})
+	}
+	if err := c.storage(leader).offsets.commit("g", commits); err != errChangeTooLong {
+		t.Errorf("a change with more than a megabyte: got error %v, want %q", err, errChangeTooLong)
+	}
+	c.expectCopies(leader)
+}
+
 // ---- a broker that does not lead ----
 
 // It refuses everything that would change something, and says so with the error

@@ -9,6 +9,7 @@ const (
 	errorCorruptMessage              int16 = 2  // a batch of messages is damaged or malformed
 	errorUnknownTopicOrPartition     int16 = 3  // the topic does not exist
 	errorNotLeader                   int16 = 6  // another broker leads this partition
+	errorMessageTooLarge             int16 = 10 // the batch is longer than the broker allows
 	errorOffsetMetadataTooLarge      int16 = 12 // the note attached to a committed offset is too long
 	errorNotCoordinator              int16 = 16 // another broker looks after this group
 	errorInvalidTopic                int16 = 17 // the topic name is not allowed
