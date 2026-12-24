@@ -17,11 +17,13 @@ var (
 // Random games. Clients add changes, and everything that can go wrong does:
 // messages get lost, come late, twice or in another order, connections break in
 // one direction or in both, clocks run at different speeds, and brokers are
-// killed between any two steps of their work.
+// killed between any two steps of their work. Now and then a broker makes a
+// checkpoint, and forgets old changes.
 //
 // The cluster checks after every step that Raft keeps its promises. When a game
 // is over, everything is repaired. Then the brokers have to find one leader,
-// have the same journal, and take new changes.
+// have the same journal, and take new changes. Only a broker that is too far
+// behind may be left out.
 //
 // If a game goes wrong, it can be played again:
 //
@@ -36,14 +38,20 @@ func TestRaftGames(t *testing.T) {
 	}
 	for _, what := range slices.Sorted(maps.Keys(totals)) {
 		t.Logf("%-50s %9d", what, totals[what])
-		if *raftGames >= 1000 && totals[what] < int(*raftGames) {
+		enough := int(*raftGames)
+		if what == tooFarBehind {
+			enough /= 10 // this can only happen once in a game
+		}
+		if *raftGames >= 1000 && totals[what] < enough {
 			t.Errorf("%q came up only %d times in %d games", what, totals[what], *raftGames)
 		}
 	}
 }
 
+const tooFarBehind = "broker too far behind in the end"
+
 type raftGame struct {
-	*cluster
+	*pretendCluster
 	seed   int64
 	dice   *rand.Rand
 	late   []message // copies of old messages, which are going to turn up again
@@ -63,13 +71,13 @@ func newRaftGame(t testing.TB, seed int64) *raftGame {
 	oneOf := func(numbers ...int) int { return numbers[dice.Intn(len(numbers))] }
 
 	g := &raftGame{
-		cluster: newCluster(t, oneOf(3, 3, 3, 3, 5, 5, 5, 4, 2, 1)),
-		seed:    seed,
-		dice:    dice,
-		counts:  make(map[string]int),
-		network: oneOf(30, 60, 100, 150),
-		deadly:  oneOf(0, 2, 5, 20),
-		polite:  oneOf(0, 1) == 1,
+		pretendCluster: newPretendCluster(t, oneOf(3, 3, 3, 3, 5, 5, 5, 4, 2, 1)),
+		seed:           seed,
+		dice:           dice,
+		counts:         make(map[string]int),
+		network:        oneOf(30, 60, 100, 150),
+		deadly:         oneOf(0, 2, 5, 20),
+		polite:         oneOf(0, 1) == 1,
 	}
 	g.random = dice.Intn
 	g.maxAppend = oneOf(1, 50, 1000) // from one change at a time to all at once
@@ -91,6 +99,7 @@ func newRaftGame(t testing.TB, seed int64) *raftGame {
 	likely(3*oneOf(0, 1, 1, 3), g.losePatience)
 	likely(6*oneOf(0, 1, 1, 3), g.takeOver)
 	likely(3*oneOf(0, 1, 1, 3), g.killOne)
+	likely(5*oneOf(0, 1, 1, 3), g.forgetSomething)
 	likely(10*oneOf(0, 1, 1, 3), g.loseMessage)
 	likely(5*oneOf(0, 1, 1, 3), g.copyMessages)
 	return g
@@ -204,6 +213,8 @@ func (g *raftGame) lateMessages() {
 // ---- what can happen in a round ----
 
 // clientAdds adds up to three changes, on a broker that thinks that it leads.
+// Sometimes nobody waits for them. Then the broker sends them to the others, and
+// its own disk gets them with whatever comes next.
 func (g *raftGame) clientAdds(*pretendBroker) {
 	b := g.leadingOne()
 	if b == nil {
@@ -214,6 +225,12 @@ func (g *raftGame) clientAdds(*pretendBroker) {
 		change := fmt.Sprintf("%d/", g.added)
 		number, _ := b.raft.add([]byte(change))
 		g.note("broker %d adds %s as change %d", b.id, change, number)
+	}
+	if g.dice.Intn(3) == 0 {
+		g.happens("disk has to wait")
+		g.note("  and does not wait for its disk")
+		g.send(b.raft.takeRequests())
+		return
 	}
 	g.workWithBadLuck(b)
 }
@@ -292,6 +309,21 @@ func (g *raftGame) killOne(b *pretendBroker) {
 	}
 }
 
+// forgetSomething lets a broker make a checkpoint, and forget a part of what is
+// in it, or all of that.
+func (g *raftGame) forgetSomething(b *pretendBroker) {
+	if b.raft == nil || b.carriedOut == b.oldest {
+		return
+	}
+	oldest := b.carriedOut
+	if g.dice.Intn(2) == 0 {
+		oldest = b.oldest + g.dice.Int63n(b.carriedOut-b.oldest+1)
+	}
+	g.happens("checkpoint made")
+	g.note("broker %d makes a checkpoint after change %d, and forgets what comes before change %d", b.id, b.carriedOut, oldest)
+	g.makeCheckpoint(b.id, oldest)
+}
+
 func (g *raftGame) loseMessage(*pretendBroker) {
 	if len(g.underWay) > 0 {
 		g.happens("message lost")
@@ -342,18 +374,40 @@ func (g *raftGame) finish() {
 	if leader == nobody {
 		g.failf("game %d: a long time after everything was repaired there is no leader", g.seed)
 	}
+	left := make(map[int32]string) // the brokers that are too far behind, with their journals
+	for _, b := range g.brokers {
+		if g.leftBehind(b, leader) {
+			g.happens(tooFarBehind)
+			left[b.id] = showAll(b.journal)
+		}
+	}
+
 	g.add(leader, "last/")
 	g.deliver()
 	g.pass(1)
 	journal := showAll(g.broker(leader).journal)
 	for _, b := range g.brokers {
-		if showAll(b.journal) != journal || b.carriedOut != int64(len(b.journal)) {
+		if p := g.broker(leader).raft.peer(b.id); p != nil && p.lost != g.leftBehind(b, leader) {
+			g.failf("game %d: whether broker %d is too far behind: the leader thinks %t", g.seed, b.id, p.lost)
+		}
+		if was, isLeft := left[b.id]; isLeft {
+			if showAll(b.journal) != was || b.raft.role != following {
+				g.failf("game %d: in the end broker %d is too far behind, and it has not just waited", g.seed, b.id)
+			}
+		} else if showAll(b.journal) != journal || b.carriedOut != int64(len(b.journal)) {
 			g.failf("game %d: in the end broker %d has not carried out what is in the journal of the leader, broker %d", g.seed, b.id, leader)
 		}
 		if b.raft.leader != leader {
 			g.failf("game %d: in the end broker %d thinks that broker %d leads, and it is broker %d", g.seed, b.id, b.raft.leader, leader)
 		}
 	}
+}
+
+// leftBehind says whether a broker does not have the oldest change that the
+// leader still has.
+func (c *pretendCluster) leftBehind(b *pretendBroker, leader int32) bool {
+	oldest := c.broker(leader).oldest
+	return int64(len(b.journal)) < oldest || oldest > 0 && !same(b.journal[oldest-1], c.broker(leader).journal[oldest-1])
 }
 
 // addTo adds up what has happened in this game and in others.
@@ -373,6 +427,7 @@ func (g *raftGame) addTo(totals map[string]int) {
 	totals["change that counts"] += len(seen)
 	totals["change that was lost before it counted"] += g.added + 1 - len(seen)
 	totals["change replaced on a disk"] += g.replaced
+	totals["change forgotten"] += g.forgotten
 	totals["election won"] += len(g.leaders)
 }
 
@@ -397,7 +452,7 @@ func TestEveryBrokenNetworkOfThree(t *testing.T) {
 	}
 	for network := range 1 << len(routes) {
 		for before := int32(1); before <= 3; before++ {
-			c := newCluster(t, 3)
+			c := newPretendCluster(t, 3)
 			c.elect(before)
 			for i, r := range routes {
 				if network&(1<<i) != 0 {
@@ -416,7 +471,7 @@ func TestBrokenNetworksOfFive(t *testing.T) {
 	random := rand.New(rand.NewSource(1))
 	enough := 0
 	for range 1000 {
-		c := newCluster(t, 5)
+		c := newPretendCluster(t, 5)
 		c.random = random.Intn
 		c.elect(int32(1 + random.Intn(5)))
 		broken := random.Intn(60) // percent
@@ -439,7 +494,7 @@ func TestBrokenNetworksOfFive(t *testing.T) {
 
 // liveWithIt checks that the brokers get along with the network as it is. It
 // returns whether most of them hear each other.
-func (c *cluster) liveWithIt() bool {
+func (c *pretendCluster) liveWithIt() bool {
 	c.t.Helper()
 	c.pass(10 * electionTicks)
 	leader := c.leader()
@@ -469,7 +524,7 @@ func (c *cluster) liveWithIt() bool {
 
 // mostHearEachOther returns whether there is a group of most of the brokers in
 // which everyone hears everyone.
-func (c *cluster) mostHearEachOther() bool {
+func (c *pretendCluster) mostHearEachOther() bool {
 	var grow func(group []int32, next int32) bool
 	grow = func(group []int32, next int32) bool {
 		if len(group) > len(c.brokers)/2 {

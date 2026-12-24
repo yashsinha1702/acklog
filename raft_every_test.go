@@ -18,10 +18,13 @@ import (
 //
 //   - A broker stands for election, even if there is a leader. In raft.go it
 //     asks the others first, but that only makes elections rarer.
-//   - The leader adds a change.
+//   - The leader adds a change. It writes it to its disk, or it only sends it to
+//     the others, and leaves its own disk for later.
 //   - A broker hears something that another one has said, in any term.
 //   - A broker is killed and started again: at rest, or in the middle of its
 //     work.
+//   - In some of the runs: a broker makes a checkpoint, and forgets everything
+//     in its journal that it knows to count.
 //
 // Each time the real code in raft.go decides what comes of it. The test begins
 // with three new brokers and lets everything happen that can happen. That gives
@@ -52,6 +55,8 @@ import (
 var (
 	raftTerms = flag.Int64("raft-terms", 0, "how many terms TestRaftInEverySituation goes through")
 	raftAdds  = flag.Int("raft-adds", 0, "how many changes clients add in TestRaftInEverySituation, besides the one that every leader adds")
+
+	raftCheckpoints = flag.Bool("raft-checkpoints", false, "whether brokers make checkpoints in TestRaftInEverySituation")
 )
 
 // To go further than usual:
@@ -59,25 +64,33 @@ var (
 //	go test -run TestRaftInEverySituation -v . -raft-terms 4
 func TestRaftInEverySituation(t *testing.T) {
 	if *raftTerms > 0 {
-		visitEverySituation(t, *raftTerms, *raftAdds)
+		visitEverySituation(t, limits{*raftTerms, *raftAdds, *raftCheckpoints})
 		return
 	}
 	for _, c := range []struct {
-		terms int64
-		adds  int
-		want  int // how many situations there are
-	}{{1, 2, 874}, {2, 1, 21086}, {3, 0, 83191}} {
-		if got := visitEverySituation(t, c.terms, c.adds); got != c.want {
+		terms       int64
+		adds        int
+		checkpoints bool
+		want        int // how many situations there are
+	}{{1, 2, false, 1409}, {2, 1, false, 24275}, {3, 0, false, 83191}, {1, 2, true, 12834}, {2, 0, true, 13387}} {
+		if got := visitEverySituation(t, limits{c.terms, c.adds, c.checkpoints}); got != c.want {
 			t.Errorf("there are %d situations, and there used to be %d. Were the rules meant to change?", got, c.want)
 		}
 	}
 }
 
+// limits says how far a visit goes.
+type limits struct {
+	terms       int64
+	adds        int
+	checkpoints bool // whether brokers make checkpoints
+}
+
 // visitEverySituation returns how many situations there are.
-func visitEverySituation(t *testing.T, terms int64, adds int) int {
+func visitEverySituation(t *testing.T, l limits) int {
 	first := &situation{said: []*said{{}}}
 	for id := int32(1); id <= 3; id++ {
-		first.brokers = append(first.brokers, startIn(id, 0, nobody, nil))
+		first.brokers = append(first.brokers, startIn(id, 0, nobody, []entry{{}}))
 	}
 
 	// The situations that were seen, each with the one that it came from.
@@ -86,10 +99,10 @@ func visitEverySituation(t *testing.T, terms int64, adds int) int {
 	for level := []*situation{first}; len(level) > 0; {
 		var next []*situation
 		for _, s := range level {
-			s.everythingThatCanHappen(terms, adds, func(what func() string, after *situation, wrong string) {
+			s.everythingThatCanHappen(l, func(what func() string, after *situation, wrong string) {
 				steps++
 				if wrong != "" {
-					t.Fatalf("%s\nThis is how it came to that:\n%s%s", wrong, s.whatLedTo(first, cameFrom, terms, adds), what())
+					t.Fatalf("%s\nThis is how it came to that:\n%s%s", wrong, s.whatLedTo(first, cameFrom, l), what())
 				}
 				key := after.key()
 				if _, seen := cameFrom[key]; seen {
@@ -104,14 +117,14 @@ func visitEverySituation(t *testing.T, terms int64, adds int) int {
 		}
 		level = next
 	}
-	t.Logf("%d terms, %d changes from clients: %d situations, in %d of them something counts, and %d things happened",
-		terms, adds, len(cameFrom), counting, steps)
+	t.Logf("%d terms, %d changes from clients, checkpoints %t: %d situations, in %d of them something counts, and %d things happened",
+		l.terms, l.adds, l.checkpoints, len(cameFrom), counting, steps)
 	return len(cameFrom)
 }
 
 // situation is how three brokers stand at some moment.
 type situation struct {
-	brokers []*raft // these are never changed; what a broker knows is also on its disk
+	brokers []*raft // these are never changed
 	said    []*said // what was said in term 0, 1, 2 and so on; these are not changed either
 	added   int     // how many changes clients have added
 }
@@ -127,22 +140,21 @@ type said struct {
 
 // ---- what can happen ----
 
-// everythingThatCanHappen lets everything happen that can happen next, as long
-// as there are not more terms and changes than this. For each it calls then
-// with a function that says what it is, with the situation after it, and with
-// what is wrong there, or "".
-func (s *situation) everythingThatCanHappen(terms int64, adds int, then func(what func() string, after *situation, wrong string)) {
+// everythingThatCanHappen lets everything happen that can happen next within
+// the limits. For each it calls then with a function that says what it is, with
+// the situation after it, and with what is wrong there, or "".
+func (s *situation) everythingThatCanHappen(l limits, then func(what func() string, after *situation, wrong string)) {
 	newest := int64(len(s.said) - 1)
 	for i, r := range s.brokers {
 		if r.role != following {
-			after := s.with(i, startIn(r.id, r.term, r.votedFor, r.entries))
+			after := s.with(i, startIn(r.id, r.term, r.votedFor, onDisk(r)))
 			then(func() string { return fmt.Sprintf("broker %d is killed and started again", r.id) }, after, "")
 		}
 
 		if r.role != leading {
-			for term := r.term; term <= newest && term < terms; term++ {
+			for term := r.term; term <= newest && term < l.terms; term++ {
 				what := func() string { return fmt.Sprintf("broker %d stands for election in term %d", r.id, term+1) }
-				s.happens(i, what, func(r *raft) {
+				s.happens(i, l, what, func(r *raft) {
 					// It has heard of the term before that.
 					r.receive(message{from: r.others[0].id, to: r.id, term: term, body: voteAnswer{}})
 					r.stand()
@@ -150,17 +162,26 @@ func (s *situation) everythingThatCanHappen(terms int64, adds int, then func(wha
 			}
 		}
 
-		if r.role == leading && s.added < adds {
+		if r.role == leading && s.added < l.adds {
 			what := func() string { return fmt.Sprintf("broker %d adds a change", r.id) }
-			s.happens(i, what, func(r *raft) { r.add([]byte("x")) }, func(what func() string, after *situation, wrong string) {
+			add := func(r *raft) { r.add([]byte("x")) }
+			added := func(what func() string, after *situation, wrong string) {
 				after.added++
 				then(what, after, wrong)
-			})
+			}
+			s.happens(i, l, what, add, added)
+
+			waits := copyOfRaft(r)
+			add(waits)
+			after := s.with(i, waits)
+			wrong := after.hearFrom(waits, waits.takeRequests())
+			forgetWhatMakesNoDifference(waits)
+			added(func() string { return what() + ", and its disk has to wait" }, after, wrong)
 		}
 
 		for term := range s.said {
 			for _, m := range s.canHear(r, int64(term)) {
-				s.happens(i, m.String, func(r *raft) { r.receive(m) }, then)
+				s.happens(i, l, m.String, func(r *raft) { r.receive(m) }, then)
 			}
 		}
 	}
@@ -205,9 +226,11 @@ func (s *situation) canHear(r *raft, term int64) []message {
 }
 
 // happens lets something happen to a broker. After that the broker does its
-// work, or it is killed on the way and started again.
-func (s *situation) happens(i int, what func() string, happen func(*raft), then func(func() string, *situation, string)) {
+// work, or it is killed on the way and started again. When it has done its work,
+// it may make a checkpoint.
+func (s *situation) happens(i int, l limits, what func() string, happen func(*raft), then func(func() string, *situation, string)) {
 	old := s.brokers[i]
+	had := onDisk(old)
 	r := copyOfRaft(old)
 	happen(r)
 	requests := r.takeRequests()
@@ -223,13 +246,13 @@ func (s *situation) happens(i int, what func() string, happen func(*raft), then 
 		then(func() string { return what() + ", and it is killed " + when }, after, wrong)
 	}
 	if unsaved.newVote || len(unsaved.entries) > 0 {
-		killed("before anything is on the disk", old.term, old.votedFor, old.entries)
+		killed("before anything is on the disk", old.term, old.votedFor, had)
 	}
 	if unsaved.newVote && len(unsaved.entries) > 0 {
-		killed("when the vote is on the disk", unsaved.term, unsaved.votedFor, old.entries)
+		killed("when the vote is on the disk", unsaved.term, unsaved.votedFor, had)
 	}
-	if unsaved.after < old.last() {
-		killed("when the end of the journal is cut off", unsaved.term, unsaved.votedFor, old.entries[:unsaved.after])
+	if len(unsaved.entries) > 0 && unsaved.entries[0].number <= old.savedEntries {
+		killed("when the end of the journal is cut off", unsaved.term, unsaved.votedFor, had[:unsaved.entries[0].number-old.entries[0].number])
 	}
 
 	r.saved()
@@ -238,6 +261,12 @@ func (s *situation) happens(i int, what func() string, happen func(*raft), then 
 	wrong := after.hearFrom(r, slices.Concat(requests, r.takeAnswers()))
 	if wrong == "" {
 		wrong = after.whatIsWrong()
+	}
+	if l.checkpoints && r.committed > r.entries[0].number {
+		forgetful := copyOfRaft(r)
+		forgetful.forget(r.committed)
+		forgetWhatMakesNoDifference(forgetful)
+		then(func() string { return what() + ", and it makes a checkpoint" }, after.with(i, forgetful), wrong)
 	}
 	forgetWhatMakesNoDifference(r)
 	then(what, after, wrong)
@@ -250,10 +279,28 @@ func (s *situation) with(i int, r *raft) *situation {
 	return after
 }
 
-// startIn starts a broker with this on its disk.
-func startIn(id int32, term int64, votedFor int32, journal []entry) *raft {
+// onDisk returns the journal the way it is on the disk of a broker. A leader can
+// have changes that its disk does not have yet.
+func onDisk(r *raft) []entry {
+	return r.entries[:r.savedEntries-r.entries[0].number+1]
+}
+
+// startIn starts a broker with this on its disk. If it has forgotten something,
+// that is because it has a checkpoint.
+func startIn(id int32, term int64, votedFor int32, entries []entry) *raft {
 	others := slices.DeleteFunc([]int32{1, 2, 3}, func(other int32) bool { return other == id })
-	return newRaft(id, others, term, votedFor, slices.Clone(journal), func(int) int { return 0 })
+	disk := remembered{term: term, votedFor: votedFor, entries: slices.Clone(entries), checkpoint: entries[0].number}
+	return newRaft(id, others, disk, func(int) int { return 0 })
+}
+
+// wholeJournal returns the journal of a broker, with what it has forgotten. That
+// part has counted, so it is known what it was.
+func (s *situation) wholeJournal(r *raft) []entry {
+	forgotten := r.entries[0].number
+	if forgotten == 0 {
+		return r.entries[1:]
+	}
+	return slices.Concat(s.counted()[:forgotten], r.entries[1:])
 }
 
 func copyOfRaft(r *raft) *raft {
@@ -273,7 +320,7 @@ func copyOfRaft(r *raft) *raft {
 func forgetWhatMakesNoDifference(r *raft) {
 	r.leader, r.silence = nobody, 0
 	if r.role != leading {
-		r.committed, r.carriedOut = 0, 0
+		r.committed, r.carriedOut = r.entries[0].number, r.entries[0].number
 	}
 	for _, p := range r.others {
 		// A leader that waits for an answer sends nothing by itself. What it can
@@ -323,8 +370,9 @@ func (s *situation) hearFrom(r *raft, messages []message) string {
 	}
 	if r.committed > now.committed {
 		copies := 0
+		mine := s.wholeJournal(r)
 		for _, other := range s.brokers {
-			if other.last() >= r.committed && same(other.entries[r.committed-1], r.entries[r.committed-1]) {
+			if other.savedEntries >= r.committed && same(s.wholeJournal(other)[r.committed-1], mine[r.committed-1]) {
 				copies++
 			}
 		}
@@ -332,7 +380,7 @@ func (s *situation) hearFrom(r *raft, messages []message) string {
 			return fmt.Sprintf("change %d counts for broker %d, and nobody else has it", r.committed, r.id)
 		}
 	}
-	now.leader, now.journal, now.committed = r.id, r.entries, r.committed
+	now.leader, now.journal, now.committed = r.id, s.wholeJournal(r), r.committed
 	return ""
 }
 
@@ -356,8 +404,12 @@ func (s *situation) whatIsWrong() string {
 		}
 	}
 	for _, r := range s.brokers {
-		if r.committed > int64(len(counted)) || !slices.EqualFunc(r.entries[:r.committed], counted[:r.committed], same) {
-			return fmt.Sprintf("broker %d thinks that %q counts, and it is %q", r.id, showAll(r.entries[:r.committed]), showAll(counted))
+		if r.committed > int64(len(counted)) {
+			return fmt.Sprintf("broker %d thinks that %d changes count, and it is %q", r.id, r.committed, showAll(counted))
+		}
+		counts := s.wholeJournal(r)[:r.committed]
+		if !slices.EqualFunc(counts, counted[:len(counts)], same) {
+			return fmt.Sprintf("broker %d thinks that %q counts, and it is %q", r.id, showAll(counts), showAll(counted))
 		}
 	}
 	return ""
@@ -375,7 +427,7 @@ func (s *situation) counted() []entry {
 }
 
 // whatLedTo tells how the first situation became this one, step by step.
-func (s *situation) whatLedTo(first *situation, cameFrom map[uint64]uint64, terms int64, adds int) string {
+func (s *situation) whatLedTo(first *situation, cameFrom map[uint64]uint64, l limits) string {
 	var keys []uint64
 	for key := s.key(); key != first.key(); key = cameFrom[key] {
 		keys = append(keys, key)
@@ -386,7 +438,7 @@ func (s *situation) whatLedTo(first *situation, cameFrom map[uint64]uint64, term
 	now := first
 	for _, key := range keys {
 		var next *situation
-		now.everythingThatCanHappen(terms, adds, func(what func() string, after *situation, _ string) {
+		now.everythingThatCanHappen(l, func(what func() string, after *situation, _ string) {
 			if next == nil && after.key() == key {
 				next = after
 				fmt.Fprintln(&story, what())
@@ -427,8 +479,8 @@ func (s *situation) key() uint64 {
 
 		for _, i := range order {
 			r := s.brokers[i]
-			k = append(k, byte(r.term), place[max(r.votedFor, 0)], byte(r.role), byte(r.committed))
-			addJournal(r.entries)
+			k = append(k, byte(r.term), place[max(r.votedFor, 0)], byte(r.role), byte(r.committed), byte(r.entries[0].number), byte(r.savedEntries))
+			addJournal(r.entries[1:])
 			for _, other := range order {
 				if p := r.peer(int32(other + 1)); p != nil {
 					k = append(k, byte(p.has))
@@ -475,7 +527,8 @@ func (s *situation) key() uint64 {
 // from the answers, and those can come late or in another order, so what it
 // thinks can be out of date. This test goes through all pairs of short journals
 // that there can be, and through everything that a leader could think about the
-// other one. Each time the leader has to bring the other journal in line.
+// other one. Each of the two may have forgotten the beginning of its journal.
+// Each time the leader has to bring the other journal in line.
 func TestEveryRepair(t *testing.T) {
 	repairs := 0
 	for _, mine := range shortJournals(3) {
@@ -484,36 +537,61 @@ func TestEveryRepair(t *testing.T) {
 			if !possible {
 				continue
 			}
-			for committed := range common + 1 { // how much of it broker 3 knows to count
-				for has := range common + 1 { // what broker 3 has confirmed so far
-					for next := has + 1; next <= len(mine)+2; next++ { // what the leader wants to send it next
-						for _, waiting := range []bool{false, true} {
-							repairs++
-							c := newCluster(t, 3)
-							c.maxAppend = 1
-							for i, journal := range [][]entry{mine, mine, theirs} {
-								b := c.brokers[i]
-								b.term, b.journal = 3, slices.Clone(journal)
-								c.start(b.id)
-							}
-							c.stand(1)
-							c.deliverVotes()
-							follower := c.broker(3).raft
-							follower.committed, follower.carriedOut, c.broker(3).carriedOut = int64(committed), int64(committed), int64(committed)
-							*c.broker(1).raft.peer(3) = peer{id: 3, has: int64(has), next: int64(next), waiting: waiting}
+			everyView(int64(common), int64(len(mine)), func(v view) {
+				repairs++
+				c := newPretendCluster(t, 3)
+				c.maxAppend = 1
+				for i, journal := range [][]entry{mine, mine, theirs} {
+					b := c.brokers[i]
+					b.term, b.journal = 3, slices.Clone(journal)
+				}
+				leader, follower := c.broker(1), c.broker(3)
+				leader.checkpoint, leader.oldest = v.leaderForgot, v.leaderForgot
+				follower.checkpoint, follower.oldest = v.counts, v.forgot
+				for id := int32(1); id <= 3; id++ {
+					c.start(id)
+				}
+				c.stand(1)
+				c.deliverVotes()
+				*leader.raft.peer(3) = peer{id: 3, has: v.has, next: v.next, waiting: v.waiting}
 
-							c.pass(2)
-							if got, want := showAll(c.broker(3).journal), showAll(c.broker(1).journal); got != want {
-								t.Fatalf("the leader had %q, and broker 3 had %q and knew that %d of it count. The leader thought that broker 3 has %d, wanted to send it %d next, and waited for an answer: %t. In the end broker 3 has %q",
-									showAll(mine), showAll(theirs), committed, has, next, waiting, got)
-							}
+				c.pass(3)
+				if got, want := showAll(follower.journal), showAll(leader.journal); got != want {
+					t.Fatalf("the leader had %q, broker 3 had %q, and this was how things stood: %+v. In the end broker 3 has %q",
+						showAll(mine), showAll(theirs), v, got)
+				}
+			})
+		}
+	}
+	t.Logf("%d repairs", repairs)
+}
+
+// view is what the leader and broker 3 know at the beginning of a repair.
+type view struct {
+	counts       int64 // up to here, broker 3 knows that its journal counts
+	forgot       int64 // this is the oldest change that broker 3 still has
+	leaderForgot int64 // and this is the one of the leader
+	has          int64 // what broker 3 has confirmed so far
+	next         int64 // what the leader wants to send it next
+	waiting      bool  // whether the leader waits for an answer
+}
+
+// everyView goes through all of them, for a leader with so many changes in its
+// journal, of which broker 3 has the first ones too.
+func everyView(common, changes int64, do func(view)) {
+	for counts := range common + 1 {
+		for forgot := range counts + 1 {
+			for leaderForgot := range common + 1 {
+				for has := range common + 1 {
+					for next := has + 1; next <= changes+2; next++ {
+						for _, waiting := range []bool{false, true} {
+							do(view{counts, forgot, leaderForgot, has, next, waiting})
 						}
 					}
 				}
 			}
 		}
 	}
-	t.Logf("%d repairs", repairs)
 }
 
 // shortJournals returns all journals with up to this many changes from the

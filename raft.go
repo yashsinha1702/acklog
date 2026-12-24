@@ -46,6 +46,17 @@ package main
 // All this holds as long as a broker remembers what was on its disk. It does
 // not hold for one that comes back with an empty disk and the same number.
 //
+// # Old changes
+//
+// The journal here is kept in memory, and it would grow for ever. But once a
+// broker has a checkpoint (checkpoint.go), it does not need the changes before
+// it any more, and can forget them. So a journal may begin anywhere. What is
+// missing at its front has counted, so it is the same on all brokers.
+//
+// The leader cannot send what it has forgotten. A broker that needs more than
+// that is too far behind: it hears that the leader is alive, and gets nothing.
+// (Copying a checkpoint to it is a later step.)
+//
 // # No network, no disk and no clock
 //
 // The code in this file only decides. Someone else tells it what happens:
@@ -67,6 +78,10 @@ package main
 // these changes". The broker may be killed at any moment, and it has to keep
 // its promises after that. So the disk comes first. A request promises
 // nothing, and while this broker writes, the others are writing already too.
+//
+// If all that has happened is that changes were added, nobody was promised
+// anything yet. Then the work may end after step 1, and the rest is done another
+// time: unsaved returns the same changes again.
 //
 // Because nothing else happens in here, a test can play whatever may go wrong
 // out there, as often as it likes: messages that get lost, come late, twice or
@@ -110,17 +125,38 @@ type entry struct {
 	change []byte
 }
 
+// remembered is what a broker still knows when it is started: what is on its
+// disk.
+type remembered struct {
+	term     int64 // the newest term that it has heard of
+	votedFor int32 // who got its vote in that term, or nobody
+
+	// The journal, as far as it is still there. The first entry has been
+	// carried out, and is only there for its number and its term: they say
+	// what comes before the second one. A broker that is started for the first
+	// time has "change 0 of term 0" there, and nothing else.
+	entries []entry
+
+	// Everything up to this change is in the checkpoint. It is 0 if there is
+	// none yet.
+	checkpoint int64
+}
+
+// nothingYet is what a broker remembers that is started for the first time.
+func nothingYet() remembered {
+	return remembered{votedFor: nobody, entries: []entry{{}}}
+}
+
 // raft is what one broker knows, and how it decides what to do next.
 type raft struct {
 	id     int32
 	others []*peer
 	random func(n int) int // returns a random number from 0 to n-1
 
-	// These three are on the disk as well. They are what is left when the
-	// broker is killed.
-	term     int64   // the newest term that this broker has heard of
-	votedFor int32   // who got its vote in this term, or nobody
-	entries  []entry // the journal; change 1 is entries[0]
+	// These three are on the disk as well, see remembered.
+	term     int64
+	votedFor int32
+	entries  []entry
 
 	role      role
 	leader    int32 // who leads in this term, or nobody as long as it does not know
@@ -152,6 +188,7 @@ type peer struct {
 	waiting bool  // it has not answered the last request yet
 	due     bool  // it gets a request now, even if there is nothing to say
 	silence int   // for how many ticks it has not answered
+	lost    bool  // it is too far behind, and has said so itself
 }
 
 // message is what one broker sends to another. The body is one of the four
@@ -197,21 +234,25 @@ type appendAnswer struct {
 	has int64
 }
 
-// newRaft returns the rules for a broker that is started. The term, the vote
-// and the journal are what its disk has. When it is started for the first
-// time, that is term 0, nobody and an empty journal.
-func newRaft(id int32, others []int32, term int64, votedFor int32, entries []entry, random func(n int) int) *raft {
+// newRaft returns the rules for a broker that is started.
+func newRaft(id int32, others []int32, disk remembered, random func(n int) int) *raft {
 	r := &raft{
-		id:        id,
-		random:    random,
-		term:      term,
-		votedFor:  votedFor,
-		entries:   entries,
-		leader:    nobody,
-		maxAppend: maxAppend,
+		id:         id,
+		random:     random,
+		term:       disk.term,
+		votedFor:   disk.votedFor,
+		entries:    disk.entries,
+		leader:     nobody,
+		committed:  disk.checkpoint,
+		carriedOut: disk.checkpoint,
+		maxAppend:  maxAppend,
 	}
 	for _, other := range others {
 		r.others = append(r.others, &peer{id: other})
+	}
+	if len(others) == 0 {
+		// There is nobody to ask. What is on its disk counts.
+		r.committed = r.last()
 	}
 	r.savedTerm, r.savedVote, r.savedEntries = r.term, r.votedFor, r.last()
 	r.bePatient()
@@ -427,11 +468,15 @@ func (r *raft) most() int {
 // make that worse. This request is just a sign of life. If the last one got
 // lost, the answer to this one tells: there is nothing new in it. Then the
 // changes are sent again.
+//
+// A broker that seems to be too far behind gets a sign of life as well. It asks
+// for the oldest change that this broker still has, and if the other one has
+// that too, it is not too far behind after all.
 func (r *raft) nextAppend(p *peer) appendRequest {
-	after := p.next - 1
-	count, size := 0, 0
-	for _, e := range r.entries[after:] {
-		if p.waiting || size >= r.maxAppend {
+	after := max(p.next-1, r.entries[0].number)
+	count, size := int64(0), 0
+	for _, e := range r.part(after, r.last()) {
+		if p.waiting || r.tooFarBehind(p) || size >= r.maxAppend {
 			break
 		}
 		size += len(e.change) + 16 // and its number and its term
@@ -440,9 +485,15 @@ func (r *raft) nextAppend(p *peer) appendRequest {
 	return appendRequest{
 		after:     after,
 		afterTerm: r.termOf(after),
-		entries:   slices.Clone(r.entries[after : after+int64(count)]),
+		entries:   slices.Clone(r.part(after, after+count)),
 		committed: r.committed,
 	}
+}
+
+// tooFarBehind says whether a broker needs a change next that this one has
+// forgotten.
+func (r *raft) tooFarBehind(p *peer) bool {
+	return p.next <= r.entries[0].number
 }
 
 // appendEntries puts what the leader has sent into the journal of this broker.
@@ -455,6 +506,11 @@ func (r *raft) appendEntries(from *peer, request appendRequest) appendAnswer {
 	r.follow(from.id)
 	r.bePatient()
 
+	if request.after < r.entries[0].number {
+		// This broker has forgotten that part, because it has counted. And
+		// what counts is the same everywhere.
+		return appendAnswer{fits: true, has: r.committed}
+	}
 	if request.after > r.last() {
 		return appendAnswer{has: r.last()} // there are changes missing in between
 	}
@@ -486,7 +542,7 @@ func (r *raft) cutOff(number int64) {
 	if number <= r.committed {
 		panic(fmt.Sprintf("broker %d is to replace change %d, and everything up to %d counts", r.id, number, r.committed))
 	}
-	r.entries = r.entries[:number-1]
+	r.entries = r.entries[:number-r.entries[0].number]
 	r.savedEntries = min(r.savedEntries, number-1)
 }
 
@@ -503,6 +559,7 @@ func (r *raft) noteAnswer(from *peer, answer appendAnswer) {
 		from.has = answer.has
 		r.countCopies()
 	}
+	from.lost = !answer.fits && r.tooFarBehind(from) // it does not even have the oldest change that is left
 	from.waiting = false
 	from.next = max(from.has, answer.has) + 1
 }
@@ -539,7 +596,7 @@ func (r *raft) countCopies() {
 func (r *raft) takeRequests() []message {
 	if r.role == leading {
 		for _, p := range r.others {
-			if p.due || !p.waiting && p.next <= r.last() {
+			if p.due || !p.waiting && p.next <= r.last() && !r.tooFarBehind(p) {
 				r.request(p, r.nextAppend(p))
 				p.due = false
 				p.waiting = true
@@ -557,9 +614,8 @@ type toSave struct {
 	term     int64
 	votedFor int32
 
-	// Up to this change, the journal on the disk is right. After it come these
-	// entries. If there is something else on the disk, it has to go.
-	after   int64
+	// The changes that are new. If the disk has something else under the first
+	// of these numbers, that has to go, with everything after it.
 	entries []entry
 }
 
@@ -569,8 +625,7 @@ func (r *raft) unsaved() toSave {
 		newVote:  r.term != r.savedTerm || r.votedFor != r.savedVote,
 		term:     r.term,
 		votedFor: r.votedFor,
-		after:    r.savedEntries,
-		entries:  r.entries[r.savedEntries:],
+		entries:  r.part(r.savedEntries, r.last()),
 	}
 }
 
@@ -591,28 +646,41 @@ func (r *raft) takeAnswers() []message {
 }
 
 // takeCommitted returns the changes that count, in order. Each is returned
-// once. After a restart it begins with the first one again.
+// once. After a restart it begins again with the first one after the
+// checkpoint.
 func (r *raft) takeCommitted() []entry {
-	entries := r.entries[r.carriedOut:r.committed]
+	entries := r.part(r.carriedOut, r.committed)
 	r.carriedOut = r.committed
 	return entries
 }
 
-// ---- small things ----
-
-// last returns the number of the last change in the journal, or 0 if it is
-// empty.
-func (r *raft) last() int64 {
-	return int64(len(r.entries))
+// forget drops the changes before this one from the memory. All of them, and
+// this one, have been carried out and are in the checkpoint.
+func (r *raft) forget(number int64) {
+	if number <= r.entries[0].number {
+		return // they are gone already
+	}
+	r.entries = slices.Clone(r.part(number-1, r.last()))
+	r.entries[0].change = nil // see remembered
 }
 
-// termOf returns the term of a change. The place before the first change has
-// term 0.
+// ---- small things ----
+
+// last returns the number of the last change in the journal, or 0 if there was
+// none yet.
+func (r *raft) last() int64 {
+	return r.entries[len(r.entries)-1].number
+}
+
+// termOf returns the term of a change, which must not be forgotten.
 func (r *raft) termOf(number int64) int64 {
-	if number == 0 {
-		return 0
-	}
-	return r.entries[number-1].term
+	return r.entries[number-r.entries[0].number].term
+}
+
+// part returns the changes after one number, up to and with another one.
+func (r *raft) part(after, upTo int64) []entry {
+	first := r.entries[0].number
+	return r.entries[after-first+1 : upTo-first+1]
 }
 
 // peer returns the other broker with this ID, or nil if there is none.

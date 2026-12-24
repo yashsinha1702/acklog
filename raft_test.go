@@ -9,23 +9,24 @@ import (
 	"testing"
 )
 
-// cluster is several brokers in a made-up world. Every broker follows the real
+// pretendCluster is several brokers in a made-up world. Every broker follows the real
 // rules in raft.go. But the network, the disks and the clocks are not real, and
 // do what the test wants.
 //
 // While a test plays with it, the cluster checks what Raft promises: that there
 // are never two leaders in a term, that nothing is lost that counts, and so on.
-type cluster struct {
+type pretendCluster struct {
 	t         testing.TB
 	random    func(n int) int
 	maxAppend int
 	brokers   []*pretendBroker // broker 1 is the first one
 
-	underWay []message      // messages that are sent, and did not arrive yet
-	blocked  map[route]bool // on these routes every message gets lost
-	watch    func(message)  // is called with every message that is sent; can be nil
-	replaced int            // how many changes had to go, because a leader had something else
-	history  []happening    // for when something goes wrong
+	underWay  []message      // messages that are sent, and did not arrive yet
+	blocked   map[route]bool // on these routes every message gets lost
+	watch     func(message)  // is called with every message that is sent; can be nil
+	replaced  int            // how many changes had to go, because a leader had something else
+	forgotten int            // how many changes brokers have dropped from their memory
+	history   []happening    // for when something goes wrong
 
 	// What is known to be true, see check.
 	leaders map[int64]int32 // who led in a term
@@ -53,17 +54,21 @@ type (
 type pretendBroker struct {
 	id         int32
 	raft       *raft // nil while the broker is down
-	carriedOut int64 // how many changes it has carried out since it was started
+	carriedOut int64 // the last change that it has carried out
 
-	// Its disk, which is still there after the broker was killed.
-	term     int64
-	votedFor int32
-	journal  []entry
+	// Its disk, which is still there after the broker was killed. The journal
+	// has everything since change 1. That is for the test: the broker itself
+	// does not get back what is older than its oldest change.
+	term       int64
+	votedFor   int32
+	journal    []entry
+	checkpoint int64 // the last change that is in its checkpoint, or 0
+	oldest     int64 // the oldest change that it still has, or 0
 }
 
-// newCluster returns some brokers that were just started for the first time.
-func newCluster(t testing.TB, brokers int) *cluster {
-	c := &cluster{
+// newPretendCluster returns some brokers that were just started for the first time.
+func newPretendCluster(t testing.TB, brokers int) *pretendCluster {
+	c := &pretendCluster{
 		t:         t,
 		maxAppend: maxAppend,
 		blocked:   make(map[route]bool),
@@ -82,12 +87,12 @@ func newCluster(t testing.TB, brokers int) *cluster {
 	return c
 }
 
-func (c *cluster) broker(id int32) *pretendBroker {
+func (c *pretendCluster) broker(id int32) *pretendBroker {
 	return c.brokers[id-1]
 }
 
 // start starts a broker. It knows what its disk has, and nothing else.
-func (c *cluster) start(id int32) {
+func (c *pretendCluster) start(id int32) {
 	b := c.broker(id)
 	var others []int32
 	for _, other := range c.brokers {
@@ -101,16 +106,37 @@ func (c *cluster) start(id int32) {
 		// least. So it is clear who begins an election.
 		random = func(n int) int { return int(id-1) * 3 % n }
 	}
-	b.raft = newRaft(id, others, b.term, b.votedFor, slices.Clone(b.journal), random)
+	b.raft = newRaft(id, others, b.remembers(), random)
 	b.raft.maxAppend = c.maxAppend
-	b.carriedOut = 0
+	b.carriedOut = b.checkpoint
 	if u := b.raft.unsaved(); u.newVote || len(u.entries) > 0 {
 		c.failf("broker %d was just started, and wants to write %+v", id, u)
 	}
 }
 
+// remembers returns what a broker finds on its disk when it is started.
+func (b *pretendBroker) remembers() remembered {
+	entries := []entry{{}}
+	if b.oldest > 0 {
+		entries = []entry{{number: b.oldest, term: b.journal[b.oldest-1].term}}
+	}
+	entries = append(entries, b.journal[b.oldest:]...)
+	return remembered{term: b.term, votedFor: b.votedFor, entries: entries, checkpoint: b.checkpoint}
+}
+
+// makeCheckpoint lets a broker make a checkpoint of all that it has carried
+// out, and drop everything before a certain change.
+func (c *pretendCluster) makeCheckpoint(id int32, oldest int64) {
+	b := c.broker(id)
+	b.checkpoint = b.carriedOut
+	c.forgotten += int(oldest - b.oldest)
+	b.oldest = oldest
+	b.raft.forget(oldest)
+	c.check(b, int64(len(b.journal)))
+}
+
 // kill stops a broker in the middle of whatever it was doing.
-func (c *cluster) kill(id int32) {
+func (c *pretendCluster) kill(id int32) {
 	c.broker(id).raft = nil
 }
 
@@ -122,10 +148,14 @@ const workSteps = 7
 
 // work does everything that the rules want done now, in the order that raft.go
 // asks for. After killAfter steps the broker is killed.
-func (c *cluster) work(b *pretendBroker, killAfter int) {
+func (c *pretendCluster) work(b *pretendBroker, killAfter int) {
 	r := b.raft
 	unsaved := r.unsaved()
 	half := len(unsaved.entries) / 2
+	stays := int64(len(b.journal)) // up to here the journal on the disk is right
+	if len(unsaved.entries) > 0 {
+		stays = unsaved.entries[0].number - 1
+	}
 	for i, step := range [workSteps]func(){
 		func() { c.send(r.takeRequests()) },
 		func() {
@@ -134,8 +164,8 @@ func (c *cluster) work(b *pretendBroker, killAfter int) {
 			}
 		},
 		func() {
-			c.replaced += len(b.journal) - int(unsaved.after)
-			b.journal = b.journal[:unsaved.after]
+			c.replaced += len(b.journal) - int(stays)
+			b.journal = b.journal[:stays]
 		},
 		func() { b.journal = append(b.journal, unsaved.entries[:half]...) },
 		func() {
@@ -155,11 +185,11 @@ func (c *cluster) work(b *pretendBroker, killAfter int) {
 		}
 		step()
 	}
-	c.check(b, unsaved.after)
+	c.check(b, stays)
 }
 
 // send gives messages to the network.
-func (c *cluster) send(messages []message) {
+func (c *pretendCluster) send(messages []message) {
 	for _, m := range messages {
 		// A broker has one vote in a term, even if it was killed in between.
 		if answer, ok := m.body.(voteAnswer); ok && answer.yes && !answer.trial {
@@ -179,7 +209,7 @@ func (c *cluster) send(messages []message) {
 }
 
 // carryOut takes in the changes that count, as one broker sees it.
-func (c *cluster) carryOut(b *pretendBroker, entries []entry) {
+func (c *pretendCluster) carryOut(b *pretendBroker, entries []entry) {
 	for _, e := range entries {
 		b.carriedOut++
 		if e.number != b.carriedOut {
@@ -208,7 +238,7 @@ func (c *cluster) carryOut(b *pretendBroker, entries []entry) {
 
 // check looks at a broker that has done something. Its journal is new from
 // after this change on.
-func (c *cluster) check(b *pretendBroker, after int64) {
+func (c *pretendCluster) check(b *pretendBroker, after int64) {
 	// If two journals have a change with the same number and the same term, it
 	// is the same change, and so are all changes before it.
 	for i := after; i < int64(len(b.journal)); i++ {
@@ -231,7 +261,8 @@ func (c *cluster) check(b *pretendBroker, after int64) {
 	if r == nil {
 		return
 	}
-	if !slices.EqualFunc(b.journal, r.entries, same) || b.term != r.term || b.votedFor != r.votedFor {
+	saved := r.part(r.entries[0].number, r.savedEntries)
+	if b.term != r.savedTerm || b.votedFor != r.savedVote || b.oldest != r.entries[0].number || !slices.EqualFunc(b.journal[b.oldest:], saved, same) {
 		c.failf("broker %d has something else on its disk than it thinks", b.id)
 	}
 	if r.role != leading {
@@ -246,19 +277,19 @@ func (c *cluster) check(b *pretendBroker, after int64) {
 	// A new leader. It has to have everything that counted before its term.
 	c.leaders[r.term] = b.id
 	for i, e := range c.counted {
-		if c.since[i] < r.term && (i >= len(r.entries) || !same(e, r.entries[i])) {
+		if c.since[i] < r.term && (i >= len(b.journal) || !same(e, b.journal[i])) {
 			c.failf("broker %d leads in term %d, and does not have change %d, which counts", b.id, r.term, e.number)
 		}
 	}
 }
 
 // note remembers something that has happened.
-func (c *cluster) note(format string, args ...any) {
+func (c *pretendCluster) note(format string, args ...any) {
 	c.history = append(c.history, happening{format, args})
 }
 
 // failf ends the test, and tells what has happened before.
-func (c *cluster) failf(format string, args ...any) {
+func (c *pretendCluster) failf(format string, args ...any) {
 	c.t.Helper()
 	var recent []string
 	for _, h := range c.history[max(0, len(c.history)-60):] {
@@ -303,7 +334,7 @@ func (m message) String() string {
 	return fmt.Sprintf("%d to %d in term %d: %s", m.from, m.to, m.term, what)
 }
 
-func (c *cluster) String() string {
+func (c *pretendCluster) String() string {
 	var lines []string
 	for _, b := range c.brokers {
 		state := "is down"
@@ -311,29 +342,39 @@ func (c *cluster) String() string {
 			state = fmt.Sprintf("is %s in term %d, %d changes count",
 				[]string{"following", "asking", "standing", "leading"}[b.raft.role], b.raft.term, b.raft.committed)
 		}
+		if b.oldest > 0 {
+			state += fmt.Sprintf(", it has forgotten what comes before change %d", b.oldest)
+		}
 		lines = append(lines, fmt.Sprintf("broker %d %s: %s", b.id, state, showAll(b.journal)))
 	}
 	return strings.Join(lines, "\n")
 }
 
+// rulesFor returns the rules for a broker that finds a whole journal on its
+// disk, from change 1 on.
+func rulesFor(id int32, others []int32, term int64, votedFor int32, journal []entry, random func(int) int) *raft {
+	disk := remembered{term: term, votedFor: votedFor, entries: append([]entry{{}}, journal...)}
+	return newRaft(id, others, disk, random)
+}
+
 // ---- what a test can do with a cluster ----
 
 // tick lets a little time pass for one broker.
-func (c *cluster) tick(id int32) {
+func (c *pretendCluster) tick(id int32) {
 	b := c.broker(id)
 	b.raft.tick()
 	c.work(b, never)
 }
 
 // stand lets a broker stand for election, without asking first.
-func (c *cluster) stand(id int32) {
+func (c *pretendCluster) stand(id int32) {
 	b := c.broker(id)
 	b.raft.stand()
 	c.work(b, never)
 }
 
 // add adds a change on a broker that leads.
-func (c *cluster) add(id int32, changes ...string) {
+func (c *pretendCluster) add(id int32, changes ...string) {
 	c.t.Helper()
 	b := c.broker(id)
 	for _, change := range changes {
@@ -346,7 +387,7 @@ func (c *cluster) add(id int32, changes ...string) {
 
 // deliver lets messages arrive until there are none under way any more, also
 // not the answers to them.
-func (c *cluster) deliver() {
+func (c *pretendCluster) deliver() {
 	for len(c.underWay) > 0 {
 		m := c.underWay[0]
 		c.underWay = c.underWay[1:]
@@ -355,7 +396,7 @@ func (c *cluster) deliver() {
 }
 
 // arrive lets one message arrive, if it can.
-func (c *cluster) arrive(m message) {
+func (c *pretendCluster) arrive(m message) {
 	b := c.broker(m.to)
 	if b.raft == nil || c.blocked[route{m.from, m.to}] {
 		return
@@ -365,7 +406,7 @@ func (c *cluster) arrive(m message) {
 }
 
 // pass lets time pass for all brokers. After every tick all messages arrive.
-func (c *cluster) pass(ticks int) {
+func (c *pretendCluster) pass(ticks int) {
 	for range ticks {
 		for _, b := range c.brokers {
 			if b.raft != nil {
@@ -377,7 +418,7 @@ func (c *cluster) pass(ticks int) {
 }
 
 // cutOff lets every message from and to a broker get lost.
-func (c *cluster) cutOff(id int32) {
+func (c *pretendCluster) cutOff(id int32) {
 	for _, other := range c.brokers {
 		if other.id != id {
 			c.blocked[route{id, other.id}] = true
@@ -387,12 +428,12 @@ func (c *cluster) cutOff(id int32) {
 }
 
 // heal lets all messages through again.
-func (c *cluster) heal() {
+func (c *pretendCluster) heal() {
 	clear(c.blocked)
 }
 
 // elect makes a broker the leader.
-func (c *cluster) elect(id int32) {
+func (c *pretendCluster) elect(id int32) {
 	c.t.Helper()
 	c.stand(id)
 	c.deliver()
@@ -402,7 +443,7 @@ func (c *cluster) elect(id int32) {
 }
 
 // leader returns the broker that leads in the newest term, or nobody.
-func (c *cluster) leader() int32 {
+func (c *pretendCluster) leader() int32 {
 	id, term := nobody, int64(0)
 	for _, b := range c.brokers {
 		if b.raft != nil && b.raft.role == leading && b.raft.term > term {
@@ -414,7 +455,7 @@ func (c *cluster) leader() int32 {
 
 // expect checks what is in the journal of a broker, and how much of it counts
 // as far as it knows.
-func (c *cluster) expect(id int32, journal string, committed int64) {
+func (c *pretendCluster) expect(id int32, journal string, committed int64) {
 	c.t.Helper()
 	b := c.broker(id)
 	if got := showAll(b.journal); got != journal {
@@ -426,7 +467,7 @@ func (c *cluster) expect(id int32, journal string, committed int64) {
 }
 
 // expectRole checks what a broker is doing, and in which term.
-func (c *cluster) expectRole(id int32, role role, term int64) {
+func (c *pretendCluster) expectRole(id int32, role role, term int64) {
 	c.t.Helper()
 	if r := c.broker(id).raft; r.role != role || r.term != term {
 		c.failf("broker %d has role %d in term %d, want role %d in term %d", id, r.role, r.term, role, term)
@@ -436,7 +477,7 @@ func (c *cluster) expectRole(id int32, role role, term int64) {
 // ---- who leads ----
 
 func TestAnElection(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.pass(electionTicks - 1)
 	for id := int32(1); id <= 3; id++ {
 		c.expectRole(id, following, 0) // they still wait for a leader
@@ -467,22 +508,23 @@ func TestAnElection(t *testing.T) {
 }
 
 func TestABrokerWithoutOthers(t *testing.T) {
-	c := newCluster(t, 1)
+	c := newPretendCluster(t, 1)
 	c.pass(electionTicks)
 	c.expectRole(1, leading, 1)
 	c.add(1, "a", "b")
 	c.expect(1, "-1 a1 b1", 3)
 
+	// It has nobody to ask, so what is on its disk counts.
 	c.kill(1)
 	c.start(1)
-	c.expect(1, "-1 a1 b1", 0) // it does not know yet
+	c.expect(1, "-1 a1 b1", 3)
 	c.pass(electionTicks)
 	c.expect(1, "-1 a1 b1 -2", 4)
 }
 
 // If the leader dies, someone else takes over.
 func TestTheNextLeader(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.pass(electionTicks)
 	c.add(1, "a")
 	c.deliver()
@@ -503,7 +545,7 @@ func TestTheNextLeader(t *testing.T) {
 // A broker has one vote per term. It remembers what it did with it, even if it
 // is killed right after.
 func TestOneVotePerTerm(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	b := c.broker(1)
 	ask := func(from int32, term int64) bool {
 		t.Helper()
@@ -541,7 +583,7 @@ func TestOneVotePerTerm(t *testing.T) {
 
 // Most of the brokers have to say yes, in this election and not in another one.
 func TestWhichAnswersAreVotes(t *testing.T) {
-	r := newRaft(1, []int32{2, 3, 4, 5}, 4, nobody, nil, func(int) int { return 0 })
+	r := rulesFor(1, []int32{2, 3, 4, 5}, 4, nobody, nil, func(int) int { return 0 })
 	r.stand()
 	r.receive(message{from: 2, to: 1, term: 5, body: voteAnswer{yes: true}})
 	r.stand() // that was not enough, so it tries again in term 6
@@ -564,7 +606,7 @@ func TestWhichAnswersAreVotes(t *testing.T) {
 
 // Whoever gives its vote away gives the other one some time to win.
 func TestPatienceAfterAVote(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	for range electionTicks - 1 {
 		c.tick(1)
 	}
@@ -594,7 +636,7 @@ func TestNoVoteForAJournalThatIsBehind(t *testing.T) {
 		{lastNumber: 0, lastTerm: 0, want: false},
 	} {
 		for _, trial := range []bool{true, false} {
-			r := newRaft(1, []int32{2, 3}, 4, nobody, journal, func(int) int { return 0 })
+			r := rulesFor(1, []int32{2, 3}, 4, nobody, journal, func(int) int { return 0 })
 			r.receive(message{from: 2, to: 1, term: 5, body: voteRequest{trial: trial, lastNumber: c.lastNumber, lastTerm: c.lastTerm}})
 			answer := r.takeAnswers()[0].body.(voteAnswer)
 			if answer.yes != c.want || answer.trial != trial {
@@ -609,7 +651,7 @@ func TestNoVoteForAJournalThatIsBehind(t *testing.T) {
 // that count. Now it leads in an old term, without those changes. That does no
 // harm, because nobody listens to it.
 func TestALateWinner(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.stand(1)
 	c.arrive(c.underWay[1]) // broker 3 votes for it
 	late := c.underWay[2]
@@ -638,7 +680,7 @@ func TestALateWinner(t *testing.T) {
 // Before an election a broker asks whether it would win. The others say yes
 // only if they do not hear from a leader either.
 func TestAskingFirst(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.pass(electionTicks)
 	b := c.broker(2)
 	yes := func(from int32) bool {
@@ -672,7 +714,7 @@ func TestAskingFirst(t *testing.T) {
 
 	// The leader itself knows that it is there, even if it took it long to win
 	// the election.
-	c = newCluster(t, 3)
+	c = newPretendCluster(t, 3)
 	c.stand(2)
 	for range electionTicks + 2 {
 		c.tick(2)
@@ -689,7 +731,7 @@ func TestAskingFirst(t *testing.T) {
 // A broker is cut off from the others for a long time. When it comes back, it
 // follows again, and the leader stays the leader.
 func TestABrokerThatWasCutOffUpsetsNobody(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.pass(electionTicks + 1)
 	c.cutOff(3)
 	c.pass(20 * electionTicks)
@@ -711,7 +753,7 @@ func TestABrokerThatWasCutOffUpsetsNobody(t *testing.T) {
 // A leader that does not hear from most of the others cannot do anything any
 // more. It stops, so that clients look for another one.
 func TestALeaderThatIsAloneStops(t *testing.T) {
-	c := newCluster(t, 5)
+	c := newPretendCluster(t, 5)
 	c.pass(electionTicks)
 	c.expectRole(1, leading, 1)
 	c.kill(4)
@@ -748,7 +790,7 @@ func TestALeaderThatIsAloneStops(t *testing.T) {
 // Two brokers stand for election at the same moment, and the votes are split.
 // Nobody wins. Then one of them loses its patience before the other.
 func TestSplitVotes(t *testing.T) {
-	c := newCluster(t, 4)
+	c := newPretendCluster(t, 4)
 	c.stand(1)
 	c.stand(2)
 	// Each of them gets the vote of one more broker, and three are needed.
@@ -765,7 +807,7 @@ func TestSplitVotes(t *testing.T) {
 
 func TestPatience(t *testing.T) {
 	random := rand.New(rand.NewSource(1))
-	r := newRaft(1, []int32{2, 3}, 0, nobody, nil, random.Intn)
+	r := rulesFor(1, []int32{2, 3}, 0, nobody, nil, random.Intn)
 	seen := make(map[int]bool)
 	for range 1000 {
 		ticks := 0
@@ -784,7 +826,7 @@ func TestPatience(t *testing.T) {
 // ---- copying the journal ----
 
 func TestCopyingTheJournal(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.elect(1)
 	c.add(1, "a", "b")
 	c.expect(1, "-1 a1 b1", 1) // so far only the leader has them
@@ -803,7 +845,7 @@ func TestCopyingTheJournal(t *testing.T) {
 // While a broker has not answered, more changes get in line. They all go out
 // with the next request.
 func TestChangesShareARequest(t *testing.T) {
-	c := newCluster(t, 2)
+	c := newPretendCluster(t, 2)
 	c.elect(1)
 	c.add(1, "a")
 	for _, change := range []string{"b", "c", "d"} {
@@ -830,7 +872,7 @@ func TestChangesShareARequest(t *testing.T) {
 // Whatever gets lost is sent again with the next tick.
 func TestLostMessages(t *testing.T) {
 	for _, lost := range []string{"the request", "the answer"} {
-		c := newCluster(t, 2)
+		c := newPretendCluster(t, 2)
 		c.elect(1)
 		c.add(1, "a")
 		if lost == "the answer" {
@@ -853,7 +895,7 @@ func TestLostMessages(t *testing.T) {
 // A broker is slow, and does not answer for a while. The leader does not send
 // it the same changes again and again, only signs of life.
 func TestASlowBroker(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.elect(1)
 	c.add(1, "a", "b")
 	var slow []message // what broker 3 has not read yet
@@ -897,7 +939,7 @@ func TestASlowBroker(t *testing.T) {
 
 // A broker that has nothing yet gets a long journal in several pieces.
 func TestALongJournalIsSentInPieces(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.kill(3)
 	c.elect(1)
 	for range 10 {
@@ -939,7 +981,7 @@ func TestALongJournalIsSentInPieces(t *testing.T) {
 // A broker was away, and meanwhile there are new changes and even a new leader.
 // It is sent what it misses, and not everything.
 func TestOnlyWhatIsMissingIsSent(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.elect(1)
 	c.add(1, "a", "b", "c")
 	c.deliver()
@@ -968,7 +1010,7 @@ func TestOnlyWhatIsMissingIsSent(t *testing.T) {
 // paper: a leader in term 8, and six others that miss changes, or have some
 // that never counted, or both. In the end everyone has what the leader has.
 func TestJournalsThatWentSeparateWays(t *testing.T) {
-	c := newCluster(t, 7)
+	c := newPretendCluster(t, 7)
 	for i, terms := range [][]int64{
 		{1, 1, 1, 4, 4, 5, 5, 6, 6, 6}, // the leader
 		{1, 1, 1, 4, 4, 5, 5, 6, 6},
@@ -1010,7 +1052,7 @@ func TestJournalsThatWentSeparateWays(t *testing.T) {
 // have a new one. What the old leader still added never counts, and when it
 // comes back, it is replaced.
 func TestAnOldLeaderComesBack(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.elect(1)
 	c.cutOff(1)
 	c.add(1, "x", "y")
@@ -1032,7 +1074,7 @@ func TestAnOldLeaderComesBack(t *testing.T) {
 // A request arrives a second time, long after the first. The broker has newer
 // changes by now, and they stay.
 func TestAnOldRequestTakesNothingAway(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.elect(1)
 	c.add(1, "a")
 	old := slices.Clone(c.underWay)
@@ -1062,7 +1104,7 @@ func TestAnOldRequestTakesNothingAway(t *testing.T) {
 // When the first leader leads again, that answer is not true any more, even if
 // it arrives only now.
 func TestAnAnswerFromAnEarlierTerm(t *testing.T) {
-	r := newRaft(1, []int32{2, 3}, 0, nobody, nil, func(int) int { return 0 })
+	r := rulesFor(1, []int32{2, 3}, 0, nobody, nil, func(int) int { return 0 })
 	lead := func() {
 		r.stand()
 		r.receive(message{from: 3, to: 1, term: r.term, body: voteAnswer{yes: true}})
@@ -1096,7 +1138,7 @@ func TestAnAnswerFromAnEarlierTerm(t *testing.T) {
 // A broker led, and was killed and started again. Now it follows, and answers
 // to what it sent before that are none of its business.
 func TestAnAnswerToAnEarlierLife(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.stand(1)
 	c.deliverVotes()
 	c.expectRole(1, leading, 1)
@@ -1111,13 +1153,13 @@ func TestAnAnswerToAnEarlierLife(t *testing.T) {
 // What is in a message stays as it was, whatever the broker that sent it does
 // with its journal later.
 func TestAMessageStaysAsItIs(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.elect(1)
 	c.add(1, "x", "y")
 	request := c.underWay[0]
 	r := c.broker(1).raft
 	r.receive(message{from: 3, to: 1, term: 2, body: appendRequest{after: 1, afterTerm: 1, entries: []entry{{number: 2, term: 2, change: []byte("a")}}}})
-	if got := showAll(r.entries); got != "-1 a2" {
+	if got := showAll(r.entries[1:]); got != "-1 a2" {
 		t.Fatalf("the journal is %q, want %q", got, "-1 a2")
 	}
 	if got := showAll(request.body.(appendRequest).entries); got != "x1 y1" {
@@ -1131,7 +1173,7 @@ func TestAMessageStaysAsItIs(t *testing.T) {
 // that for an old answer, or it would wait for ever.
 func TestTryingAgain(t *testing.T) {
 	journal := []entry{{number: 1, term: 1}, {number: 2, term: 2}, {number: 3, term: 2}, {number: 4, term: 2}}
-	r := newRaft(1, []int32{2, 3}, 4, nobody, journal, func(int) int { return 0 })
+	r := rulesFor(1, []int32{2, 3}, 4, nobody, journal, func(int) int { return 0 })
 	r.stand()
 	r.receive(message{from: 2, to: 1, term: 5, body: voteAnswer{yes: true}})
 	r.takeRequests()
@@ -1154,11 +1196,158 @@ func TestTryingAgain(t *testing.T) {
 	}
 }
 
+// ---- old changes ----
+
+// A broker with a checkpoint does not need what is in it any more. Its journal
+// then begins somewhere in the middle, and everything goes on as before.
+func TestForgettingOldChanges(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.add(1, "a", "b", "c", "d")
+	c.deliver()
+	c.pass(1)
+	c.makeCheckpoint(1, 5)
+	c.makeCheckpoint(2, 3)
+	for id, want := range map[int32]string{1: "-1", 2: "-1 c1 d1", 3: "-1 -1 a1 b1 c1 d1"} {
+		entries := c.broker(id).raft.entries
+		if id == 3 {
+			entries = append([]entry{{term: 1}}, entries[1:]...) // "change 0"
+		}
+		if got := showAll(entries); got != want {
+			t.Errorf("broker %d still has the changes %q, want %q", id, got, want)
+		}
+	}
+
+	// It does not matter who leads, and who was killed in between.
+	c.add(1, "e")
+	c.deliver()
+	c.elect(2)
+	c.add(2, "f")
+	c.deliver()
+	c.restart(1)
+	c.elect(3)
+	c.elect(1)
+	c.add(1, "g")
+	c.deliver()
+	c.pass(1)
+	for id := int32(1); id <= 3; id++ {
+		c.expect(id, "-1 a1 b1 c1 d1 e1 -2 f2 -3 -4 g4", 11)
+	}
+
+	// To forget something twice makes no difference.
+	r := c.broker(1).raft
+	r.forget(5)
+	r.forget(2)
+	if first := r.entries[0].number; first != 5 {
+		t.Errorf("the oldest change is number %d, want 5", first)
+	}
+
+	// The point of it all is to have the memory back.
+	for range 1000 {
+		r.add([]byte("h"))
+	}
+	r.forget(r.last())
+	if room := cap(r.entries); room > 10 {
+		t.Errorf("one change is left, and there is still memory for %d", room)
+	}
+}
+
+// A broker was away for so long that nobody has the changes any more that it
+// needs. The leader only tells it that there is a leader.
+func TestABrokerThatIsTooFarBehind(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.add(1, "a")
+	c.deliver()
+	c.pass(1)
+	c.kill(3)
+	c.add(1, "b", "c")
+	c.deliver()
+	c.makeCheckpoint(1, 3) // it still has c, but not b, and that is what broker 3 needs
+	c.start(3)
+
+	requests := 0
+	c.watch = func(m message) {
+		if request, ok := m.body.(appendRequest); ok && m.to == 3 {
+			requests++
+			if len(request.entries) > 0 {
+				t.Errorf("the leader sent %q, and that does not fit to what broker 3 has", showAll(request.entries))
+			}
+		}
+	}
+	c.pass(5 * electionTicks)
+	c.expectRole(1, leading, 1)
+	c.expectRole(3, following, 1)
+	c.expect(3, "-1 a1", 0)
+	if requests != 5*electionTicks {
+		t.Errorf("the leader sent %d requests in %d ticks", requests, 5*electionTicks)
+	}
+	if !c.broker(1).raft.peer(3).lost || c.broker(1).raft.peer(2).lost {
+		t.Errorf("the leader does not know which of the others is too far behind")
+	}
+	c.watch = nil
+
+	// Broker 2 has not forgotten anything yet. When it leads, broker 3 gets
+	// everything.
+	c.elect(2)
+	c.pass(2)
+	c.expect(3, "-1 a1 b1 c1 -2", 5)
+}
+
+// It can look as if a broker were too far behind, and it is not. Here broker 3
+// has a change at the end of its journal that does not count. It asks the
+// leader to go on after the last change that does as far as it knows, and the
+// leader has forgotten that one.
+func TestABrokerThatOnlySeemsToBeTooFarBehind(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(3)
+	c.add(3, "a", "b")
+	c.deliver()
+	c.pass(1)
+	c.cutOff(3)
+	c.add(3, "x")
+	c.elect(1)
+	c.elect(1)   // the leader thinks that all have the change from its last term
+	c.restart(3) // and broker 3 does not know any more what counts
+	c.makeCheckpoint(1, 3)
+	c.heal()
+	c.watch = func(message) {
+		if c.broker(1).raft.peer(3).lost {
+			t.Errorf("the leader says that broker 3 is too far behind, and it is not")
+		}
+	}
+	c.pass(1)
+	if !c.broker(1).raft.tooFarBehind(c.broker(1).raft.peer(3)) {
+		t.Errorf("this story does not show what it is meant to show")
+	}
+	c.pass(3)
+	c.expect(3, "-1 a1 b1 -2 -3", 5)
+}
+
+// A request arrives that is about changes that this broker has forgotten. It
+// does not know any more what they were, but it knows that they counted. So
+// they are what the leader has, too.
+func TestARequestAboutSomethingForgotten(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	old := message{from: 1, to: 2, term: 1, body: appendRequest{entries: []entry{{number: 1, term: 1}}}}
+	c.add(1, "a", "b", "c")
+	c.deliver()
+	c.pass(1)
+	c.makeCheckpoint(2, 3)
+	r := c.broker(2).raft
+	r.receive(old)
+	if answer := r.takeAnswers()[0].body.(appendAnswer); answer != (appendAnswer{fits: true, has: 4}) {
+		t.Errorf("the answer is %+v, want that it has 4 changes", answer)
+	}
+	c.expect(2, "-1 a1 b1 c1", 4)
+}
+
 // ---- which changes count ----
 
 func TestMostOfTheBrokersHaveToHaveIt(t *testing.T) {
 	for _, c := range []struct{ brokers, answers int }{{1, 0}, {2, 1}, {3, 1}, {4, 2}, {5, 2}, {6, 3}, {7, 3}} {
-		cluster := newCluster(t, c.brokers)
+		cluster := newPretendCluster(t, c.brokers)
 		cluster.elect(1)
 		cluster.add(1, "a")
 		for i := range c.brokers - 1 {
@@ -1184,7 +1373,7 @@ func TestMostOfTheBrokersHaveToHaveIt(t *testing.T) {
 // The leader's own copy counts only when it is on its disk. Until then the
 // others have to do it without the leader.
 func TestTheLeadersOwnDisk(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.elect(1)
 	r := c.broker(1).raft
 	r.add([]byte("a"))
@@ -1212,7 +1401,7 @@ func TestTheLeadersOwnDisk(t *testing.T) {
 // that place can win the next election, and replace it.
 func TestAChangeFromAnEarlierTerm(t *testing.T) {
 	for _, moreIsCopied := range []bool{false, true} {
-		c := newCluster(t, 5)
+		c := newPretendCluster(t, 5)
 		c.maxAppend = 1 // one change at a time
 		for _, b := range c.brokers {
 			b.raft.maxAppend = 1
@@ -1275,13 +1464,13 @@ func TestAChangeFromAnEarlierTerm(t *testing.T) {
 	}
 }
 
-func (c *cluster) restart(id int32) {
+func (c *pretendCluster) restart(id int32) {
 	c.kill(id)
 	c.start(id)
 }
 
 // deliverVotes lets the messages of an election arrive. All others get lost.
-func (c *cluster) deliverVotes() {
+func (c *pretendCluster) deliverVotes() {
 	for len(c.underWay) > 0 {
 		m := c.underWay[0]
 		c.underWay = c.underWay[1:]
@@ -1294,7 +1483,7 @@ func (c *cluster) deliverVotes() {
 
 // giveOne lets a broker get one more change from the leader, and lets the
 // leader know that. All other messages get lost.
-func (c *cluster) giveOne(leader, to int32) {
+func (c *pretendCluster) giveOne(leader, to int32) {
 	had := len(c.broker(to).journal)
 	for c.tick(leader); len(c.broker(to).journal) == had; {
 		m := c.underWay[0]
@@ -1312,7 +1501,7 @@ func (c *cluster) giveOne(leader, to int32) {
 // journal than what it was just told, and nobody has said that this is right.
 func TestWhatNobodyVouchedForDoesNotCount(t *testing.T) {
 	journal := []entry{{number: 1, term: 1}, {number: 2, term: 1, change: []byte("x")}, {number: 3, term: 1, change: []byte("y")}}
-	r := newRaft(1, []int32{2, 3}, 2, nobody, journal, func(int) int { return 0 })
+	r := rulesFor(1, []int32{2, 3}, 2, nobody, journal, func(int) int { return 0 })
 	r.receive(message{from: 2, to: 1, term: 2, body: appendRequest{after: 1, afterTerm: 1, committed: 3}})
 	if r.committed != 1 {
 		t.Errorf("%d changes count, want 1", r.committed)
@@ -1328,7 +1517,7 @@ func TestWhatNobodyVouchedForDoesNotCount(t *testing.T) {
 }
 
 func TestEveryChangeIsReturnedOnce(t *testing.T) {
-	c := newCluster(t, 1)
+	c := newPretendCluster(t, 1)
 	c.elect(1)
 	r := c.broker(1).raft
 	for _, want := range []string{"a1", "b1 c1", ""} {
@@ -1345,7 +1534,7 @@ func TestEveryChangeIsReturnedOnce(t *testing.T) {
 // ---- what must never happen ----
 
 func TestMessagesFromStrangers(t *testing.T) {
-	r := newRaft(1, []int32{2, 3}, 1, nobody, nil, func(int) int { return 0 })
+	r := rulesFor(1, []int32{2, 3}, 1, nobody, nil, func(int) int { return 0 })
 	r.receive(message{from: 4, to: 1, term: 9, body: voteRequest{}})
 	if r.term != 1 || len(r.takeAnswers()) != 0 {
 		t.Errorf("a broker that nobody knows began term %d, and got an answer", r.term)
@@ -1366,7 +1555,7 @@ func TestStoppingWhenTheRulesAreBroken(t *testing.T) {
 		do()
 	}
 
-	c := newCluster(t, 3)
+	c := newPretendCluster(t, 3)
 	c.elect(1)
 	r := c.broker(1).raft
 	expectPanic("a second leader in the same term", "brokers 1 and 2 both lead in term 1", func() {
