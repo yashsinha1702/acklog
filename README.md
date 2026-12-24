@@ -872,6 +872,27 @@ to many partitions six times as fast. It has two prices:
   waiting for the disk it notices it most: 368,000 messages a second, where it
   was 899,000.
 
+**Three brokers.** Here the broker that the producers send to leads two others,
+and answers when two of the three have the messages on their disks. Measured on
+24 Dec 2026, in turns with a single broker. (That one is as fast as it was
+before there could be others.) Messages per second:
+
+| | 1 producer | 8 producers | 64 producers |
+|---|---|---|---|
+| one broker | 36,000 | 148,000 | 392,000 |
+| three brokers | 22,000 | 56,000 | 198,000 |
+| one broker, with a pretended disk that takes 2 ms | 4,100 | 16,100 | 111,000 |
+| three brokers, each with such a disk | 3,800 | 11,400 | 76,000 |
+
+In the first two rows the three brokers share two processor cores and one disk,
+and all of them have to do the whole work. The last two rows are closer to three
+computers. A lone producer hardly notices there that it waits for two disks,
+because they work at the same time. What is still missing is a real network
+between the brokers.
+
+And when the leader dies? I killed it 40 times. The next message could be stored
+0.9 to 1.7 seconds later, half of the times within 1.2 seconds.
+
 **Reading.** One consumer that asks for 1 MB at a time gets about 3,900,000
 messages a second, 450 MB a second. The journal has no part in reading.
 
