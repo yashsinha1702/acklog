@@ -88,9 +88,12 @@ func (s *Server) createTopic(t newTopic, checkOnly bool) (int16, string) {
 		return errorInvalidPartitions, fmt.Sprintf("the number of partitions must be between 1 and %d", maxPartitions)
 	}
 
-	// There is one broker, so there can only be one copy of each partition.
-	if t.replicationFactor != -1 && t.replicationFactor != 1 {
-		return errorInvalidReplicationFactor, "the replication factor must be 1, because there is only one broker"
+	// Every broker has a copy of everything. A client can ask for fewer copies,
+	// and gets more than it asked for. It cannot get more copies than there are
+	// brokers.
+	brokers := s.cluster.size()
+	if t.replicationFactor != -1 && (t.replicationFactor < 1 || int32(t.replicationFactor) > brokers) {
+		return errorInvalidReplicationFactor, fmt.Sprintf("the replication factor must be between 1 and the number of brokers, which is %d", brokers)
 	}
 
 	return s.topics.create(t.name, int(partitions), checkOnly)

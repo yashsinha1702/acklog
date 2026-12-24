@@ -144,10 +144,10 @@ func TestAnyBrokerCanBeAsked(t *testing.T) {
 	ids := make(map[int64]bool)
 	for id := range c.all() {
 		name := fmt.Sprint("topic-", id)
-		if got := createOne(t, c.server(id), createTopicsRequest(4, name, 2, 1, false)); got.errorCode != errorNone {
+		if got := createOne(t, c.server(id), createTopicsRequest(4, name, 2, 3, false)); got.errorCode != errorNone {
 			t.Errorf("creating a topic at broker %d: error %d (%s)", id, got.errorCode, got.message)
 		}
-		if got := createOne(t, c.server(id), createTopicsRequest(4, name, 2, 1, false)); got.errorCode != errorTopicAlreadyExists {
+		if got := createOne(t, c.server(id), createTopicsRequest(4, name, 2, 3, false)); got.errorCode != errorTopicAlreadyExists {
 			t.Errorf("creating it again: error %d, want %d", got.errorCode, errorTopicAlreadyExists)
 		}
 		if _, found := c.storage(leader).topics.get(name); !found {
@@ -160,6 +160,26 @@ func TestAnyBrokerCanBeAsked(t *testing.T) {
 		ids[got.producerID] = true
 	}
 	c.expectCopies(leader)
+}
+
+// A topic cannot have more copies than there are brokers. It can have fewer, as
+// far as the client is concerned.
+func TestCopiesOfATopic(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	for copies, want := range map[int16]int16{
+		-1: errorNone, 0: errorInvalidReplicationFactor, 1: errorNone, 2: errorNone, 3: errorNone, 4: errorInvalidReplicationFactor,
+	} {
+		if got := createOne(t, c.server(leader), createTopicsRequest(4, fmt.Sprint("copies-", copies), 1, copies, false)); got.errorCode != want {
+			t.Errorf("a topic with %d copies: error %d (%s), want %d", copies, got.errorCode, got.message, want)
+		}
+	}
+	for _, topic := range c.storage(leader).topics.all() {
+		got := decodeMetadata(t, 6, c.ask(leader, metadataRequest(6, []string{topic.name})))
+		if !slices.Equal(got.whoLeads[0].replicas, []int32{1, 2, 3}) {
+			t.Errorf("%s has copies on the brokers %v, want all three", topic.name, got.whoLeads[0].replicas)
+		}
+	}
 }
 
 // The leader dies, and at that very moment clients ask the others. They do not
@@ -208,7 +228,7 @@ func TestRequestsWaitForTheNextLeader(t *testing.T) {
 			}
 			return ""
 		})
-		ask("CreateTopics", createTopicsRequest(4, fmt.Sprint("topic-", round), 1, 1, false), func(response []byte) string {
+		ask("CreateTopics", createTopicsRequest(4, fmt.Sprint("topic-", round), 1, 3, false), func(response []byte) string {
 			if got := decodeCreateTopics(t, response)[0]; got.errorCode != errorNone && got.errorCode != errorTopicAlreadyExists {
 				return fmt.Sprintf("error %d (%s)", got.errorCode, got.message)
 			}
