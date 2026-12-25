@@ -1,9 +1,9 @@
 """Checks that clients find the broker that leads, and that they carry on when it
-is killed, or cut off from the others, and when brokers lose their disks. The
-client is librdkafka, through the confluent-kafka package.
+is killed, or cut off from the others, or when its disk hangs, and when brokers
+lose their disks. The client is librdkafka, through the confluent-kafka package.
 
-It starts three brokers of its own (see three_brokers.py), and takes about four
-minutes:
+It starts three brokers of its own (see three_brokers.py), and takes about seven
+minutes. The disk only hangs if there is strace on this computer:
 
     go build -o acklog .                              in the folder above
     python failover_librdkafka.py ../acklog           uses 127.0.0.1:9192 to 9194
@@ -11,18 +11,21 @@ minutes:
 """
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
 from collections import Counter, defaultdict
 
-from confluent_kafka import AcknowledgeType, Consumer, KafkaException, Producer, ShareConsumer, TopicPartition
+from confluent_kafka import AcknowledgeType, Consumer, KafkaError, KafkaException, Producer, ShareConsumer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
 
 from three_brokers import Brokers
 
 KILLS = 6
 CUTS = 4
+DEAF = 3
+HANGS = 5
 DISKS = 3
 failed = False
 
@@ -133,7 +136,7 @@ class Clients:
         """For each kind of client: the longest time after this moment in which it
         got nothing done."""
         with self.lock:
-            everyone = [list(self.stored.values()), sum(self.read.values(), []), sum(self.taken.values(), [])]
+            everyone = [list(self.stored.values()), *([t for times in seen.values() for t in times] for seen in (self.read, self.taken))]
         longest = []
         for times in everyone:
             times = sorted([since, *(t for t in times if t > since), time.time()])
@@ -156,10 +159,26 @@ class Clients:
             thread.join()
 
 
-def show_pauses(when, pauses, limit):
+def again_and_again(topic, when, how_often, harm, repair, seconds, limit):
+    """Lets clients work, and meanwhile something bad happens to the leader, for a
+    few seconds, again and again. Checks that nobody has to wait for longer than
+    the limit, and that nothing is missing in the end."""
+    admin.create_topics([NewTopic(topic, num_partitions=4, replication_factor=3)])[topic].result(timeout=10)
+    clients = Clients(topic)
+    time.sleep(6)
+    pauses = []
+    for _ in range(how_often):
+        leader = brokers.leader()
+        began = time.time()
+        harm(leader)
+        time.sleep(seconds)
+        pauses.append(clients.pauses(began))
+        repair()
+        time.sleep(3)
     for who, times in zip(["the producer has to wait", "the consumer group pauses", "the share group pauses"], zip(*pauses)):
         times = sorted(times)
-        check(times[-1] < limit, f"when the leader is {when}, {who} for {times[0]:.1f} to {times[-1]:.1f} seconds")
+        check(times[-1] < limit, f"when {when}, {who} for {times[0]:.1f} to {times[-1]:.1f} seconds")
+    expect_everything(clients, f"{when}, {how_often} times")
 
 
 def everything_in(topic):
@@ -172,12 +191,22 @@ def everything_in(topic):
         message = consumer.poll(30)
         if message is None:
             break
-        if message.error():
-            ended.add(message.partition())
-        else:
+        if not message.error():
             found[message.partition()].append(int(message.value()))
+        elif message.error().code() == KafkaError._PARTITION_EOF:
+            ended.add(message.partition())
     consumer.close()
     return found
+
+
+def mistakes(found, stored):
+    """Compares the messages that a topic has with those that it should have. Returns
+    what is wrong, or nothing."""
+    if found == [[n for n in stored if n % 4 == p] for p in range(4)]:
+        return ""
+    times = Counter(n for numbers in found for n in numbers)
+    missing, twice = sorted(set(stored) - set(times)), sorted(n for n in times if times[n] > 1)
+    return f"{len(missing)} are missing {missing[:5]}, {len(twice)} are there more than once {twice[:5]}, or the order is wrong"
 
 
 def send_a_lot(topic):
@@ -207,9 +236,9 @@ def expect_everything(clients, what):
     """Checks that nothing is missing, after the leader was gone for a while."""
     clients.stop()
     stored = sorted(clients.stored)
-    found = everything_in(clients.topic)
-    check(found == [[n for n in stored if n % 4 == p] for p in range(4)] and not clients.problems,
-          f"{what}: all {len(stored)} messages are stored, each once and in order {dict(clients.problems) or ''}")
+    wrong = mistakes(everything_in(clients.topic), stored)
+    check(not wrong and not clients.problems,
+          f"{what}: all {len(stored)} messages are stored, each once and in order {wrong} {dict(clients.problems) or ''}")
     again = sum(len(times) > 1 for times in clients.read.values())
     check(set(clients.read) == set(stored), f"the consumer group has read all of them, and {again} more than once")
     # An acknowledgement can be stored although the consumer never hears about it.
@@ -231,10 +260,10 @@ try:
     leader = brokers.leader()
     other = leader % 3 + 1
     admin = AdminClient({"bootstrap.servers": brokers.addresses[other - 1], "logger": quiet})
-    admin.create_topics([NewTopic("killed", num_partitions=4, replication_factor=3)])["killed"].result(timeout=10)
+    admin.create_topics([NewTopic("first", num_partitions=4, replication_factor=3)])["first"].result(timeout=10)
     time.sleep(0.5)  # until the leader has heard from everyone
     cluster = admin.list_topics(timeout=10)
-    partitions = cluster.topics["killed"].partitions.values()
+    partitions = cluster.topics["first"].partitions.values()
     check(sorted(cluster.brokers) == [1, 2, 3] and cluster.controller_id == leader
           and len(partitions) == 4 and all((p.leader, p.replicas, p.isrs) == (leader, [1, 2, 3], [1, 2, 3]) for p in partitions),
           f"a client that only knows broker {other} creates a topic, and hears that broker {leader} leads and all three have a copy")
@@ -244,38 +273,13 @@ try:
     except KafkaException as error:
         check(error.args[0].name() == "INVALID_REPLICATION_FACTOR", f"4 copies are too many for 3 brokers: {error.args[0].str()}")
 
-    # ---- the leader is killed, again and again ----
-    clients = Clients("killed")
-    time.sleep(6)
-    pauses = []
-    for _ in range(KILLS):
-        leader = brokers.leader()
-        killed = time.time()
-        brokers.kill(leader)
-        time.sleep(10)
-        pauses.append(clients.pauses(killed))
-        brokers.start()
-        time.sleep(2)
-    show_pauses("killed", pauses, 8)
-    expect_everything(clients, f"the leader was killed {KILLS} times")
+    # ---- something bad happens to the leader, again and again ----
+    again_and_again("killed", "the leader is killed", KILLS, brokers.kill, brokers.start, seconds=10, limit=8)
 
-    # ---- the leader is cut off from the other brokers ----
-    # Clients can still reach it. It has to send them away, although it does not
-    # know who leads now.
-    admin.create_topics([NewTopic("cut", num_partitions=4, replication_factor=3)])["cut"].result(timeout=10)
-    clients = Clients("cut")
-    time.sleep(6)
-    pauses = []
-    for _ in range(CUTS):
-        leader = brokers.leader()
-        cut = time.time()
-        brokers.cut(leader)
-        time.sleep(12)
-        pauses.append(clients.pauses(cut))
-        brokers.mend()
-        time.sleep(3)
-    show_pauses("cut off for 12 seconds", pauses, 11)
-    expect_everything(clients, f"the leader was cut off {CUTS} times")
+    # Now clients can still reach the old leader. It has to send them away, although
+    # it does not know who leads.
+    again_and_again("cut", "the leader is cut off", CUTS, brokers.cut, brokers.mend, seconds=12, limit=11)
+    again_and_again("deaf", "the leader does not hear the others", DEAF, brokers.deafen, brokers.mend, seconds=12, limit=11)
 
     # ---- two of three brokers are down ----
     # Nothing can be stored then, and nobody is told that it is.
@@ -307,6 +311,17 @@ try:
     logged = brokers.logged()
     check(not logged, f"the brokers have nothing to complain about {logged[:5] or ''}")
 
+    # ---- the disk of the leader hangs ----
+    # It is up, and connected to everyone, and cannot do anything.
+    if shutil.which("strace"):
+        again_and_again("hangs", "the disk of the leader hangs", HANGS, brokers.hang, brokers.mend, seconds=12, limit=8)
+        known = ("the disk has not answered for", "the disk has answered after")
+        lines = brokers.logged()
+        check(all(sum(k in line for line in lines) >= HANGS for k in known) and all(any(k in line for k in known) for line in lines),
+              f"the brokers say so, and nothing else {[line for line in lines if not any(k in line for k in known)][:5] or ''}")
+    else:
+        print("SKIPPED what happens when the disk of the leader hangs: this needs strace")
+
     # ---- one broker after the other loses its disk ----
     # It comes back with an empty folder, and gets everything from the leader. Clients
     # do not notice that. Then it is needed: the leader is killed.
@@ -335,9 +350,10 @@ try:
     check(max(times) < 30, f"a broker that has lost its disk had everything again after {min(times):.1f} to {max(times):.1f} seconds, "
                            f"in the end that was {size / 1e6:.0f} MB")
     check(max(waits) < 1.5, f"meanwhile, the producer had to wait for {min(waits):.2f} to {max(waits):.2f} seconds")
-    show_pauses("killed after that", needing, 8)
+    times = sorted(max(pauses) for pauses in needing)
+    check(times[-1] < 8, f"when the leader is killed after that, nobody has to wait for more than {times[-1]:.1f} seconds")
     expect_everything(clients, f"{DISKS} brokers have lost their disks, and after each the leader was killed")
-    logged = brokers.logged()[len(logged):]
+    logged = brokers.logged()
     known = ("too far behind", "the copy was complete", "has started with an empty folder")
     check(sum("the copy was complete" in line for line in logged) >= DISKS and all(any(k in line for k in known) for line in logged),
           f"the brokers say so, and nothing else {[line for line in logged if not any(k in line for k in known)][:5] or ''}")

@@ -1,19 +1,22 @@
 // Checks that clients find the broker that leads, and that they carry on when
-// it is killed, or cut off from the others. The client is kafkajs.
+// it is killed, or cut off from the others, or when its disk hangs. The client
+// is kafkajs.
 //
 // It has three brokers started for it (see three_brokers.py), and takes about
-// two and a half minutes:
+// three and a half minutes. The disk only hangs if there is strace on this
+// computer:
 //
 //   go build -o acklog .                     in the folder above
 //   node failover.mjs ../acklog              uses 127.0.0.1:9192 to 9194
 //   node failover.mjs ../acklog 9292         other ports
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { Kafka, logLevel } from 'kafkajs'
 
 const KILLS = 5
 const CUTS = 3
+const HANGS = spawnSync('strace', ['--version']).status === 0 ? 4 : 0
 const program = process.argv[2]
 if (!program) {
   console.log('usage: node failover.mjs ../acklog [first port]')
@@ -103,7 +106,12 @@ function longestPause(times, since) {
 // group. So whatever happens is put right after 5 seconds, and then the consumer
 // is told that it is with the wrong broker.
 await pause(6000)
-for (const [when, howOften, harm, repair] of [['killed', KILLS, 'kill', 'start'], ['cut off', CUTS, 'cut', 'mend']]) {
+for (const [when, howOften, harm, repair] of [['the leader is killed', KILLS, 'kill', 'start'],
+  ['the leader is cut off', CUTS, 'cut', 'mend'], ['the disk of the leader hangs', HANGS, 'hang', 'mend']]) {
+  if (!howOften) {
+    console.log(`SKIPPED what happens when ${when}`)
+    continue
+  }
   const pauses = []
   for (let i = 0; i < howOften; i++) {
     const began = Date.now()
@@ -115,7 +123,7 @@ for (const [when, howOften, harm, repair] of [['killed', KILLS, 'kill', 'start']
   }
   for (const [who, i, limit] of [['the producer has to wait', 0, 8], ['the consumer group pauses', 1, 15]]) {
     const times = pauses.map((p) => p[i]).sort((a, b) => a - b)
-    check(times.at(-1) < limit, `when the leader is ${when}, ${who} for ${times[0].toFixed(1)} to ${times.at(-1).toFixed(1)} seconds`)
+    check(times.at(-1) < limit, `when ${when}, ${who} for ${times[0].toFixed(1)} to ${times.at(-1).toFixed(1)} seconds`)
   }
 }
 
@@ -136,7 +144,7 @@ await reader.disconnect()
 
 const numbers = [...stored.keys()].sort((a, b) => a - b)
 check(found.every((messages, p) => String(messages) === String(numbers.filter((n) => n % 4 === p))),
-  `after ${KILLS} kills and ${CUTS} cuts all ${stored.size} messages are stored, each once and in order (the producer gave up ${gaveUp} times, and was asked again)`)
+  `after ${KILLS} kills, ${CUTS} cuts and ${HANGS} hanging disks all ${stored.size} messages are stored, each once and in order (the producer gave up ${gaveUp} times, and was asked again)`)
 const again = [...read.values()].filter((times) => times.length > 1).length
 check(numbers.every((n) => read.has(n)), `the consumer group has read all of them, and ${again} more than once (its consumers restarted themselves ${restarts} times)`)
 
@@ -145,4 +153,6 @@ await admin.disconnect()
 brokers.stdin.end()
 const logged = []
 for (let line = await lines.next(); !line.done; line = await lines.next()) logged.push(line.value)
-check(logged.length === 0, `the brokers have nothing to complain about ${logged.slice(0, 5)}`)
+const others = logged.filter((line) => !line.includes('the disk has'))
+check(logged.filter((line) => line.includes('has not answered')).length >= HANGS && others.length === 0,
+  `the brokers have logged that a disk hangs, and nothing else ${others.slice(0, 5)}`)

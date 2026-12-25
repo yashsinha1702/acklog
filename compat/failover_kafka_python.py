@@ -1,14 +1,16 @@
 """Checks that clients find the broker that leads, and that they carry on when it
-is killed, or cut off from the others. The client is kafka-python.
+is killed, or cut off from the others, or when its disk hangs. The client is
+kafka-python.
 
-It starts three brokers of its own (see three_brokers.py), and takes about two
-minutes:
+It starts three brokers of its own (see three_brokers.py), and takes about three
+minutes. The disk only hangs if there is strace on this computer:
 
     go build -o acklog .                               in the folder above
     python failover_kafka_python.py ../acklog          uses 127.0.0.1:9192 to 9194
     python failover_kafka_python.py ../acklog 9292     other ports
 """
 import logging
+import shutil
 import sys
 import threading
 import time
@@ -21,6 +23,7 @@ from three_brokers import Brokers
 
 KILLS = 5
 CUTS = 3
+HANGS = 4 if shutil.which("strace") else 0
 failed = False
 logging.basicConfig(level=logging.CRITICAL)  # that a broker is gone is not news here
 
@@ -82,7 +85,12 @@ try:
     for thread in threads:
         thread.start()
     time.sleep(6)
-    for when, how_often, harm, repair in ("killed", KILLS, brokers.kill, brokers.start), ("cut off", CUTS, brokers.cut, brokers.mend):
+    for when, how_often, harm, repair in [("the leader is killed", KILLS, brokers.kill, brokers.start),
+                                          ("the leader is cut off", CUTS, brokers.cut, brokers.mend),
+                                          ("the disk of the leader hangs", HANGS, brokers.hang, brokers.mend)]:
+        if not how_often:
+            print("SKIPPED what happens when", when)
+            continue
         pauses = []
         for _ in range(how_often):
             leader = brokers.leader()
@@ -90,12 +98,12 @@ try:
             harm(leader)
             time.sleep(10)
             with lock:
-                pauses.append((longest_pause(list(stored.values()), began), longest_pause(sum(read.values(), []), began)))
+                pauses.append((longest_pause(list(stored.values()), began), longest_pause([t for times in read.values() for t in times], began)))
             repair()
             time.sleep(3)
         for who, times in zip(["the producer has to wait", "the consumer group pauses"], zip(*pauses)):
             times = sorted(times)
-            check(times[-1] < 9, f"when the leader is {when}, {who} for {times[0]:.1f} to {times[-1]:.1f} seconds")
+            check(times[-1] < 9, f"when {when}, {who} for {times[0]:.1f} to {times[-1]:.1f} seconds")
 
     sending.clear()
     threads[0].join()
@@ -116,11 +124,13 @@ try:
             found[at.partition] += [int(m.value) for m in messages]
     everything.close()
     check(found == [[n for n in sorted(stored) if n % 4 == p] for p in range(4)] and not problems,
-          f"after {KILLS} kills and {CUTS} cuts all {len(stored)} messages are stored, each once and in order {dict(problems) or ''}")
+          f"after {KILLS} kills, {CUTS} cuts and {HANGS} hanging disks all {len(stored)} messages are stored, each once and in order {dict(problems) or ''}")
     again = sum(len(times) > 1 for times in read.values())
     check(set(read) == set(stored), f"the consumer group has read all of them, and {again} more than once")
     logged = brokers.logged()
-    check(not logged, f"the brokers have nothing to complain about {logged[:5] or ''}")
+    others = [line for line in logged if "the disk has" not in line]
+    check(sum("has not answered" in line for line in logged) >= HANGS and not others,
+          f"the brokers have logged that a disk hangs, and nothing else {others[:5] or ''}")
 finally:
     sending.clear(), reading.clear()
     brokers.close()

@@ -12,7 +12,9 @@ It prints the addresses, and then it takes these commands, one per line:
     freeze    stop the leader without killing it, so it does not notice that time goes by
     thaw      let it go on
     cut       cut the leader off from the other two; clients can still reach all three
-    mend      put that right again
+    deafen    the leader hears nothing from the other two any more, but they still hear it
+    hang      the disk of the leader does not answer any more (this needs Linux and strace)
+    mend      put the network and the disk right again
     lose      kill a broker that does not lead, and delete everything that it has;
               after "start" it gets it back from the leader
 
@@ -38,6 +40,7 @@ class Wire:
 
     def __init__(self, port):
         self.port = port  # where the other broker is
+        self.back = None  # the wire in the other direction
         self.is_cut = False
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.address = f"127.0.0.1:{self.listener.getsockname()[1]}"
@@ -56,13 +59,14 @@ class Wire:
         except OSError:
             conn.close()  # the other broker is down
             return
-        threading.Thread(target=self.carry, args=(other, conn), daemon=True).start()
+        threading.Thread(target=self.back.carry, args=(other, conn), daemon=True).start()
         self.carry(conn, other)
 
     def carry(self, here, there):
         """Hands on what is sent, until one end hangs up or the wire is cut. A
         connection that was cut stays silent for good: a part of what was sent
         is missing, so the rest would make no sense."""
+        there.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # do not keep small messages back
         try:
             while (data := here.recv(65536)) and not self.is_cut:
                 there.sendall(data)
@@ -85,9 +89,13 @@ class Brokers:
         self.ports = [port, port + 1, port + 2]
         self.addresses = [f"127.0.0.1:{p}" for p in self.ports]
         self.wires = {(a, b): Wire(self.ports[b - 1]) for a in (1, 2, 3) for b in (1, 2, 3) if a != b}
+        for (a, b), wire in self.wires.items():
+            wire.back = self.wires[b, a]
         self.folder = tempfile.mkdtemp(prefix="acklog-three-")
         self.running = {}
         self.frozen = None
+        self.strace = None  # the program that lets a disk hang, see hang
+        self.told = {1: 0, 2: 0, 3: 0}  # how much of each broker's log logged has gone through
         self.start()
 
     def start(self):
@@ -128,9 +136,25 @@ class Brokers:
         for between, wire in self.wires.items():
             wire.is_cut = id in between
 
+    def deafen(self, id):
+        for (_, to), wire in self.wires.items():
+            wire.is_cut = to == id
+
+    def hang(self, id):
+        """Whatever the broker writes to its disk takes an hour from now on. strace
+        holds up the system calls for that."""
+        calls = "pwrite64,fsync,fdatasync"
+        self.strace = subprocess.Popen(["strace", "-f", "-p", str(self.running[id].pid), "-o", os.devnull, "-e", f"trace={calls}",
+                                        "-e", f"inject={calls}:delay_enter=3600000000"], stderr=subprocess.PIPE)
+        self.strace.stderr.readline()  # it says when it has begun
+
     def mend(self):
         for wire in self.wires.values():
             wire.is_cut = False
+        if self.strace:
+            self.strace.send_signal(signal.SIGINT)
+            self.strace.communicate()
+            self.strace = None
 
     def leader(self):
         """Asks one broker after another who leads, until there is an answer."""
@@ -168,17 +192,21 @@ class Brokers:
             return None  # it is down, or it was killed while it answered
 
     def logged(self):
-        """What the brokers have logged that is not part of the game."""
+        """What the brokers have logged since the last time, without what is part of
+        the game."""
         usual = ("listening on", "telling clients to connect", "leads (term", "does not lead any more", "cannot be reached",
                  "connected to broker", "has an empty folder", "votes from now on",
                  "connection reset by peer")  # this one is a client that did not wait for its answer
         lines = []
         for id in (1, 2, 3):
             with open(os.path.join(self.folder, f"broker{id}.log")) as log:
-                lines += [f"broker {id}: {line.strip()}" for line in log if not any(u in line for u in usual)]
+                new = log.readlines()[self.told[id]:]
+            self.told[id] += len(new)
+            lines += [f"broker {id}: {line.strip()}" for line in new if not any(u in line for u in usual)]
         return lines
 
     def close(self):
+        self.mend()
         for id in list(self.running):
             self.kill(id)
         shutil.rmtree(self.folder, ignore_errors=True)
@@ -208,6 +236,14 @@ if __name__ == "__main__":
                 leader = brokers.leader()
                 brokers.cut(leader)
                 print("cut off", leader, flush=True)
+            elif command == "deafen":
+                leader = brokers.leader()
+                brokers.deafen(leader)
+                print(leader, "does not hear the others", flush=True)
+            elif command == "hang":
+                leader = brokers.leader()
+                brokers.hang(leader)
+                print("the disk of", leader, "hangs", flush=True)
             elif command == "mend":
                 brokers.mend()
                 print("mended", flush=True)
@@ -216,7 +252,7 @@ if __name__ == "__main__":
                 brokers.lose(follower)
                 print("killed", follower, "and deleted its data", flush=True)
             elif command:
-                print("the commands are kill, start, freeze, thaw, cut, mend and lose", flush=True)
+                print("the commands are kill, start, freeze, thaw, cut, deafen, hang, mend and lose", flush=True)
         for line in brokers.logged()[:20]:
             print(line, flush=True)
     except KeyboardInterrupt:
