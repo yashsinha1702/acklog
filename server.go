@@ -64,6 +64,9 @@ type Server struct {
 // newServer makes a server around what is stored on the disk. It is not
 // listening yet.
 func newServer(st *storage, all *cluster) *Server {
+	for _, l := range all.links {
+		l.receive = st.journal.receive
+	}
 	closing := make(chan struct{})
 	return &Server{
 		addresses:     all.addresses,
@@ -299,11 +302,29 @@ func (s *Server) listenTo(conn net.Conn, request *reader) error {
 	if err := s.cluster.welcome(h); err != nil {
 		return err
 	}
+	tick := s.cluster.tickTime
 	var confirmed time.Time
+	confirm := func(what byte) {
+		conn.Write([]byte{what}) // see link; if this fails, so does the next read
+		confirmed = time.Now()
+	}
 	for {
-		frame, err := readFrameUpTo(conn, maxBrokerFrameSize)
+		size, err := readFrameSize(conn, maxBrokerFrameSize)
 		if err != nil {
 			return nil // the link to that broker is going to say if it is gone
+		}
+		frame, began := make([]byte, size), time.Now()
+		for has := 0; has < len(frame); {
+			n, err := conn.Read(frame[has:])
+			if err != nil {
+				return nil
+			}
+			has += n
+			if has < len(frame) && time.Since(confirmed) > tick && time.Since(began) < longTicks*tick {
+				// It is a long message and a thin network, or it is about to be.
+				s.storage.journal.receive(message{from: h.from, to: h.to, body: partOfMessage{}})
+				confirm(partArrived)
+			}
 		}
 		m, err := readMessage(frame)
 		if err != nil {
@@ -311,9 +332,8 @@ func (s *Server) listenTo(conn net.Conn, request *reader) error {
 		}
 		m.from, m.to = h.from, h.to
 		s.storage.journal.receive(m)
-		if time.Since(confirmed) > s.cluster.tickTime {
-			conn.Write([]byte{1}) // see link; if this fails, so does the next read
-			confirmed = time.Now()
+		if time.Since(confirmed) > tick {
+			confirm(arrived)
 		}
 	}
 }
@@ -325,20 +345,27 @@ func readFrame(conn io.Reader) ([]byte, error) {
 }
 
 func readFrameUpTo(conn io.Reader, limit int32) ([]byte, error) {
-	var sizeBytes [4]byte
-	if _, err := io.ReadFull(conn, sizeBytes[:]); err != nil {
+	size, err := readFrameSize(conn, limit)
+	if err != nil {
 		return nil, err
 	}
-	size := int32(binary.BigEndian.Uint32(sizeBytes[:]))
-	if size < 0 || size > limit {
-		return nil, fmt.Errorf("request claims a size of %d bytes", size)
-	}
-
 	payload := make([]byte, size)
 	if _, err := io.ReadFull(conn, payload); err != nil {
 		return nil, err
 	}
 	return payload, nil
+}
+
+func readFrameSize(conn io.Reader, limit int32) (int32, error) {
+	var sizeBytes [4]byte
+	if _, err := io.ReadFull(conn, sizeBytes[:]); err != nil {
+		return 0, err
+	}
+	size := int32(binary.BigEndian.Uint32(sizeBytes[:]))
+	if size < 0 || size > limit {
+		return 0, fmt.Errorf("request claims a size of %d bytes", size)
+	}
+	return size, nil
 }
 
 // writeFrame sends one message: its size, then its bytes.

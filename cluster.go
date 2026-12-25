@@ -164,20 +164,25 @@ const (
 	// normal moment it is one or none.
 	outboxSize = 16
 
+	// sendPiece is how many bytes of a message are sent at once.
+	sendPiece = 64 * 1024
+
 	// These are in ticks. sendTicks is how long it may take to connect to
-	// another broker, or to send it one message. retryTicks is how long a broker
-	// waits before it tries to connect again. And quietTicks is how long nothing
-	// may come back on a connection before the broker gives it up (see link, ask in
-	// leader.go, and getCopy in copy.go).
+	// another broker, or to send it one piece of a message. retryTicks is how
+	// long a broker waits before it tries to connect again. quietTicks is how long
+	// nothing may come back on a connection before the broker gives it up (see
+	// link, ask in leader.go, and getCopy in copy.go). And longTicks is how long a
+	// message may take in all (see listenTo in server.go).
 	sendTicks  = 10
 	retryTicks = 3
 	quietTicks = 20
+	longTicks  = 50
 )
 
 // link is the way to one other broker: a connection on which this broker sends
 // its messages. What the other one has to say comes on a connection of its own.
-// All that comes back here is a single byte, once per tick at most: your
-// messages arrive.
+// All that comes back here is a single byte, once per tick at most: arrived, or
+// partArrived.
 //
 // Messages can get lost here, and the rules are made for that (raft.go). If the
 // other broker cannot be reached, what is for it is thrown away. There would be
@@ -195,6 +200,11 @@ const (
 //     has come back for a while, and makes a new one. That the other broker is
 //     heard does not mean that this connection is good: what it says comes on
 //     another one, which may be newer.
+//
+// A message can have two megabytes, and a thin network is busy with that for
+// seconds. The brokers at both ends would hear nothing else from each other in that
+// time, and think that the other one is gone. So a part of a message that has arrived
+// counts as a sign of life for both of them, see partOfMessage in raft.go.
 type link struct {
 	hello    hello
 	address  string
@@ -202,7 +212,8 @@ type link struct {
 	outbox   chan message
 	heard    atomic.Int64 // when something has last come back, in nanoseconds since 1970
 
-	dial func(ctx context.Context, address string) (net.Conn, error) // tests put their own in its place
+	dial    func(ctx context.Context, address string) (net.Conn, error) // tests put their own in its place
+	receive func(message)                                               // tells the journal something, see hears
 
 	// The fields below belong to the goroutine in run.
 	conn      net.Conn      // nil when there is no connection
@@ -222,6 +233,7 @@ func newLink(h hello, address string, tickTime time.Duration) *link {
 		dial: func(ctx context.Context, address string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "tcp", address)
 		},
+		receive: func(message) {},
 	}
 }
 
@@ -233,9 +245,18 @@ func (l *link) send(m message) {
 	}
 }
 
+// These can come back on a connection.
+const (
+	arrived     = 1 // your messages arrive
+	partArrived = 2 // a part of a long message has arrived, and the rest is still on its way
+)
+
 // hears is called when something has come back on the connection.
-func (l *link) hears() {
+func (l *link) hears(what ...byte) {
 	l.heard.Store(time.Now().UnixNano())
+	if slices.Contains(what, partArrived) {
+		l.receive(message{from: l.hello.to, to: l.hello.from, body: partOfMessage{}})
+	}
 }
 
 // run sends the messages in the outbox, one after another.
@@ -259,9 +280,14 @@ func (l *link) deliver(ctx context.Context, m message) {
 	if l.conn == nil && !l.connect(ctx) {
 		return
 	}
-	l.conn.SetWriteDeadline(time.Now().Add(sendTicks * l.tickTime))
-	if _, err := l.conn.Write(messageFrame(m)); err != nil {
-		l.hangUp()
+	for frame := messageFrame(m); len(frame) > 0; {
+		piece := frame[:min(len(frame), sendPiece)]
+		frame = frame[len(piece):]
+		l.conn.SetWriteDeadline(time.Now().Add(sendTicks * l.tickTime))
+		if _, err := l.conn.Write(piece); err != nil || ctx.Err() != nil {
+			l.hangUp()
+			return
+		}
 	}
 }
 
@@ -290,10 +316,11 @@ func (l *link) connect(ctx context.Context) bool {
 				defer close(ended)
 				var received [64]byte
 				for {
-					if _, err := conn.Read(received[:]); err != nil {
+					n, err := conn.Read(received[:])
+					if err != nil {
 						return
 					}
-					l.hears()
+					l.hears(received[:n]...)
 				}
 			}()
 			l.conn, l.ended = conn, ended

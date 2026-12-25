@@ -42,6 +42,7 @@ type testCluster struct {
 	blocked map[route]bool // on these routes every message gets lost
 	lossy   int            // and of all others, this many percent
 	forGood bool           // a connection that has lost something never works again
+	thin    int            // how many bytes get through on a route in a tick; 0 is any number
 
 	askedForCopy atomic.Int64 // how often a broker has asked for a copy
 	copied       atomic.Int64 // how many bytes brokers have received in copies
@@ -239,6 +240,9 @@ func (conn *badConn) Write(frame []byte) (int, error) {
 	if conn.isDead || !isHello(frame[4:]) && conn.cluster.loses(conn.at) {
 		conn.isDead = conn.cluster.forGood
 		return len(frame), nil
+	}
+	if thin := conn.cluster.thin; thin > 0 {
+		time.Sleep(time.Duration(len(frame)) * conn.cluster.tickTime / time.Duration(thin))
 	}
 	return conn.Conn.Write(frame)
 }
@@ -949,6 +953,92 @@ func TestMessagesAreConfirmed(t *testing.T) {
 	}
 }
 
+// If a message takes a while, the broker does not wait for the end of it before it
+// says something. Only if there is no end to it, it stops.
+func TestALongMessageIsConfirmedInParts(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.start(1)
+	conn := connect(t, c.addresses[0])
+	send(t, conn, hello{from: 2, to: 1, brokers: 3}.bytes())
+	frame := messageFrame(message{term: 1, body: appendRequest{entries: []entry{{number: 1, term: 1, change: make([]byte, 10000)}}}})
+	next := func() byte {
+		t.Helper()
+		var what [1]byte
+		if _, err := conn.Read(what[:]); err != nil {
+			t.Fatalf("nothing is confirmed: %v", err)
+		}
+		return what[0]
+	}
+	for at := 0; at < len(frame); at += 2000 {
+		if _, err := conn.Write(frame[at:min(at+2000, len(frame))]); err != nil {
+			t.Fatal(err)
+		}
+		want := byte(partArrived)
+		if at+2000 >= len(frame) {
+			want = arrived
+		}
+		if got := next(); got != want {
+			t.Errorf("after %d of %d bytes the broker says %d, want %d", at+2000, len(frame), got, want)
+		}
+		time.Sleep(2 * testTick)
+	}
+	if leader, _ := c.storage(1).journal.currentLeader(); leader != 2 {
+		t.Errorf("the message has not arrived: broker %d leads", leader)
+	}
+
+	// This one goes on for ever.
+	conn.SetReadDeadline(time.Now().Add(2 * longTicks * testTick))
+	go func() {
+		for at := range len(frame) - 1 {
+			if _, err := conn.Write(frame[at : at+1]); err != nil {
+				return
+			}
+			time.Sleep(testTick / 2)
+		}
+	}()
+	confirmed := 0
+	for {
+		if _, err := conn.Read(make([]byte, 1)); err != nil {
+			break
+		}
+		confirmed++
+	}
+	if confirmed < longTicks/5 || confirmed > longTicks {
+		t.Errorf("%d parts were confirmed, want about one per tick for %d ticks", confirmed, longTicks)
+	}
+}
+
+// The network between the brokers is thin, and the messages are as long as they can
+// be. Each takes longer than a broker may have patience. Still, they all get
+// through, and the leader stays the leader.
+func TestAThinNetworkBetweenBrokers(t *testing.T) {
+	captureLog(t)
+	c := newTestCluster(t, 3)
+	c.thin = 2 * maxCopiedBatch / (3 * electionTicks) // the last two go together, and that takes 30 ticks
+	c.startAll()
+	leader := c.waitForLeader()
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	term, _ := c.storage(leader).journal.leads()
+	start := time.Now()
+	var changes []*pendingChange
+	orders, _ := c.storage(leader).topics.get("orders")
+	for range 3 {
+		changes = append(changes, c.storage(leader).topics.addBatch(orders, 0, makeBatch(strings.Repeat("x", maxCopiedBatch-200))))
+	}
+	for i, change := range changes {
+		if _, err := change.wait(); err != nil {
+			t.Fatalf("long message %d: %v", i+1, err)
+		}
+	}
+	if took := time.Since(start); took < 4*electionTicks*testTick {
+		t.Errorf("three long messages took %v, so the network was not thin", took)
+	}
+	if now, _ := c.storage(leader).journal.leads(); now != term {
+		t.Errorf("the leader of term %d does not lead any more", term)
+	}
+	c.expectCopies(leader)
+}
+
 // ---- links ----
 
 // listenFor returns a listener that notes what is sent to it, connection by
@@ -1085,6 +1175,77 @@ func TestALink(t *testing.T) {
 	}
 	if err := l.conn; err != nil {
 		t.Errorf("the link has stopped, and still has a connection")
+	}
+}
+
+// It takes a long time to send a long message. But something of it gets through all
+// the time, so the link does not give up. And the journal hears that the other
+// broker is alive.
+func TestALinkWithALongMessage(t *testing.T) {
+	captureLog(t)
+	ends := make(chan net.Conn, 10)
+	l := newLink(hello{from: 1, to: 2, brokers: 3}, "somewhere", testTick)
+	l.dial = func(context.Context, string) (net.Conn, error) {
+		mine, theirs := net.Pipe() // nothing gets through here unless somebody reads
+		ends <- theirs
+		return mine, nil
+	}
+	told := make(chan message, 1000)
+	l.receive = func(m message) { told <- m }
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go l.run(ctx)
+
+	long := message{term: 1, body: appendRequest{entries: []entry{{number: 1, term: 1, change: make([]byte, 6*sendPiece)}}}}
+	l.send(long)
+	conn := <-ends
+	if _, err := readFrame(conn); err != nil {
+		t.Fatalf("reading the hello: %v", err)
+	}
+	frame := make([]byte, len(messageFrame(long)))
+	parts := 0
+	for at := 0; at < len(frame); at += sendPiece {
+		time.Sleep(sendTicks * testTick / 2)
+		if _, err := io.ReadFull(conn, frame[at:min(at+sendPiece, len(frame))]); err != nil {
+			t.Fatalf("the link has given up after %d of %d bytes: %v", at, len(frame), err)
+		}
+		conn.Write([]byte{partArrived})
+		parts++
+	}
+	if !bytes.Equal(frame, messageFrame(long)) {
+		t.Errorf("another message has arrived than the one that was sent")
+	}
+	for range parts {
+		select {
+		case m := <-told:
+			if _, isPart := m.body.(partOfMessage); !isPart || m.from != 2 || m.to != 1 {
+				t.Errorf("the journal is told %+v", m)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the journal does not hear that parts of the message have arrived")
+		}
+	}
+
+	// A whole message is confirmed. The journal is going to hear from the other
+	// broker itself, so that is nothing to tell.
+	l.send(message{term: 1, body: appendAnswer{}})
+	if _, err := readFrame(conn); err != nil {
+		t.Fatalf("the link has made a new connection: %v", err)
+	}
+	conn.Write([]byte{arrived})
+	time.Sleep(5 * testTick)
+	if len(told) > 0 {
+		t.Errorf("the journal is told %+v", <-told)
+	}
+
+	// When the broker is stopped, nobody waits for the end of a long message.
+	l.send(long)
+	if _, err := io.ReadFull(conn, frame[:sendPiece]); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	if rest, _ := io.Copy(io.Discard, conn); rest > 2*sendPiece {
+		t.Errorf("the link was stopped, and has still sent %d bytes", rest)
 	}
 }
 
