@@ -55,6 +55,13 @@ number its batches, so that a batch it has to send twice is stored once.
 - The same happens when the leader does not die, but cannot do its work any more:
   it is cut off from the others, or its disk does not answer.
 
+**Stage 4, a report that says what was tested and what was not, is under way.**
+
+- A test lets clients work with three brokers and breaks something all the time. Now it
+  writes down what it has checked, and what was wrong at that moment:
+  [REPORT.md](REPORT.md).
+- Share groups and consumer groups are not part of that test yet. The report says so, too.
+
 "How several brokers agree" explains how it works, what happens when something
 breaks, and how all that is tested. "How fast it is" has the numbers, "Run it"
 shows how to start three brokers, and the plan at the end has the next steps.
@@ -801,6 +808,16 @@ Four things about this I only found out by trying it with real clients:
   number anew, and some messages are stored twice. With slow disks that happened in 3 of
   195 cuts. Since the old leader hangs up, it has not happened in 780 more.
 
+A fifth thing came out later, when clients of my own asked the brokers the same questions
+over and over while these broke down. A leader that is cut off, or whose program stands
+still for a moment, does not know right away that it is over. What it wants to store does
+not count, so that does no harm. But it also told clients old things: how far a group had
+got, and where a partition ended. A consumer that takes over from another one would then do
+some of the work again. So the leader makes sure that it still leads before it answers one
+of these two questions. It puts an empty change into its journal, and waits until most of
+the brokers have it. That takes 0.4 ms instead of 0.1, and a consumer only asks when it
+starts.
+
 `compat/failover_librdkafka.py`, `failover_kafka_python.py` and `failover.mjs`
 check all of this with the three clients. Each starts three brokers of its own.
 While the clients work, it kills the leader several times. It also cuts it off from the
@@ -886,7 +903,8 @@ not vote, and its copies do not count. When the leader hears of it, it adds one 
 change to the journal. As soon as that change counts without the newcomer, and the
 newcomer has everything up to there, whatever it may have promised does not matter
 any more. From then on it is like the others. (The top of `raft.go` says why that is
-enough.)
+enough.) Until then, both of the others are needed. If one of them goes away as well,
+nobody can store anything until it is back.
 
 `compat/failover_librdkafka.py` does this while real clients work. Three times a
 broker loses its disk, and as soon as it has everything again, the leader is killed. So
@@ -1046,22 +1064,22 @@ The rest does have a network, a disk and a clock (`journal.go`,
    breaks the connection, damages a byte, or stops one of the two brokers. And when
    a copy takes the place of the old data, it stops the broker at every single
    moment of that, with and without a power cut (`copy_test.go`).
-7. **Brokers that are killed.** Three brokers run as programs of their own.
-   While clients send messages to them, they are killed, and frozen for a
-   while, so that an old leader wakes up when there is a new one. There is bad weather,
-   too: disks hang or get slow, connections break in one direction or in both, and what
-   the brokers send to each other comes late or in small pieces. The power goes
-   out, for one of them or for all at the same moment: whatever a disk had not
-   confirmed by then is gone, or it is garbage. Now and then a broker loses its
-   disk. The journals are so short that a broker needs a copy as soon as it was away
-   for a moment, and it is often killed again while it gets one. The clients ask any
-   of the brokers who leads now. In the end all three brokers need to have the same
-   messages, and every message that a client was told is stored has to be there,
-   once, where the client was told. No reader may ever have seen anything else
-   in its place. Every run of the tests does that for six seconds. In three
-   runs of ten minutes each, the leader changed 1,303 times, the weather was bad 2,386 times,
-   and 124 disks were lost. Brokers got 284 copies, after 457 tries that were interrupted.
-   216,732 messages were stored. None got lost, and none was there twice.
+7. **Brokers that are killed** (`kill_test.go`). Three brokers run as programs of their own.
+   While clients work with them, they are killed, and frozen for a while, so that an old
+   leader wakes up when there is a new one. There is bad weather, too: disks hang or get
+   slow, connections break in one direction or in both, and what the brokers send to each
+   other comes late or in small pieces. The power goes out, for one of them or for all at
+   the same moment: whatever a disk had not confirmed by then is gone, or it is garbage. Now
+   and then a broker loses its disk. The journals are so short that a broker needs a copy as
+   soon as it was away for a moment, and it is often killed again while it gets one. The
+   clients (`kill_clients_test.go`) send messages and read them, create topics, take
+   producer IDs, note how far a group has got, and ask for that. They check all that they
+   are told. In the end all three brokers need to have the same messages, and every message
+   that a client was told is stored has to be there, once, where the client was told. Every
+   run of the tests does that for six seconds. In a run of an hour, the leader changed 3,029
+   times, the weather was bad 4,418 times, and 389 disks were lost. Brokers got 945 copies,
+   after 610 tries that were interrupted. 424,063 messages were stored. None got lost, and
+   none was there twice.
 8. **Real clients** (`compat/failover_*`), see "How clients find the leader". Once I let
    them work for 40 minutes, while something bad happened to one of the brokers every ten
    seconds. None of 587,246 messages got lost, or was there twice. And in the end the brokers
@@ -1122,6 +1140,57 @@ microsecond in which it begins to wait.
 What all this does not say: how it goes on three computers. In all of these
 tests the brokers were on one, so the network between them was as good as the
 test let it be.
+
+### What was tested, and what was not
+
+"All tests pass" does not say much, as long as nobody knows what the tests have tried. So
+the one with the brokers that are killed keeps a record of what it has checked, and of what
+was wrong with the brokers at that moment. From that it writes a report.
+[REPORT.md](REPORT.md) is from a run of an hour. This is what it says:
+
+- **What the broker promises.** There are ten promises in the test so far. The first one is:
+  a message that a client was told is stored is there in the end. The report says how often
+  each of them was checked.
+- **What was wrong meanwhile.** That 424,063 messages were stored says nothing about a
+  leader that loses its disk, unless one has lost it at just that moment. So there is a
+  table with a row for everything that can go wrong, and a column for every promise. If
+  something has not come up, the cell says **never**.
+- **What came together.** Two bad things at once are worse than one after the other. So
+  every pair has a cell, too.
+- **What was not tested.** First it lists the empty cells once more, in words. In this run
+  there are none. Then come the promises that are not part of the test yet: those of share
+  groups and of consumer groups. And in the end there is what the test cannot say anything
+  about, for example because all brokers run on one computer.
+
+If the test finds nothing, is that a good sign, or is it a bad test? To find out, I put
+mistakes into the broker, 22 of them, one at a time. A change counts as soon as one broker
+has it, for example, or a broker does not write down whom it has voted for, or nobody waits
+for the disk. The test noticed 21 of them within five minutes, 16 of those within the first
+minute. In 19 cases the report names the promise that was broken, and in two it says what
+else went wrong. The one that is left is the half line that figure 8 is about. It only does
+harm after four elections, at just the wrong moments, and chance does not bring that. The
+test that visits every situation finds it.
+
+This is what came out on the way:
+
+- **An old leader told clients old things**, see "How clients find the leader".
+- **Then my correction kept clients waiting.** The leader asks its journal before it answers
+  some questions. At first every broker did that, also one that knew that it does not lead.
+  If its disk hung, the client had to wait for as long as that took.
+- **The clients of the test were too impatient to notice that.** They waited for two seconds
+  at most, and then they asked another broker. Most real clients wait for half a minute or
+  longer. So there are patient ones now, too, and one more promise: a broker that cannot do
+  its work hangs up.
+- **The most dangerous moment came up too rarely.** Say a broker tells the others that it
+  has something, and its disk does not have it yet. That only does harm if all brokers lose
+  their power while their disks are slow. Once the test needed 61 seconds to find this
+  mistake, and another time it had not found it after 403. Now both things happen more
+  often. In five more runs it took between 25 and 223 seconds.
+- **After half an hour the test failed, and that was not the fault of the brokers.** There
+  were 25 MB of messages by then, and a broker that has lost its disk needs all of them. In
+  this weather it was interrupted again and again. Until it has them, both of the others are
+  needed, and one of those was away most of the time. So a client could not store its
+  message for 30 seconds. Now the test begins anew every five minutes, with empty brokers.
 
 ## How fast it is
 
@@ -1316,6 +1385,7 @@ go test -run TestRaftInEverySituation -v . -raft-terms 4     # visit more situat
 go test -run TestRaftInEverySituation -v . -raft-terms 3 -raft-checkpoints     # with checkpoints (about a minute)
 go test -run TestRaftInEverySituation -v . -raft-terms 2 -raft-disks 1         # with a lost disk (about two minutes)
 go test -run TestBrokersThatAreKilled -v . -kill-time 5m     # kill three brokers again and again, in bad weather, for five minutes
+go test -run TestBrokersThatAreKilled -v -timeout 0 . -kill-time 1h -report REPORT.md      # the same for an hour, and write the report
 go test -run TestRealBrokersInABrokenNetwork -v . -kill-time 1m                # 200 networks with broken connections (about two and a half minutes)
 ```
 
@@ -1509,6 +1579,7 @@ it.
 | `*_test.go` | the tests, next to the code they test |
 | `raft_test.go`, `raft_game_test.go`, `raft_every_test.go` | the tests for `raft.go`: a small story for every rule, random games, and every situation that three brokers can get into |
 | `journal_round_test.go`, `cluster_test.go`, `leader_test.go`, `copy_test.go`, `hanging_disk_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, how clients find the leader, brokers that get a copy, disks that hang, and brokers that are killed |
+| `kill_clients_test.go`, `report_test.go` | the clients that work with the brokers that are killed, and the report about what was tested |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
 | `compat/` | scripts that run real clients against the broker |
 
@@ -1574,8 +1645,17 @@ from the same journal:
 - [x] trying to break it: killed brokers, cut networks, slow disks, and how
       fast three brokers are
 
+Stage 4, a report that says what was tested and what was not. Three brokers break down at
+random while clients work with them, and the test writes down what it has checked:
+
+- [x] a list of what the broker promises, a report with every promise and everything that
+      was wrong, and clients that check more than messages
+- [ ] share groups in the same storm
+- [ ] consumer groups in the same storm
+- [ ] brokers with a mistake in them: does the report notice, and does it name the right
+      promise?
+
 After that:
 
-4. a verification stage that reports what was tested and what was not
 5. running it like a real service: metrics, dashboards, load tests
 6. a queue layer on top (retries, delays, dead letters) with a TypeScript SDK
