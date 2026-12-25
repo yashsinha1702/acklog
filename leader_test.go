@@ -645,6 +645,29 @@ func TestALeaderThatDoesNotAnswer(t *testing.T) {
 	}
 }
 
+// The leader hangs up on a question, because it has just stopped leading. Then it wins
+// the next election as well. The broker that has passed the question on may not notice
+// any of that: for it, nothing changes. So it has to ask again on its own.
+func TestALeaderThatLeadsAgain(t *testing.T) {
+	captureLog(t)
+	var asked atomic.Int32
+	server := passOnTo(t, func(conn net.Conn) {
+		request, _ := readFrame(conn)
+		if asked.Add(1) == 3 {
+			writeFrame(conn, request)
+		}
+	})
+	server.maxLeaderWait = time.Minute
+	request := metadataRequest(6, nil)
+	start := time.Now()
+	if answer, err := server.handleRequest(request); err != nil || !bytes.Equal(answer, request) {
+		t.Errorf("the client got the answer %v and error %v, want what the leader says in the end", answer, err)
+	}
+	if took := time.Since(start); took < 2*retryTicks*testTick || took > 5*time.Second {
+		t.Errorf("it took %v, want %v and a little more", took, 2*retryTicks*testTick)
+	}
+}
+
 // A request was passed on to a leader that is cut off, and nobody knows that yet. As
 // soon as there is another one, the request goes there.
 func TestARequestThatIsWithTheOldLeader(t *testing.T) {

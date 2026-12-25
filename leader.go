@@ -97,13 +97,18 @@ func (s *Server) askLeader(request []byte) (answer []byte, err error) {
 			return nil, errNoLeader
 		}
 		leader, changed := s.storage.journal.currentLeader()
+		var tryAgain <-chan time.Time // never, unless there is somebody to ask
 		if l := s.cluster.link(leader); l != nil {
 			if answer := l.ask(request, changed); answer != nil {
 				return answer, nil
 			}
+			// Maybe it has just stopped leading, and is going to win the next election as
+			// well. Then nothing changes for this broker.
+			tryAgain = time.After(retryTicks * s.cluster.tickTime)
 		}
 		select {
 		case <-changed:
+		case <-tryAgain:
 		case <-timeIsUp:
 			return nil, errNoLeader
 		case <-s.closing:
