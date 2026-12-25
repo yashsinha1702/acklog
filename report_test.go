@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math/bits"
+	"os"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -216,6 +217,25 @@ func (r *report) waited(promise string, took time.Duration) {
 	r.longest[promise] = max(r.longest[promise], took)
 }
 
+// write is called in the end. It looks whether everything has come up that has to, and
+// writes the report.
+func (r *report) write() {
+	if *killTime >= time.Minute && !r.t.Failed() {
+		for _, what := range slices.Concat(harms, badWeather, situations) {
+			if r.counts[what] == 0 {
+				r.wentWrong("this never came up, so the test does not mean much: %s", what)
+			}
+		}
+	}
+	text := r.text(*killTime)
+	r.t.Logf("the report:\n%s", text)
+	if *reportFile != "" {
+		if err := os.WriteFile(*reportFile, []byte(text), 0o644); err != nil {
+			r.t.Error(err)
+		}
+	}
+}
+
 // ---- making sense of it ----
 
 // wrongAt says for every slot what was wrong then. There is one bit for everything in
@@ -332,6 +352,10 @@ func (r *report) text(howLong time.Duration) string {
 	if err != nil {
 		version = []byte("unknown")
 	}
+	games := ""
+	if howLong > gameTime {
+		games = fmt.Sprintf(", and every %s it began anew with empty brokers", shortTime(gameTime))
+	}
 	say(`# What was tested, and what was not
 
 A test has written this. It lets three brokers run while clients work with them, breaks
@@ -342,10 +366,10 @@ write it again:
 go test -run TestBrokersThatAreKilled -v -timeout 0 . -kill-time %v -report REPORT.md
 %s
 
-This one is from %s, version %s. The test went on for %v, on one computer with %d
-processor cores (%s, %s).
+This one is from %s, version %s. The test went on for %s%s.
+Everything ran on one computer with %d processor cores (%s, %s).
 
-`, "```", shortTime(howLong), "```", time.Now().Format("2 Jan 2006"), strings.TrimSpace(string(version)), howLong, runtime.NumCPU(), runtime.GOOS, runtime.Version())
+`, "```", shortTime(howLong), "```", time.Now().Format("2 Jan 2006"), strings.TrimSpace(string(version)), shortTime(howLong), games, runtime.NumCPU(), runtime.GOOS, runtime.Version())
 
 	// The promises.
 	checked := make(map[string]int)
@@ -449,11 +473,14 @@ done to a broker (on the left) in what weather (at the top).
 	return text.String()
 }
 
-// shortTime writes 30m0s as 30m.
+// shortTime writes 30m0s as 30m, and 1h0m0s as 1h.
 func shortTime(d time.Duration) string {
 	text := d.String()
 	if strings.HasSuffix(text, "m0s") {
 		text = strings.TrimSuffix(text, "0s")
+	}
+	if strings.HasSuffix(text, "h0m") {
+		text = strings.TrimSuffix(text, "0m")
 	}
 	return text
 }
@@ -510,5 +537,8 @@ func TestWhatTheReportCounts(t *testing.T) {
 	}
 	if got := grouped(1234567) + " " + grouped(123); got != "1,234,567 123" {
 		t.Errorf("numbers look like this: %s", got)
+	}
+	if got := shortTime(time.Hour) + " " + shortTime(30*time.Minute) + " " + shortTime(6*time.Second); got != "1h 30m 6s" {
+		t.Errorf("times look like this: %s", got)
 	}
 }

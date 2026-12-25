@@ -251,8 +251,25 @@ func (conn *roughConn) SetDeadline(t time.Time) error    { return conn.Conn.SetR
 // Some promises can only be checked in peace. So now and then nothing is wrong for a
 // moment. And right after that, only one thing is.
 func TestBrokersThatAreKilled(t *testing.T) {
-	g := newKillGame(t, 3)
-	defer g.writeReport()
+	r := newReport(t)
+	defer r.write()
+	for end := time.Now().Add(*killTime); time.Now().Before(end) && !t.Failed(); {
+		playKillGame(t, r, min(gameTime, time.Until(end)))
+	}
+}
+
+// gameTime is how long one game goes on at most. Then the next one begins, with new
+// brokers.
+//
+// The longer a game goes on, the more messages there are. A broker that has lost its
+// disk has to get all of them, and as long as it does not have them, the other two have
+// to be up both, or nobody can store anything. After half an hour a copy took 8 seconds,
+// and in this weather there are no 8 seconds without a new accident.
+const gameTime = 5 * time.Minute
+
+func playKillGame(t *testing.T, r *report, howLong time.Duration) {
+	g := newKillGame(t, r, 3)
+	defer g.end()
 	for i := range g.addresses {
 		g.start(i)
 	}
@@ -274,7 +291,7 @@ func TestBrokersThatAreKilled(t *testing.T) {
 	})
 	defer everybodyStops() // if the test gives up before it has got to the end
 
-	for end := time.Now().Add(*killTime); time.Now().Before(end) && !t.Failed(); {
+	for end := time.Now().Add(howLong); time.Now().Before(end) && !t.Failed(); {
 		g.wait()
 		g.doHarm()
 		if rand.IntN(20) == 0 {
@@ -292,22 +309,11 @@ func TestBrokersThatAreKilled(t *testing.T) {
 	}
 }
 
-// writeReport writes down what was tested, and what has come of it.
-func (g *killGame) writeReport() {
-	if *killTime >= time.Minute && !g.t.Failed() {
-		for _, what := range slices.Concat(harms, badWeather, situations) {
-			if g.report.counts[what] == 0 {
-				g.report.wentWrong("this never came up, so the test does not mean much: %s", what)
-			}
-		}
+// end is the end of a game, also of one that has gone wrong.
+func (g *killGame) end() {
+	for i := range g.brokers {
+		g.kill(i)
 	}
-	report := g.report.text(*killTime)
-	if *reportFile != "" {
-		if err := os.WriteFile(*reportFile, []byte(report), 0o644); err != nil {
-			g.t.Error(err)
-		}
-	}
-	g.t.Logf("the report:\n%s", report)
 	if g.t.Failed() {
 		for i := range g.addresses {
 			lines, _ := os.ReadFile(g.logFile(i))
@@ -342,8 +348,8 @@ type killGame struct {
 
 const killPartitions = 2
 
-func newKillGame(t *testing.T, brokers int) *killGame {
-	g := &killGame{t: t, report: newReport(t), dir: t.TempDir(), seen: make(map[place][]byte)}
+func newKillGame(t *testing.T, r *report, brokers int) *killGame {
+	g := &killGame{t: t, report: r, dir: t.TempDir(), seen: make(map[place][]byte)}
 	for len(g.addresses) < brokers {
 		if address := freeAddress(t); !slices.Contains(g.addresses, address) {
 			g.addresses = append(g.addresses, address)
@@ -352,11 +358,6 @@ func newKillGame(t *testing.T, brokers int) *killGame {
 	g.brokers = make([]*exec.Cmd, brokers)
 	g.stdins = make([]io.WriteCloser, brokers)
 	g.weather = make([]weather, brokers)
-	t.Cleanup(func() {
-		for i := range g.brokers {
-			g.kill(i)
-		}
-	})
 	return g
 }
 
