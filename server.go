@@ -129,22 +129,10 @@ func Listen(address, dataDir string, syncWrites bool, groupDelay time.Duration, 
 	}()
 	if len(all.others()) > 0 {
 		go server.catchUp()
-		go server.stopIfUseless()
+		go server.watchDisk()
 	}
 	all.start()
 	return server, nil
-}
-
-// stopIfUseless closes the server when its disk fails. It is only for a broker
-// that has others. Clients would stay connected to this one, although it cannot
-// do anything for them any more. When their connections end, they go and look
-// for the new leader.
-func (s *Server) stopIfUseless() {
-	select {
-	case <-s.storage.journal.failed:
-		s.Close()
-	case <-s.closing:
-	}
 }
 
 // Addr returns the address the server is listening on, like "127.0.0.1:9092".

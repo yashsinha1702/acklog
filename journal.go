@@ -113,6 +113,7 @@ type journal struct {
 	stopped   chan struct{} // closed when run has come to its end
 
 	mu              sync.Mutex
+	rounds          int64            // how many rounds have begun
 	inLine          []*pendingChange // the changes that wait for the next round, in order
 	messages        []message        // what other brokers have sent, in order
 	closed          bool
@@ -126,7 +127,9 @@ type journal struct {
 	oldest          int64   // the oldest change that is still in the files, as of the last checkpoint
 
 	needsCopy     bool          // whether this broker is too far behind
+	hangs         bool          // whether the disk hangs, see hanging_disk.go
 	leaderChanged *signal       // announced when leading or leader changes
+	gaveUp        chan struct{} // tells the server that this broker led, and that its disk hangs
 	failed        chan struct{} // closed when something went wrong, see fail
 
 	// The files, the rules and the fields below belong to the goroutine in run.
@@ -200,6 +203,7 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 		up:              []int32{vote.id},
 		inSync:          []int32{vote.id},
 		leaderChanged:   newSignal(),
+		gaveUp:          make(chan struct{}, 1),
 		failed:          make(chan struct{}),
 		knownLeader:     nobody,
 		knownLost:       make(map[int32]bool),
@@ -249,9 +253,18 @@ func (j *journal) putInLine(p *pendingChange) *pendingChange {
 // receive takes in a message from another broker, and returns at once.
 func (j *journal) receive(m message) {
 	j.mu.Lock()
-	j.messages = append(j.messages, m)
-	j.mu.Unlock()
-	j.wakeUp()
+	defer j.mu.Unlock()
+
+	if !j.hangs {
+		j.messages = append(j.messages, m)
+		j.wakeUp()
+		return
+	}
+	// Nobody is going to take it in, see hanging_disk.go. But if it is from a leader,
+	// clients can go there.
+	if _, isLeader := m.body.(appendRequest); isLeader {
+		j.changeLeader(m.from)
+	}
 }
 
 // wakeUp tells run that there is something to do.
@@ -267,6 +280,7 @@ func (j *journal) wakeUp() {
 func (j *journal) whatArrived() (messages []message, changes []*pendingChange, closed bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	j.rounds++
 
 	count, size := 0, 0
 	for count < len(j.inLine) && size < maxRound {
@@ -331,6 +345,9 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked, la
 
 	for _, m := range messages {
 		j.raft.receive(m)
+	}
+	if j.hasHung() {
+		j.raft.giveUp()
 	}
 	if ticked {
 		j.raft.tick()
@@ -500,6 +517,9 @@ func (j *journal) noteOthers() {
 func (j *journal) setLeading(term int64) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.hangs {
+		term = 0 // everyone has been told already that this broker does not lead
+	}
 	if term != j.leading {
 		j.leading = term
 		j.leaderChanged.announce()
@@ -509,6 +529,11 @@ func (j *journal) setLeading(term int64) {
 func (j *journal) setLeader(leader int32) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	j.changeLeader(leader)
+}
+
+// changeLeader is setLeader for someone who holds the mutex already.
+func (j *journal) changeLeader(leader int32) {
 	if leader != j.leader {
 		j.leader = leader
 		j.leaderChanged.announce()
@@ -748,6 +773,8 @@ func (j *journal) start() error {
 		if err := j.work(true); err != nil {
 			return err
 		}
+	} else {
+		go j.watch()
 	}
 	go j.run()
 	return nil
