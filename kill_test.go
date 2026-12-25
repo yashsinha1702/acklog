@@ -371,11 +371,7 @@ func (g *killGame) doHarm() {
 		}
 		g.totals["lost disk"]++
 		g.kill(victim)
-		for _, path := range []string{g.dataDir(victim), g.onDisk(victim)} {
-			if err := os.RemoveAll(path); err != nil {
-				g.t.Fatal(err)
-			}
-		}
+		g.loseDisk(victim)
 		pause()
 		g.start(victim)
 
@@ -391,6 +387,27 @@ func (g *killGame) doHarm() {
 		for i := range g.brokers {
 			g.start(i)
 		}
+	}
+}
+
+// loseDisk takes away everything that a broker has.
+//
+// The broker says so in its log as soon as it is started again. But that
+// takes a moment, and nobody may take away a second disk until it has everything
+// again. So this makes a note there, too, see hasNewcomer.
+func (g *killGame) loseDisk(i int) {
+	for _, path := range []string{g.dataDir(i), g.onDisk(i)} {
+		if err := os.RemoveAll(path); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+	lines, err := os.OpenFile(g.logFile(i), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err == nil {
+		_, err = fmt.Fprintln(lines, "from now on this broker", diskWasEmpty)
+		lines.Close()
+	}
+	if err != nil {
+		g.t.Fatal(err)
 	}
 }
 

@@ -887,7 +887,7 @@ func TestChangesGoOnWhileACheckpointIsBeingStored(t *testing.T) {
 	d = openDiary(t, copyFolder(t, d.files.dir), true)
 	d.expect("if the broker is killed now, the next one has", "a", "this makes the file long enough", "b",
 		"this one is long enough as well, but the checkpoint is still being stored", "c")
-	mayFinish <- true
+	close(mayFinish) // this one and all that come after it
 }
 
 // The next checkpoint comes when the last one is stored.

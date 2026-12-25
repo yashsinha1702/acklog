@@ -85,11 +85,13 @@ func startedCluster(t testing.TB, brokers int) (c *testCluster, leader int32) {
 
 // freeAddress returns an address that nobody listens on. It is not one of the
 // ports that the system hands out by itself, because while a broker is down,
-// another program could be given its port.
+// another program could be given its port. And every run of the tests has a hundred
+// ports of its own, because there may be another one at the same time.
 func freeAddress(t testing.TB) string {
 	t.Helper()
+	first := 20000 + os.Getpid()%100*100
 	for range 100 {
-		address := fmt.Sprintf("127.0.0.1:%d", 20000+rand.IntN(10000))
+		address := fmt.Sprintf("127.0.0.1:%d", first+rand.IntN(100))
 		if listener, err := net.Listen("tcp", address); err == nil {
 			listener.Close()
 			return address
