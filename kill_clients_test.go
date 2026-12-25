@@ -47,6 +47,8 @@ func (g *killGame) startClients(stop chan struct{}) {
 		start(fmt.Sprintf("producer %d", i), func(c *client) { c.send(i, stop) })
 	}
 	start("the one that reads", func(c *client) { c.read(stop) })
+	start("the one that creates topics", func(c *client) { c.createTopics(stop) })
+	start("the one that takes producer IDs", func(c *client) { c.takeProducerIDs(stop) })
 }
 
 // ---- asking ----
@@ -286,6 +288,91 @@ func (g *killGame) compareWithOthers(i int, partition int32, batches []storedBat
 		g.seen[at] = b.batch
 	}
 	return problem
+}
+
+// ---- topics and producer IDs ----
+
+// createTopics creates topics, until there are a hundred of them. After that it looks
+// whether they are still there. It asks any broker, and that one passes it on.
+func (c *client) createTopics(stop chan struct{}) {
+	ids := make(map[string]topicID) // of the topics that this client was told are created
+	for !isClosed(stop) {
+		name, began := fmt.Sprintf("topic-%d", rand.IntN(100)), time.Now()
+		var code int16
+		_, err := c.askUntilDone(c.g.anybody, createTopicsRequest(4, name, 1, 1, false), func(r *reader) int16 {
+			code = decodeCreateTopics(c.g.t, r.buf)[0].errorCode
+			if code == errorTopicAlreadyExists {
+				return errorNone // maybe it was created just now: a request can be passed on twice
+			}
+			return code
+		})
+		var id topicID
+		if err == nil {
+			id, err = c.askForTopicID(name)
+		}
+		if err != nil {
+			c.g.report.wentWrong("%s could not be created: %v", name, err)
+			return
+		}
+
+		problem := ""
+		switch before, known := ids[name]; {
+		case known && code != errorTopicAlreadyExists:
+			problem = fmt.Sprintf("%s was there, and it could be created again", name)
+		case known && id != before:
+			problem = fmt.Sprintf("%s has the ID %v, and it had %v before", name, id, before)
+		}
+		ids[name] = id
+		c.g.report.check("topics", began, time.Now(), problem)
+		c.done.Add(1)
+		time.Sleep(rand.N(50 * time.Millisecond))
+	}
+}
+
+// askForTopicID asks what ID a topic has. If a broker does not know the topic, this
+// goes on for 5 seconds: maybe that one has led, and does not know yet that it is over.
+func (c *client) askForTopicID(name string) (id topicID, err error) {
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		var code int16
+		_, err := c.askUntilDone(c.g.anybody, metadataRequest(12, []string{name}), func(r *reader) int16 {
+			answer, ids := decodeMetadataWithIDs(c.g.t, 12, r.buf)
+			code, id = answer.topics[0].errorCode, ids[0]
+			return errorNone
+		})
+		if err != nil || code == errorNone {
+			return id, err
+		}
+		if time.Now().After(deadline) {
+			return id, fmt.Errorf("the topic is not there any more (error %d)", code)
+		}
+	}
+}
+
+// takeProducerIDs takes one producer ID after another, like many producers that are
+// just starting. It asks any broker, and that one passes it on.
+func (c *client) takeProducerIDs(stop chan struct{}) {
+	taken := make(map[int64]bool)
+	for !isClosed(stop) {
+		began := time.Now()
+		var id int64
+		_, err := c.askUntilDone(c.g.anybody, initProducerIDRequest(1, false, ""), func(r *reader) int16 {
+			answer := decodeInitProducerID(c.g.t, r.buf)
+			id = answer.producerID
+			return answer.errorCode
+		})
+		if err != nil {
+			c.g.report.wentWrong("nobody could give out a producer ID: %v", err)
+			return
+		}
+		problem := ""
+		if taken[id] {
+			problem = fmt.Sprintf("the ID %d was given out twice", id)
+		}
+		taken[id] = true
+		c.g.report.check("producer IDs", began, time.Now(), problem)
+		c.done.Add(1)
+		time.Sleep(rand.N(20 * time.Millisecond))
+	}
 }
 
 // ---- moments without surprises ----
