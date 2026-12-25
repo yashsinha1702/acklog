@@ -186,6 +186,12 @@ func (c *testCluster) heal() {
 	clear(c.blocked)
 }
 
+func (c *testCluster) isBlocked(at route) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.blocked[at]
+}
+
 // loses says whether a message gets lost on a route.
 func (c *testCluster) loses(at route) bool {
 	c.mu.Lock()
@@ -222,6 +228,9 @@ func (conn *badConn) Read(p []byte) (int, error) {
 		}
 	}
 	n, err := conn.Conn.Read(p)
+	for err == nil && conn.cluster.isBlocked(route{conn.at.to, conn.at.from}) {
+		n, err = conn.Conn.Read(p) // what comes back gets lost as well
+	}
 	if conn.isForCopy.Load() {
 		conn.received += int64(n)
 		copied := conn.cluster.copied.Add(int64(n))
@@ -698,6 +707,78 @@ func TestOneLeaderAfterTheOtherIsCutOff(t *testing.T) {
 		leader = c.waitForLeader()
 	}
 	c.expectCopies(leader)
+}
+
+// A connection can break in one direction only. The rules get along with all the
+// networks that three brokers can have then (raft_game_test.go). This tries some of
+// them with real brokers. Their links have to notice that nothing gets through, and
+// connect again, and nobody may be disturbed by that.
+//
+// As long as two brokers hear each other, clients can store something, and the leader
+// stays the leader. Otherwise nothing is stored, and nobody says that it is.
+func TestRealBrokersInABrokenNetwork(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	tries := 12
+	if *killTime >= time.Minute {
+		tries = 200
+	}
+	good := 0
+	for range tries {
+		c.heal()
+		c.waitForCopies(c.waitForLeader())
+		c.mu.Lock()
+		for from := range c.all() {
+			for to := range c.all() {
+				if from != to && rand.IntN(100) < 45 {
+					c.blocked[route{from, to}] = true
+				}
+			}
+		}
+		network := fmt.Sprint(c.blocked)
+		hears := func(a, b int32) bool { return !c.blocked[route{a, b}] && !c.blocked[route{b, a}] }
+		isEnough := hears(1, 2) || hears(1, 3) || hears(2, 3)
+		c.mu.Unlock()
+
+		// store tries to store a message at any broker that leads.
+		store := func(patience time.Duration) (stored bool, leader int32) {
+			for deadline := time.Now().Add(patience); time.Now().Before(deadline); time.Sleep(testTick) {
+				for id := range c.all() {
+					orders, _ := c.storage(id).topics.get("orders")
+					if c.storage(id).journal.ready() != nil {
+						continue
+					}
+					if _, err := c.storage(id).topics.addBatch(orders, 0, makeBatch("a")).wait(); err == nil {
+						return true, id
+					}
+				}
+			}
+			return false, nobody
+		}
+		time.Sleep(3 * electionTicks * testTick) // a leader that is cut off notices it
+		if !isEnough {
+			if stored, id := store(3 * electionTicks * testTick); stored {
+				t.Errorf("with these routes blocked, broker %d stored something: %s", id, network)
+			}
+			continue
+		}
+		good++
+		stored, leader := store(5 * time.Second)
+		if !stored {
+			t.Fatalf("with these routes blocked, nothing can be stored any more: %s", network)
+		}
+		term, _ := c.storage(leader).journal.leads()
+		time.Sleep(2 * quietTicks * testTick)
+		if now, _ := c.storage(leader).journal.leads(); now != term {
+			t.Errorf("with these routes blocked, broker %d did not stay the leader: %s", leader, network)
+		}
+	}
+	if good == 0 || good == tries {
+		t.Errorf("in %d of %d networks two brokers heard each other, so this test does not mean much", good, tries)
+	}
+	c.heal()
+	c.expectCopies(c.waitForLeader())
 }
 
 // A broker is closed while a client waits for a change that does not count yet.

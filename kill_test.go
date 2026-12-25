@@ -40,6 +40,16 @@ type brokerSettings struct {
 	OnDisk      string // the file in which it notes how much its disk has of every file
 }
 
+// weather is what a broker has to live with for a while. Whenever it changes, the
+// test sends it to the broker's standard input.
+type weather struct {
+	DiskHangs bool          // whoever wants something from the disk has to wait until this is over
+	SlowSyncs time.Duration // every sync takes that much longer
+	NoWayTo   []int         // what the broker sends to these others gets lost
+	NoWayFrom []int         // and it hears nothing from these
+	Late      bool          // what would get lost arrives after all, when this is over
+}
+
 // The test starts its own program once more, and with this variable in the
 // environment the program is a broker, and not a test.
 const brokerVariable = "ACKLOG_TEST_BROKER"
@@ -56,16 +66,26 @@ func beABroker(settings string) {
 	if err := json.Unmarshal([]byte(settings), &s); err != nil {
 		log.Fatal(err)
 	}
+	var now atomic.Pointer[weather]
+	now.Store(&weather{})
 	go func() {
-		// The test holds the other end of this. If the test is gone, nobody
-		// needs this broker any more.
-		io.Copy(io.Discard, os.Stdin)
-		os.Exit(1)
+		for changes := json.NewDecoder(os.Stdin); ; {
+			var next weather
+			if err := changes.Decode(&next); err != nil {
+				os.Exit(1) // the test is gone, so nobody needs this broker any more
+			}
+			now.Store(&next)
+		}
 	}()
 
 	// The disk is a pretended one. It takes a moment for every sync, and then it
 	// notes how much of the file it has. The rest is what a power cut can take
 	// away. Some files get their names after that, see unfinished.
+	waitForDisk := func() {
+		for now.Load().DiskHangs {
+			time.Sleep(time.Millisecond)
+		}
+	}
 	notes, err := os.OpenFile(s.OnDisk, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		log.Fatal(err)
@@ -75,9 +95,14 @@ func beABroker(settings string) {
 		if err != nil {
 			return err
 		}
-		time.Sleep(rand.N(3 * time.Millisecond))
+		time.Sleep(now.Load().SlowSyncs + rand.N(3*time.Millisecond))
+		waitForDisk()
 		_, err = fmt.Fprintln(notes, strings.TrimSuffix(file.Name(), "~new"), stat.Size())
 		return err
+	}
+	writeAt = func(file *os.File, p []byte, at int64) (int, error) {
+		waitForDisk()
+		return file.WriteAt(p, at)
 	}
 
 	all, err := newCluster(s.ID, s.Addresses, 2*testTick)
@@ -85,13 +110,16 @@ func beABroker(settings string) {
 		log.Fatal(err)
 	}
 	for _, l := range all.links {
-		dial := l.dial
+		dial, to := l.dial, int(l.hello.to)
 		l.dial = func(ctx context.Context, address string) (net.Conn, error) {
+			if w := now.Load(); slices.Contains(w.NoWayTo, to) || slices.Contains(w.NoWayFrom, to) {
+				return nil, errors.New("there is no way to get there")
+			}
 			conn, err := dial(ctx, address)
 			if err != nil {
 				return nil, err
 			}
-			return slowConn{conn}, nil
+			return newRoughConn(conn, to, &now), nil
 		}
 	}
 	server, err := Listen(s.Addresses[s.ID-1], s.Dir, true, 0, all)
@@ -112,16 +140,90 @@ const (
 	brokerVotes      = "votes from now on"
 )
 
-// slowConn is a connection to another broker on which not much comes back at
-// once. So a copy takes a while, and a lot can happen in the middle of it.
-type slowConn struct {
+// roughConn is a connection to another broker, on which the weather is felt. And
+// even when that is fine, not much comes back at once. So a copy takes a while, and
+// a lot can happen in the middle of it.
+//
+// A real connection does not lose anything in between. If the network is broken for
+// a moment, the operating system sends the same again and again, and it arrives
+// late. That can even be after the connection was given up here. But a broker does
+// not rely on that, so messages can also get lost.
+type roughConn struct {
 	net.Conn
+	to       int
+	now      *atomic.Pointer[weather]
+	underWay chan []byte
+	closed   chan struct{}
+	close    sync.Once
 }
 
-func (conn slowConn) Read(p []byte) (int, error) {
+func newRoughConn(real net.Conn, to int, now *atomic.Pointer[weather]) *roughConn {
+	conn := &roughConn{Conn: real, to: to, now: now, underWay: make(chan []byte, 1000), closed: make(chan struct{})}
+	go conn.deliver()
+	return conn
+}
+
+func (conn *roughConn) Write(frame []byte) (int, error) {
+	if isClosed(conn.closed) {
+		return 0, net.ErrClosed
+	}
+	if w := conn.now.Load(); slices.Contains(w.NoWayTo, conn.to) && !w.Late {
+		return len(frame), nil
+	}
+	select {
+	case conn.underWay <- bytes.Clone(frame):
+		return len(frame), nil
+	default:
+		return 0, errors.New("there is too much under way")
+	}
+}
+
+// deliver brings what is under way to the other side. That goes on after Close.
+func (conn *roughConn) deliver() {
+	defer conn.Conn.Close()
+	for {
+		var frame []byte
+		select {
+		case frame = <-conn.underWay:
+		case <-conn.closed:
+			select {
+			case frame = <-conn.underWay:
+			default:
+				return
+			}
+		}
+		for slices.Contains(conn.now.Load().NoWayTo, conn.to) {
+			time.Sleep(time.Millisecond)
+		}
+		if _, err := conn.Conn.Write(frame); err != nil {
+			return
+		}
+	}
+}
+
+func (conn *roughConn) Read(p []byte) (int, error) {
 	time.Sleep(rand.N(time.Millisecond))
+	for slices.Contains(conn.now.Load().NoWayFrom, conn.to) && !isClosed(conn.closed) {
+		time.Sleep(time.Millisecond)
+	}
+	if isClosed(conn.closed) {
+		return 0, net.ErrClosed
+	}
 	return conn.Conn.Read(p[:min(len(p), 4*1024)])
 }
+
+// Close ends the connection on this side.
+func (conn *roughConn) Close() error {
+	conn.close.Do(func() {
+		close(conn.closed)
+		conn.Conn.SetReadDeadline(time.Unix(1, 0)) // so nobody waits in Read any more
+	})
+	return nil
+}
+
+// Deadlines are only for reading. Writing never takes long here.
+func (conn *roughConn) SetWriteDeadline(time.Time) error { return nil }
+func (conn *roughConn) SetDeadline(t time.Time) error    { return conn.Conn.SetReadDeadline(t) }
 
 // ---- the game ----
 
@@ -130,6 +232,9 @@ func (conn slowConn) Read(p []byte) (int, error) {
 // for a while, so that an old leader wakes up when there is a new one. The power
 // is cut, for one of them or for all at the same moment. And now and then a broker
 // loses its disk.
+//
+// Whatever else happens, the weather changes all the time: a disk hangs or is slow,
+// or some of the brokers cannot reach each other, in one direction or in both.
 //
 // The files of the journal are very short. So a broker that is away for a moment
 // is already too far behind, and gets a copy, unless something bad happens again
@@ -164,18 +269,29 @@ func TestBrokersThatAreKilled(t *testing.T) {
 		defer clients.Done()
 		g.read(stop)
 	}()
+	stopWeather := make(chan struct{})
+	var weather sync.WaitGroup
+	weather.Add(1)
+	go func() {
+		defer weather.Done()
+		g.changeWeather(stopWeather)
+	}()
 
 	for end := time.Now().Add(*killTime); time.Now().Before(end) && !t.Failed(); {
 		g.wait()
 		g.doHarm()
 	}
+	close(stopWeather)
+	weather.Wait()
 	close(stop)
 	clients.Wait()
 	if !t.Failed() {
 		g.compare()
 	}
 	t.Logf("in all: %v", g.totals)
-	for _, what := range []string{"killed", "frozen", "power cut", "power cut for all", "lost disk", "copy", "copy that was not finished"} {
+	for _, what := range []string{"killed", "frozen", "power cut", "power cut for all", "lost disk", "copy", "copy that was not finished",
+		"a disk hangs", "all disks hang", "slow disks", "a broker is cut off", "no way between two brokers", "no way in one direction", "a broken network",
+		"a hanging disk was noticed"} {
 		if *killTime >= time.Minute && g.totals[what] < 10 {
 			t.Errorf("%q came up %d times, too few for this test to mean much", what, g.totals[what])
 		}
@@ -193,14 +309,16 @@ type killGame struct {
 	dir       string
 	addresses []string
 	brokers   []*exec.Cmd // nil while it is not running
-	stdins    []io.Closer // see beABroker
 	totals    map[string]int
 	leader    atomic.Int32 // the broker that leads, as far as the clients know, counted from 0
 
 	sent [][]storedBatch // for every client, what it was told
 
-	mu   sync.Mutex
-	seen map[place][]byte // the batches that somebody has read; a place is a partition and an offset here
+	mu      sync.Mutex
+	seen    map[place][]byte // the batches that somebody has read; a place is a partition and an offset here
+	weather []weather        // for every broker
+	stdins  []io.WriteCloser // the way to tell it; nil while it is not running
+	changes map[string]int   // how often the weather has changed
 }
 
 // storedBatch is a batch that a client has sent, and the offset that it got.
@@ -212,14 +330,15 @@ type storedBatch struct {
 const killPartitions = 2
 
 func newKillGame(t *testing.T, brokers int) *killGame {
-	g := &killGame{t: t, dir: t.TempDir(), totals: make(map[string]int), seen: make(map[place][]byte)}
+	g := &killGame{t: t, dir: t.TempDir(), totals: make(map[string]int), seen: make(map[place][]byte), changes: make(map[string]int)}
 	for len(g.addresses) < brokers {
 		if address := freeAddress(t); !slices.Contains(g.addresses, address) {
 			g.addresses = append(g.addresses, address)
 		}
 	}
 	g.brokers = make([]*exec.Cmd, brokers)
-	g.stdins = make([]io.Closer, brokers)
+	g.stdins = make([]io.WriteCloser, brokers)
+	g.weather = make([]weather, brokers)
 	t.Cleanup(func() {
 		for i := range g.brokers {
 			g.kill(i)
@@ -257,7 +376,12 @@ func (g *killGame) start(i int) {
 	if err != nil {
 		g.t.Fatalf("starting broker %d: %v", i+1, err)
 	}
-	g.brokers[i], g.stdins[i] = broker, stdin
+	g.brokers[i] = broker
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stdins[i] = stdin
+	g.tellWeather(i)
 }
 
 func (g *killGame) kill(i int) {
@@ -266,8 +390,107 @@ func (g *killGame) kill(i int) {
 	}
 	g.brokers[i].Process.Kill()
 	g.brokers[i].Wait()
-	g.stdins[i].Close()
 	g.brokers[i] = nil
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stdins[i].Close()
+	g.stdins[i] = nil
+}
+
+// ---- the weather ----
+
+// setWeather changes the weather for all brokers.
+func (g *killGame) setWeather(what string, all []weather) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.weather = all
+	g.changes[what]++
+	for i := range all {
+		g.tellWeather(i)
+	}
+}
+
+// tellWeather tells a broker what it has to live with now, if it is running. The
+// caller holds the mutex.
+func (g *killGame) tellWeather(i int) {
+	if g.stdins[i] != nil {
+		json.NewEncoder(g.stdins[i]).Encode(g.weather[i]) // if it was just killed, this fails, and that is fine
+	}
+}
+
+// changeWeather makes the weather bad and good again, until it is told to stop.
+func (g *killGame) changeWeather(stop chan struct{}) {
+	brokers := len(g.brokers)
+	for {
+		g.setWeather("the weather is fine", make([]weather, brokers))
+		select {
+		case <-stop:
+			return
+		case <-time.After(rand.N(600 * time.Millisecond)):
+		}
+
+		all := make([]weather, brokers)
+		noWay := func(from, to int) {
+			all[from].NoWayTo = append(all[from].NoWayTo, to+1)
+			all[to].NoWayFrom = append(all[to].NoWayFrom, from+1)
+		}
+		victim := rand.IntN(brokers)
+		if rand.IntN(3) > 0 {
+			victim = int(g.leader.Load())
+		}
+		other := (victim + 1 + rand.IntN(brokers-1)) % brokers
+
+		what := ""
+		switch dice := rand.IntN(14); {
+		case dice < 3:
+			what = "a disk hangs"
+			all[victim].DiskHangs = true
+		case dice < 4:
+			what = "all disks hang"
+			for i := range all {
+				all[i].DiskHangs = true
+			}
+		case dice < 6:
+			what = "slow disks"
+			for i := range all {
+				all[i].SlowSyncs = rand.N(150 * time.Millisecond)
+			}
+		case dice < 8:
+			what = "a broker is cut off"
+			for i := range all {
+				if i != victim {
+					noWay(i, victim)
+					noWay(victim, i)
+				}
+			}
+		case dice < 10:
+			what = "no way between two brokers"
+			noWay(victim, other)
+			noWay(other, victim)
+		case dice < 12:
+			what = "no way in one direction"
+			if rand.IntN(2) == 0 {
+				victim, other = other, victim
+			}
+			noWay(victim, other)
+		default:
+			what = "a broken network"
+			for from := range all {
+				for to := range all {
+					if from != to && rand.IntN(5) < 2 {
+						noWay(from, to)
+					}
+				}
+			}
+		}
+		late := rand.IntN(2) == 0
+		for i := range all {
+			all[i].Late = late
+		}
+		g.setWeather(what, all)
+		time.Sleep(rand.N(900 * time.Millisecond))
+	}
 }
 
 // wait waits until it is time for the next bad thing. Half of the times that is
@@ -392,9 +615,9 @@ func (g *killGame) doHarm() {
 
 // loseDisk takes away everything that a broker has.
 //
-// The broker says so in its log as soon as it is started again. But that
-// takes a moment, and nobody may take away a second disk until it has everything
-// again. So this makes a note there, too, see hasNewcomer.
+// The broker says so in its log as soon as it is started again. But if its new disk
+// hangs just then, that takes a while, and nobody may take away a second disk until
+// it has everything again. So this makes a note there, too, see hasNewcomer.
 func (g *killGame) loseDisk(i int) {
 	for _, path := range []string{g.dataDir(i), g.onDisk(i)} {
 		if err := os.RemoveAll(path); err != nil {
@@ -663,6 +886,9 @@ func (g *killGame) note(i int, partition int32, batches []storedBatch) {
 func (g *killGame) compare() {
 	t := g.t
 	g.totals["message read while things went wrong"] = len(g.seen)
+	for what, count := range g.changes {
+		g.totals[what] = count
+	}
 	for i := range g.brokers {
 		g.start(i)
 	}
@@ -743,6 +969,7 @@ func (g *killGame) compare() {
 		if strings.Contains(journalFileNames(t, g.dataDir(i)), " ") {
 			g.totals["broker with more than one journal file"]++
 		}
+		g.totals["a hanging disk was noticed"] += strings.Count(string(lines), "the disk has not answered")
 		begun, finished := strings.Count(string(lines), copyHasBegun), strings.Count(string(lines), copyIsComplete)
 		g.totals["copy"] += finished
 		g.totals["copy that was not finished"] += begun - finished
