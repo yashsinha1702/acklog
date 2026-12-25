@@ -13,6 +13,10 @@ import (
 // their own in its place.
 var syncFile = (*os.File).Sync
 
+// writeAt writes to a file, from a certain position on. Tests put their own in its
+// place.
+var writeAt = (*os.File).WriteAt
+
 // replaceFile gives a file new contents, in one step: whenever the broker
 // stops, the file has either all of the old contents or all of the new ones.
 //

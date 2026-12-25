@@ -34,8 +34,12 @@ type partitionLog struct {
 	path        string
 	waitForDisk func(*os.File) error // syncs the file; tests put their own in its place
 
-	// While consumers read, new batches arrive. The mutex lets one goroutine
-	// at a time use the fields below.
+	// While consumers read, new batches arrive. They all come from one goroutine,
+	// and it is the only one that changes the fields below. It holds the mutex
+	// then, and so does everyone else who looks at them.
+	//
+	// Nobody holds it while the disk works. A disk can take its time, and a
+	// consumer that wants something else should not have to wait for that.
 	mu         sync.Mutex
 	file       *os.File // nil until there is something to write
 	size       int64    // how many bytes the file holds
@@ -122,12 +126,11 @@ func (l *partitionLog) takeIn(batches io.Reader, size int64, write bool) error {
 		if err != nil {
 			return fmt.Errorf("the batch at offset %d, position %d of the file: %w", l.nextOffset, l.size, err)
 		}
-		if write {
-			if err := l.write(batch); err != nil {
-				return err
-			}
+		if !write {
+			l.note(info, int64(len(batch)), false)
+		} else if err := l.write(batch, info); err != nil {
+			return err
 		}
-		l.note(info, int64(len(batch)))
 	}
 	return nil
 }
@@ -146,12 +149,17 @@ func (l *partitionLog) cutOff() error {
 	return nil
 }
 
-// note takes a batch that is now at the end of the file into the lists.
-func (l *partitionLog) note(info batchInfo, length int64) {
+// note takes a batch that is now at the end of the file into the lists. isNew says
+// that it was just written, so the disk may not have it yet.
+func (l *partitionLog) note(info batchInfo, length int64, isNew bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
 	l.batches = append(l.batches, batchPosition{baseOffset: l.nextOffset, position: l.size})
 	l.producers.remember(info, l.nextOffset)
 	l.size += length
 	l.nextOffset += info.messages
+	l.unsafe = l.unsafe || isNew
 }
 
 // readBatch reads the next batch. left is how many bytes there are from here on.
@@ -187,9 +195,6 @@ func readBatch(batches io.Reader, left int64) ([]byte, error) {
 // of order is refused with errOutOfOrderSequence or errOldProducerEpoch. See
 // producers.go for both.
 func (l *partitionLog) append(batch []byte, info batchInfo) (int64, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
 	if baseOffset, found := l.producers.findRepeat(info); found {
 		return baseOffset, nil
 	}
@@ -203,23 +208,21 @@ func (l *partitionLog) append(batch []byte, info batchInfo) (int64, error) {
 	binary.BigEndian.PutUint64(batch[0:8], uint64(baseOffset))
 	binary.BigEndian.PutUint32(batch[12:16], 0) // partition leader epoch
 
-	if err := l.write(batch); err != nil {
-		return 0, err
-	}
-	l.note(info, int64(len(batch)))
-	return baseOffset, nil
+	return baseOffset, l.write(batch, info)
 }
 
-// write puts a batch at the end of the file.
-func (l *partitionLog) write(batch []byte) error {
+// write puts a batch at the end of the file, and then into the lists.
+func (l *partitionLog) write(batch []byte, info batchInfo) error {
 	if l.file == nil {
 		if err := l.makeFile(); err != nil {
 			return err
 		}
 	}
-	l.unsafe = true
-	_, err := l.file.WriteAt(batch, l.size)
-	return err
+	if _, err := writeAt(l.file, batch, l.size); err != nil {
+		return err
+	}
+	l.note(info, int64(len(batch)), true)
+	return nil
 }
 
 // makeFile makes the file for the first batch, and the folder of the topic if
@@ -235,6 +238,8 @@ func (l *partitionLog) makeFile() error {
 	if err != nil {
 		return err
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.file = file
 	return nil
 }

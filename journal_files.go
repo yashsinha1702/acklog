@@ -116,7 +116,7 @@ func (f *journalFiles) write(entries []entry) error {
 		f.buffer = appendEntry(f.buffer, e)
 		f.last = entry{number: e.number, term: e.term}
 	}
-	if _, err := f.file.WriteAt(f.buffer, f.size); err != nil {
+	if _, err := writeAt(f.file, f.buffer, f.size); err != nil {
 		return err
 	}
 	f.size += int64(len(f.buffer))
