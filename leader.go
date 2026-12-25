@@ -57,6 +57,19 @@ import (
 // somebody else in the meantime has some of its messages here, and some there.
 // librdkafka can lose the order then. It notices, and begins to number its messages
 // anew (producers.go), and then some can be stored twice.
+//
+// # A leader that does not know that it is over
+//
+// A leader that is cut off, or whose program stands still for a moment, finds out late
+// that the others have another leader. For up to a second it goes on. What it wants to
+// store does not count any more, so that does no harm. But it can also tell a client
+// something that is not true any more.
+//
+// Mostly that does not matter either. A client that reads messages gets fewer of them for a
+// moment, but no wrong ones. Two answers are different, though: how far a group has got, and
+// where a partition ends. If a consumer takes over from another one and gets an old answer,
+// it does some of the work again. So before the leader answers one of these, it makes sure
+// that it still leads (see stillLeads).
 
 // leaderTicks is how long a client's request waits for a leader, in ticks. Most
 // elections are over after 10 to 20.
@@ -78,6 +91,22 @@ func isForAnyBroker(apiKey int16) bool {
 func (s *Server) leads() bool {
 	term, _ := s.storage.journal.leads()
 	return term != 0
+}
+
+// stillLeads makes sure that this broker leads. If it says yes, this broker knows about
+// everything that a client was told before stillLeads was called.
+//
+// It puts an empty change into the journal, and waits until that one counts. That only
+// happens if most of the brokers still follow this one, and everything before it has been
+// carried out by then. A broker that is alone does not need all that. And a broker that
+// knows that it does not lead should say so right away: if its disk hangs, the journal
+// could take a long time.
+func (s *Server) stillLeads() bool {
+	if !s.leads() || len(s.cluster.links) == 0 {
+		return s.leads()
+	}
+	_, err := s.storage.journal.add(nil).wait()
+	return err == nil
 }
 
 // knowsLeader says whether this broker leads, or knows who does.

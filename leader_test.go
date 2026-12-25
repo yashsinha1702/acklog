@@ -557,6 +557,83 @@ func TestWhoeverWaitsHearsThatTheLeaderIsGone(t *testing.T) {
 	}
 }
 
+// A broker that stands still for a moment does not know that the others have chosen
+// another leader. It still thinks that it leads, and it remembers how things were. But
+// nobody may hear that from it.
+func TestAnOldLeaderTellsNothingOld(t *testing.T) {
+	captureLog(t)
+	c, old := startedCluster(t, 3)
+	mustCreate(t, c.storage(old).topics, "orders", 1)
+	getOn := func(leader int32, place int64) {
+		t.Helper()
+		if got := produceOne(t, c.server(leader), 7, produceRequest(7, -1, "orders", 0, makeBatch("a message"))); got.errorCode != errorNone {
+			t.Fatalf("broker %d does not take a message: error %d", leader, got.errorCode)
+		}
+		if code := commitOne(t, c.server(leader), offsetCommitRequest(4, "billing", -1, "", "orders", 0, place, "")); code != errorNone {
+			t.Fatalf("broker %d does not note how far the group has got: error %d", leader, code)
+		}
+	}
+	getOn(old, 1)
+	c.waitForCopies(old)
+
+	// From now on this broker gets nothing done. The one that watches the disk would
+	// notice that (hanging_disk.go), so it is told that all is well.
+	j := c.storage(old).journal
+	j.atWork.Lock()
+	awake := make(chan struct{})
+	go func() {
+		for !isClosed(awake) {
+			j.mu.Lock()
+			j.rounds++
+			j.mu.Unlock()
+			time.Sleep(testTick / 2)
+		}
+	}()
+	leader := c.waitForLeader(old)
+	getOn(leader, 2)
+	if !c.server(old).leads() {
+		t.Fatal("the old leader has noticed already that it is not the leader any more")
+	}
+
+	// It is asked, and has to find out first how things are.
+	questions := map[string][]byte{
+		"how far the group has got": offsetFetchRequest(4, "billing", "orders", 0),
+		"where the partition ends":  listOffsetsRequest(3, "orders", 0, latestOffset),
+	}
+	type answer struct {
+		to       string
+		response []byte
+		err      error
+	}
+	answers := make(chan answer, len(questions))
+	for question, request := range questions {
+		go func() {
+			response, err := c.server(old).handleRequest(request)
+			answers <- answer{question, response, err}
+		}()
+	}
+	time.Sleep(5 * testTick)
+	if len(answers) > 0 {
+		t.Errorf("there are %d answers already", len(answers))
+	}
+	close(awake)
+	j.atWork.Unlock()
+	eventually(t, "the old leader finds out who leads now", func() bool {
+		known, _ := j.currentLeader()
+		return known == leader
+	})
+	for range questions {
+		a := <-answers
+		if a.err == errNoLeader {
+			continue // it does not even know who leads now
+		}
+		// By now it is a follower, and says "that is not for me".
+		if want := c.ask(old, questions[a.to]); a.err != nil || !bytes.Equal(a.response, want) {
+			t.Errorf("the old leader was asked %s, and it said % x (error %v), want % x", a.to, a.response, a.err, want)
+		}
+	}
+}
+
 // ---- passing a request on ----
 
 // passOnTo makes a broker whose leader is a pretended one: a function that is

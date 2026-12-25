@@ -278,6 +278,12 @@ func TestTheDiskOfAFollowerHangs(t *testing.T) {
 		t.Errorf("the broker says that broker %d leads, want %d", got, leader)
 	}
 
+	// If a client takes it for the leader, it hears at once that it is wrong.
+	for _, request := range [][]byte{listOffsetsRequest(3, "orders", 0, latestOffset), offsetFetchRequest(4, "billing", "orders", 0)} {
+		send(t, conn, request)
+		receive(t, conn)
+	}
+
 	c.stop(leader)
 	next := c.waitForLeader()
 	store(t, c.storage(next).topics, "orders", 0, "b")

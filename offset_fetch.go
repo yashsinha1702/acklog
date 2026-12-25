@@ -33,7 +33,7 @@ func (s *Server) handleOffsetFetch(header requestHeader, r *reader) ([]byte, err
 
 	// Another broker may know about newer offsets than this one, if it leads.
 	groupError := errorNone
-	if !s.leads() {
+	if !s.stillLeads() {
 		groupError = errorNotCoordinator
 		topics, topicCount = nil, 0
 	}

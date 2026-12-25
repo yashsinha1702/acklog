@@ -41,6 +41,7 @@ func (s *Server) handleListOffsets(header requestHeader, r *reader) ([]byte, err
 		return nil, r.err
 	}
 
+	leads := s.stillLeads()
 	w := newResponse(header)
 	w.int32(0) // throttle time
 	w.arrayLength(len(topics))
@@ -48,7 +49,10 @@ func (s *Server) handleListOffsets(header requestHeader, r *reader) ([]byte, err
 		w.string(t.name)
 		w.arrayLength(len(t.partitions))
 		for _, p := range t.partitions {
-			errorCode, offset := s.offsetFor(t.name, p.partition, p.time)
+			errorCode, offset := errorNotLeader, int64(-1)
+			if leads {
+				errorCode, offset = s.offsetFor(t.name, p.partition, p.time)
+			}
 			w.int32(p.partition)
 			w.int16(errorCode)
 			w.int64(-1) // the time of the message at that offset: not known
@@ -60,9 +64,6 @@ func (s *Server) handleListOffsets(header requestHeader, r *reader) ([]byte, err
 
 // offsetFor returns the offset a client asked for, with a Kafka error code.
 func (s *Server) offsetFor(topicName string, partition int32, time int64) (int16, int64) {
-	if !s.leads() {
-		return errorNotLeader, -1
-	}
 	t, found := s.topics.get(topicName)
 	if !found || partition < 0 || int(partition) >= len(t.partitions) {
 		return errorUnknownTopicOrPartition, -1
