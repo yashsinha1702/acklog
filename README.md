@@ -38,7 +38,7 @@ number its batches, so that a batch it has to send twice is stored once.
   the broker was killed in the middle of its work. What a consumer was told
   is done stays done, and what was out at that moment comes again.
 
-**Stage 3, several brokers that keep copies of everything, is under way.**
+**Stage 3, several brokers that keep copies of everything, is done.**
 
 - Three brokers can keep the same data. One of them leads: it takes what the
   clients send, and copies it to the others. A client is told "stored" when
@@ -52,12 +52,12 @@ number its batches, so that a batch it has to send twice is stored once.
 - A broker that was away, for a second or for a month, gets what it has missed. If
   its disk is gone, it is started with an empty folder and gets everything. Nobody
   has to wait for that, and there is nothing to do by hand.
-- What is missing: trying harder to break all this, and finding out how fast three
-  brokers are. That is the next step.
+- The same happens when the leader does not die, but cannot do its work any more:
+  it is cut off from the others, or its disk does not answer.
 
-"How several brokers agree" explains how it works and how it is tested, "Run
-it" shows how to start three brokers, and the plan at the end has the other
-steps.
+"How several brokers agree" explains how it works, what happens when something
+breaks, and how all that is tested. "How fast it is" has the numbers, "Run it"
+shows how to start three brokers, and the plan at the end has the next steps.
 
 It answers seventeen requests:
 
@@ -81,7 +81,7 @@ It answers seventeen requests:
 | `ShareFetch` | 1 | to be handed messages as a member of a share group, and to say what became of the ones it had |
 | `ShareAcknowledge` | 1 | to say what became of its messages without asking for more, and to close its share session |
 
-Real clients, used without changes (checked 24 Dec 2026):
+Real clients, used without changes (checked 25 Dec 2026):
 
 | Client | Version | Topics | Send messages | Read messages | Read as a group | Sent twice, stored once |
 |---|---|---|---|---|---|---|
@@ -98,8 +98,8 @@ would be by Kafka.
 kafka-python and librdkafka pick the newest `Metadata` version by themselves
 and are told every topic's ID. kafkajs stops at version 6, which has no IDs.
 
-All three also work with three brokers, and carry on when the leader is killed.
-"How clients find the leader" has the details.
+All three also work with three brokers, and carry on when the leader is killed, when it
+is cut off, and when its disk hangs. "How clients find the leader" has the details.
 
 Of the three, only librdkafka has a consumer for share groups, as a preview.
 With acklog it joins a group, gets its messages, acknowledges them, commits
@@ -414,10 +414,18 @@ numbered batches, 300 of 300 messages are stored once, with each of the
 three clients. Without them, the same losses leave 450 to 750 messages in
 the partition.
 
-Numbering does not cover everything. It is per producer ID: a producer
-program that is restarted gets a new ID, and what it then sends again is
-stored again. Carrying an ID across restarts is part of transactions, which
-are not supported.
+Numbering does not cover everything:
+
+- **It is per producer ID.** A producer program that is restarted gets a new ID, and
+  what it then sends again is stored again. Carrying an ID across restarts is part of
+  transactions, which are not supported.
+- **A client can lose count.** If a batch is refused because others are missing before
+  it, the client may begin to number anew, and send again what it has no answer for.
+  The broker has no way to see that it has some of that already. Kafka has the same
+  gap ([KIP-360](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/89068820/)
+  says that messages can be stored twice then, or in another order). It should not
+  happen as long as the client sends its batches in order. "How clients find the
+  leader" tells how librdkafka sometimes does not.
 
 ## How messages are read
 
@@ -759,8 +767,9 @@ knows what to do then: ask again who leads.
 When the leader dies, its clients lose their connections, and ask another
 broker. For a second or two nobody leads. The broker keeps the question until
 somebody does, and passes it on then. If the leader is only cut off from the
-other brokers, it finds out within a second that it is alone, stops leading, and
-hangs up on its clients. To them it looks as if it had died.
+other brokers, it finds out within a second or two that it is alone, stops leading,
+and hangs up on its clients. To them it looks as if it had died. It does the same if
+its disk hangs (see "When the disk hangs").
 
 The next leader knows everything that is stored: topics, messages, committed
 offsets, what share groups have done, and which batches a producer has sent. So
@@ -768,7 +777,7 @@ a batch that is sent again to the new leader is still stored only once. What it
 does not know is who the members of the groups are. They are told so, and join
 again.
 
-Three things about this I only found out by trying it with real clients:
+Four things about this I only found out by trying it with real clients:
 
 - **A broker keeps the question until there is a leader.** It could also say that
   nobody leads right now. But then every client decides for itself when to ask
@@ -783,21 +792,33 @@ Three things about this I only found out by trying it with real clients:
   nobody leads. Then the leader was cut off from the other two, which chose a new
   one, and all clients stood still for as long as that lasted: they went on
   asking the broker that they knew. When it hangs up, they try another one.
+- **A broker that has just stopped leading does not keep the question at all.** It hangs
+  up at once. Clients that think that it still leads send it messages right behind the
+  question, and those would have to wait as well. When such a client hears of the new
+  leader from somebody else, some of its messages are here and some are there. In rare
+  cases librdkafka 2.16.0 then sends later ones first. (From its source, that looks like
+  a race between two of its threads.) The next leader refuses them, the client begins to
+  number anew, and some messages are stored twice. With slow disks that happened in 3 of
+  195 cuts. Since the old leader hangs up, it has not happened in 780 more.
 
 `compat/failover_librdkafka.py`, `failover_kafka_python.py` and `failover.mjs`
 check all of this with the three clients. Each starts three brokers of its own.
-While the clients work, it kills the leader several times, and several times it
-cuts it off from the other two, so that only clients can still reach it. This is
-how long they had to wait, in two runs of each:
+While the clients work, it kills the leader several times. It also cuts it off from the
+other two several times, so that only clients can still reach it, and it lets its disk
+hang. This is how long the clients had to wait, in two runs of each:
 
 | | Producer | Consumer group | Share group |
 |---|---|---|---|
-| librdkafka 2.16.0, 12 kills | 1.2 to 1.9 s | 3.0 to 6.5 s | 1.2 to 2.1 s |
-| cut off 8 times | 2.9 to 3.3 s | 3.2 to 7.0 s | 1.5 to 3.5 s |
-| kafka-python 3.0.13, 10 kills | 1.2 to 2.3 s | 3.0 to 3.1 s | |
-| cut off 6 times | 2.6 to 4.2 s | 3.0 to 6.1 s | |
-| kafkajs 2.2.4, 10 kills | 1.4 to 2.1 s | 2.1 to 3.9 s | |
-| cut off 6 times | 2.2 to 3.3 s | 3.2 to 3.9 s | |
+| librdkafka 2.16.0: killed 12 times | 0.9 to 1.5 s | 3.1 to 4.5 s | 1.0 to 1.5 s |
+| cut off 8 times | 1.1 to 2.1 s | 3.2 to 5.6 s | 1.1 to 2.3 s |
+| does not hear the others, but they hear it, 6 times | 1.8 to 2.8 s | 3.1 to 5.2 s | 1.7 to 2.5 s |
+| its disk hangs, 10 times | 1.2 to 1.8 s | 2.8 to 5.5 s | 1.1 to 2.0 s |
+| kafka-python 3.0.13: killed 10 times | 1.0 to 1.4 s | 3.1 s | |
+| cut off 6 times | 1.1 to 1.8 s | 3.0 to 4.9 s | |
+| its disk hangs, 8 times | 1.2 to 1.6 s | 3.1 to 4.6 s | |
+| kafkajs 2.2.4: killed 10 times | 1.3 to 1.9 s | 2.0 to 3.8 s | |
+| cut off 6 times | 1.4 to 2.2 s | 1.9 to 2.9 s | |
+| its disk hangs, 8 times | 1.4 to 1.9 s | 2.9 to 3.8 s | |
 
 Every message that a client was told is stored was there in the end, once and in
 order. The consumer groups read all of them, some more than once. No message
@@ -870,7 +891,7 @@ enough.)
 `compat/failover_librdkafka.py` does this while real clients work. Three times a
 broker loses its disk, and as soon as it has everything again, the leader is killed. So
 the new disk is needed at once. No message was lost, and while the broker got its copy,
-the producer never had to wait for longer than 0.13 seconds.
+the producer never had to wait for longer than 0.02 seconds.
 
 In other systems there is something to do by hand. In etcd somebody has to
 [remove the member and add a new one](https://etcd.io/docs/v3.6/op-guide/runtime-configuration/).
@@ -893,6 +914,37 @@ brokers find out by themselves. That has two consequences:
   too many already. But two brokers are not worth much anyway: if one of them is
   gone, the other one cannot do anything.)
 
+### When the disk hangs
+
+A disk that is broken says so, and then the broker stops. But a disk can also say
+nothing at all, for seconds or for minutes. Disks in the cloud do that now and then.
+Whoever waits for such a disk hangs, too, and in a broker that is the goroutine that
+does all the work of the journal.
+
+The others notice. They hear nothing more from this broker, and choose a new leader
+after a second or two. But the clients of the old one do not. They are still connected,
+and wait for answers that do not come. So a second goroutine watches the first one, and
+never touches the disk itself:
+
+```
+clients            broker 1, its disk hangs            brokers 2 and 3
+   | -- messages ----> |                                      |
+   |                   |  (one second without an answer       |
+   |                   |   from the disk: I do not lead       |  (one to two seconds
+   | <-- hangs up ---- |   any more)                          |   without a sign of life:
+   |                   | <------- "I lead now" (broker 2) --- |   a new leader)
+   | -- "who leads?" > |                                      |
+   | <- "broker 2" --- |                                      |
+   | -- messages --------------------------------------------> |
+```
+
+Broker 1 cannot write down what the others send now, so it throws it away. But it still
+sees who leads, and can tell its clients. When the disk works again, it follows, and gets
+what it has missed. All of that is in `hanging_disk.go`.
+
+It only works if nobody holds a lock while the disk works. Otherwise everybody who needs
+that lock waits for the disk as well.
+
 ### When something breaks
 
 | What happens | What comes of it |
@@ -900,16 +952,23 @@ brokers find out by themselves. That has two consequences:
 | A broker dies that does not lead | Clients notice nothing. When it is back, it gets what it has missed. |
 | A broker loses its disk | Clients notice nothing, unless it was the leader. It is started with an empty folder, and gets everything. |
 | The leader dies | One to two seconds later another broker leads, and clients go there. Everything that a client was told is stored is there. |
-| The leader is cut off from the others | After a second it stops leading, and hangs up on whoever still waits for an answer. Nobody can say yet whether that message is stored, so the client sends it again, to the new leader. |
+| The leader is cut off from the others | After a second or two it stops leading, and hangs up on whoever still waits for an answer. Nobody can say yet whether that message is stored, so the client sends it again, to the new leader. |
+| Only some connections between the brokers break, or only in one direction | As long as two of the three hear each other, one of these two leads, and clients go there. If it was another one before, they have to wait for two or three seconds. |
+| The network between the brokers is thin | Clients have to wait longer, because the leader sends everything twice. With 10 Mbit/s for each broker, 4.8 Mbit/s of messages are stored. |
 | Two of three are gone | Nobody leads, so nothing can be stored or read until one of them is back. Clients keep trying, and go on by themselves then. |
 | The power goes out, for one broker or for all | Every broker goes on with what its disk has. That is everything that it has promised to the others, so nothing is missing that counts. |
 | The disk of a broker fails | It stops. To the others it is a broker that has died. |
+| The disk of the leader does not answer | After a second it stops leading, and hangs up on everyone. Within another second there is a new leader. When the disk works again, the old one follows. |
+| The disk of another broker does not answer, or is slow | Clients notice nothing. |
+| The disk of the leader is slow | Clients have to wait as long as this disk takes. Only if it needs a second for one sync, another broker takes over. |
 
 The brokers talk to each other on the port that the clients use. Each of them
 opens one connection to every other one, says who it is, and then only sends.
 What the other one has to say comes on the connection that the other one has
 opened. All that comes back on this one is a single byte now and then: your
-messages arrive. If that stops, the broker makes a new connection. The top of
+messages arrive. If that stops, the broker makes a new connection. (While a long message
+is on its way, that byte comes for every part of it. Otherwise the two would hear nothing
+from each other in a thin network, and think that the other one is gone.) The top of
 `broker_messages.go` has the format. It does not matter much if a message gets
 lost: a tenth of a second later there is a new one.
 
@@ -920,6 +979,12 @@ What is not there yet, and what to look out for:
   folder is fine.
 - **There is no way out when most of the disks are lost.** Somebody should be able to
   say: go on with what there is. Until there is a command for that, nobody leads.
+- **A leader stays the leader, even if the others would be faster.** Its disk can be a
+  hundred times as slow as theirs, or its network. It only stops if it gets nothing done
+  for a second.
+- **Disks that are far too slow for what comes in make everybody wait.** I sent as much as I
+  could to three brokers whose disks took 10 MB a second. They stored 4 to 6 MB a second. But
+  there were a few new leaders, and pauses of up to 9 seconds. Nothing gets lost then.
 - **A copy is sent as fast as it goes.** If the network between the brokers is slow, it
   can get in the way of what the clients send.
 - **Consumer groups pause for longer than everyone else.** The next leader does
@@ -973,15 +1038,19 @@ The rest does have a network, a disk and a clock (`journal.go`,
    first the disk has it, then the others are told.
 6. **Several brokers in one program.** They talk over real connections. The
    test cuts some of them off, loses one in five messages, stops brokers and
-   starts them again, and lets a disk fail. It asks every broker for everything
-   that a client can ask for: while one of them leads, while nobody does, and at
-   the moment when the leader dies (`leader_test.go`). In the middle of a copy it
+   starts them again, and lets a disk fail. It lets the disk hang in the middle of every
+   kind of write (`hanging_disk_test.go`). It breaks some of the connections, in one or in
+   both directions, and says beforehand whether there can still be a leader. It asks every
+   broker for everything that a client can ask for: while one of them leads, while nobody
+   does, and at the moment when the leader dies (`leader_test.go`). In the middle of a copy it
    breaks the connection, damages a byte, or stops one of the two brokers. And when
    a copy takes the place of the old data, it stops the broker at every single
    moment of that, with and without a power cut (`copy_test.go`).
 7. **Brokers that are killed.** Three brokers run as programs of their own.
    While clients send messages to them, they are killed, and frozen for a
-   while, so that an old leader wakes up when there is a new one. The power goes
+   while, so that an old leader wakes up when there is a new one. There is bad weather,
+   too: disks hang or get slow, connections break in one direction or in both, and what
+   the brokers send to each other comes late or in small pieces. The power goes
    out, for one of them or for all at the same moment: whatever a disk had not
    confirmed by then is gone, or it is garbage. Now and then a broker loses its
    disk. The journals are so short that a broker needs a copy as soon as it was away
@@ -989,13 +1058,16 @@ The rest does have a network, a disk and a clock (`journal.go`,
    of the brokers who leads now. In the end all three brokers need to have the same
    messages, and every message that a client was told is stored has to be there,
    once, where the client was told. No reader may ever have seen anything else
-   in its place. Every run of the tests does that for six seconds. In a run of
-   nine minutes the leader changed 419 times, 38 disks were lost, and brokers got 115
-   copies, after 255 tries that were interrupted. 121,080 messages were stored. None
-   got lost, and none was there twice.
-8. **Real clients** (`compat/failover_*`), see "How clients find the leader".
+   in its place. Every run of the tests does that for six seconds. In three
+   runs of ten minutes each, the leader changed 1,303 times, the weather was bad 2,386 times,
+   and 124 disks were lost. Brokers got 284 copies, after 457 tries that were interrupted.
+   216,732 messages were stored. None got lost, and none was there twice.
+8. **Real clients** (`compat/failover_*`), see "How clients find the leader". Once I let
+   them work for 40 minutes, while something bad happened to one of the brokers every ten
+   seconds. None of 587,246 messages got lost, or was there twice. And in the end the brokers
+   had no more goroutines and open files than in the beginning.
 
-The last ones found a mistake that all the others had missed. The leader was cut
+Real clients found a mistake that all the others had missed. The leader was cut
 off, and when it was back, the next leader was cut off. Then the two that were
 left did not agree on a leader for as long as that took. A connection between
 them was from the time before the first cut, and nothing got through on it any
@@ -1018,8 +1090,30 @@ Three ideas for catching up sounded right to me, and were not:
   copy for its own changes. That did not come up in 200,000 random games. The test
   that visits every situation found it at once.
 
-Would the tests notice a mistake? I broke the code of the last three steps on
-purpose, in 449 places, one at a time. 103 of them went unnoticed at first. Now there
+When all of that worked, I tried to break it: with disks that hang or are slow, and with
+networks that are thin or broken in one direction. That found more mistakes:
+
+- **Everybody waited for one disk.** When the disk of the leader hung for 29 seconds, there
+  was a new leader after two, but the clients of the old one stood still for all of the
+  29. After I had changed that, consumers of share groups still did. They waited for a lock,
+  and whoever had it waited for the disk.
+- **A long message looked like silence.** The leader sends up to two megabytes at once. In a
+  network with 10 Mbit/s that takes almost two seconds, and in that time the brokers heard
+  nothing else from each other. So they chose one new leader after the other, and got
+  almost nothing done: 0.4 Mbit/s. Now every part of a message that arrives is a sign of
+  life, and it is 4.8 Mbit/s.
+- **A leader with a slow disk noticed very late that it was cut off.** It counted the time in
+  rounds of its own work, and with a slow disk a round takes long. Its clients were stuck
+  with it for 5 seconds and more. Now it notices about three times as fast.
+- **An old leader made its clients lose count**, see "How clients find the leader". That was
+  the hardest one to find. It took hundreds of cuts until I saw it a second time.
+- **A question got stuck.** A leader stopped leading, hung up on a question that another broker
+  had passed on, and won the next election as well. For the other broker nothing had changed,
+  so it waited until its 3 seconds were over. One test failed because of that, once in 600
+  times. Now the broker asks again.
+
+Would the tests notice a mistake? I broke the code of the last four steps on
+purpose, in 520 places, one at a time. 107 of them went unnoticed at first. Now there
 are tests for those, or the code turned out not to be needed and is gone. Five are
 left. Four of them make no difference. With the fifth one, a consumer may hear a
 little later that the leader is gone, but only if that happens in the very
@@ -1189,7 +1283,8 @@ go test -run TestRaftGames . -raft-games 100000              # play more random 
 go test -run TestRaftInEverySituation -v . -raft-terms 4     # visit more situations (about two minutes)
 go test -run TestRaftInEverySituation -v . -raft-terms 3 -raft-checkpoints     # with checkpoints (about a minute)
 go test -run TestRaftInEverySituation -v . -raft-terms 2 -raft-disks 1         # with a lost disk (about two minutes)
-go test -run TestBrokersThatAreKilled -v . -kill-time 5m     # kill three brokers again and again, for five minutes
+go test -run TestBrokersThatAreKilled -v . -kill-time 5m     # kill three brokers again and again, in bad weather, for five minutes
+go test -run TestRealBrokersInABrokenNetwork -v . -kill-time 1m                # 200 networks with broken connections (about two and a half minutes)
 ```
 
 ### Three brokers
@@ -1219,9 +1314,9 @@ Now stop the leader while `watch.py` is waiting, and send another message to one
 of the others. `watch.py` has found the next leader, and prints it. (`send.mjs`
 and `watch.py` need what is installed below.)
 
-There is a program that does the same in one terminal. It starts three brokers,
-kills the leader when you type `kill`, and takes a broker's disk away when you type
-`lose`:
+There is a program that does the same in one terminal. It starts three brokers, and
+kills the leader when you type `kill`. It can also cut the leader off (`cut`), let its disk
+hang (`hang`, which needs Linux and `strace`), or take away a broker's disk (`lose`):
 
 ```
 python compat/three_brokers.py ./acklog
@@ -1260,7 +1355,7 @@ python share_join_librdkafka.py      # a share consumer gets into a share group 
 python share_queue_librdkafka.py     # share consumers take messages, commit and close: each message once, and again if it is not finished
 python share_restart_librdkafka.py ../acklog     # kills the broker again and again while share consumers work (see below)
 python power_cut.py ../acklog        # cuts the power of a broker at many moments, on paper (see below)
-python failover_librdkafka.py ../acklog       # starts three brokers, kills the leader again and again, and takes disks away (see below)
+python failover_librdkafka.py ../acklog       # starts three brokers, and lets all kinds of things happen to them (see below)
 python failover_kafka_python.py ../acklog
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>-<ID>/0.log     # print the messages in a log file
@@ -1279,7 +1374,8 @@ python share_queue_librdkafka.py 127.0.0.1:9092 3
 
 `share_restart_librdkafka.py` kills the broker the hard way, so it starts one
 of its own, with a data folder that it deletes at the end. The `failover` checks
-start three. Build the program first, with `go build -o acklog .`
+start three. They take three to eight minutes, and they let disks hang only if there is
+`strace`. Build the program first, with `go build -o acklog .`
 
 `power_cut.py` starts its own brokers too, and needs Linux and `strace`. More
 power cuts, other moments, and a broker that does not wait for the disk:
@@ -1354,6 +1450,7 @@ it.
 | `journal.go` | the list that every change goes through. It works in rounds: send the changes to the other brokers, write them down, share the wait for the disk, and carry out in order what counts |
 | `journal_files.go` | the journal on the disk: writing changes, reading them back at startup, and going on in a new file |
 | `vote.go` | the small file with a broker's vote. It also says whose folder this is, and whether the broker has lost its disk |
+| `hanging_disk.go` | what a broker does when its disk does not answer: it stops leading, and hangs up on everyone |
 | `copy.go` | how a broker catches up that is too far behind: the leader gives it a copy, and the copy takes the place of what the broker had |
 | `storage.go` | everything that is stored, held together: the kinds of changes, and how it all comes back at startup |
 | `checkpoint.go` | how everything stands after a certain change, so that the journal does not grow for ever |
@@ -1372,7 +1469,7 @@ it.
 | `errors.go` | the error codes sent to clients |
 | `*_test.go` | the tests, next to the code they test |
 | `raft_test.go`, `raft_game_test.go`, `raft_every_test.go` | the tests for `raft.go`: a small story for every rule, random games, and every situation that three brokers can get into |
-| `journal_round_test.go`, `cluster_test.go`, `leader_test.go`, `copy_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, how clients find the leader, brokers that get a copy, and brokers that are killed |
+| `journal_round_test.go`, `cluster_test.go`, `leader_test.go`, `copy_test.go`, `hanging_disk_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, how clients find the leader, brokers that get a copy, disks that hang, and brokers that are killed |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
 | `compat/` | scripts that run real clients against the broker |
 
@@ -1435,7 +1532,7 @@ from the same journal:
 - [x] three brokers that choose a leader and copy the journal
 - [x] clients find the leader, and carry on when it is killed
 - [x] a broker that was away, or that has lost its disk, catches up
-- [ ] trying to break it: killed brokers, cut networks, slow disks, and how
+- [x] trying to break it: killed brokers, cut networks, slow disks, and how
       fast three brokers are
 
 After that:
