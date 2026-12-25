@@ -119,7 +119,11 @@ func TestABrokerThatWasAwayForTooLong(t *testing.T) {
 	away := leader%3 + 1
 	c.stop(away)
 	has := int64(0) // when it starts again, it goes by its checkpoint
-	for _, size := range sizesInCheckpoint(t, c.dirs[away-1]) {
+	sizes, err := sizesInCheckpoint(c.dirs[away-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range sizes {
 		has += size
 	}
 

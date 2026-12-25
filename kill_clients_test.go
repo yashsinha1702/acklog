@@ -1,0 +1,465 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// These are the clients in the game of kill_test.go. They work with the brokers all
+// the time, and check what they are told.
+
+// client is one of them.
+type client struct {
+	g        *killGame
+	name     string
+	patience time.Duration // how long it waits for an answer; if it is 0, that is different every time
+	done     atomic.Int64  // how many things it has got done
+	failed   []time.Time   // when each broker has let this client down for the last time
+}
+
+func (g *killGame) newClient(name string) *client {
+	return &client{g: g, name: name, failed: make([]time.Time, len(g.addresses))}
+}
+
+// startClients starts all of them. They go on until stop is closed.
+func (g *killGame) startClients(stop chan struct{}) {
+	start := func(name string, work func(c *client)) {
+		c := g.newClient(name)
+		g.clients = append(g.clients, c)
+		g.working.Add(1)
+		go func() {
+			defer g.working.Done()
+			work(c)
+		}()
+	}
+	g.sent = make([][]sentMessage, 4)
+	for i := range g.sent {
+		start(fmt.Sprintf("producer %d", i), func(c *client) { c.send(i, stop) })
+	}
+	start("the one that reads", func(c *client) { c.read(stop) })
+}
+
+// ---- asking ----
+
+// errNobodyThere is what ask returns if it could not even send the request.
+var errNobodyThere = errors.New("the broker cannot be reached")
+
+// ask sends one request to a broker, and returns what comes back.
+func (c *client) ask(i int, request []byte) (r *reader, err error) {
+	defer func() {
+		if err != nil {
+			c.failed[i] = time.Now()
+		}
+	}()
+	conn, err := net.DialTimeout("tcp", c.g.addresses[i], time.Second)
+	if err != nil {
+		return nil, errNobodyThere
+	}
+	defer conn.Close()
+	patience := c.patience
+	if patience == 0 {
+		patience = 50*time.Millisecond + rand.N(2*time.Second)
+	}
+	conn.SetDeadline(time.Now().Add(patience))
+	if err := writeFrame(conn, request); err != nil {
+		return nil, err
+	}
+	response, err := readFrame(conn)
+	return &reader{buf: response}, err
+}
+
+// choose returns the broker that this client asks next. That is the one that it would
+// like to ask. But if that one has let it down within the last second, it is the one that
+// has not done so for the longest time.
+func (c *client) choose(favourite int) int {
+	if time.Since(c.failed[favourite]) > time.Second {
+		return favourite
+	}
+	best := 0
+	for i, at := range c.failed {
+		if at.Before(c.failed[best]) {
+			best = i
+		}
+	}
+	return best
+}
+
+// askUntilDone asks until some broker has done what was asked. Every time, whom says
+// which one the client would like to ask. What was asked must be fine to ask twice.
+// answer reads the error code from a response. askUntilDone returns how many times the
+// request was sent.
+func (c *client) askUntilDone(whom func() int, request []byte, answer func(*reader) int16) (times int, err error) {
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		i := c.choose(whom())
+		r, err := c.ask(i, request)
+		if err != errNobodyThere {
+			times++
+		}
+		if err == nil {
+			switch code := answer(r); {
+			case r.err != nil:
+				return times, r.err
+			case code == errorNone:
+				return times, nil
+			case code == errorNotLeader || code == errorNotController || code == errorNotCoordinator || code == errorCoordinatorLoadInProgress:
+				c.g.report.count("a client was told that this broker does not lead", 1)
+			case code != errorKafkaStorage:
+				return times, fmt.Errorf("broker %d answered with error %d", i+1, code)
+			}
+		} else if err != errNobodyThere {
+			c.g.report.count("a client got no answer", 1)
+		}
+		c.findLeader()
+	}
+	return times, errors.New("for 30 seconds there was no broker that could do it")
+}
+
+func (g *killGame) theLeader() int { return int(g.leader.Load()) } // as far as the clients know
+func (g *killGame) anybody() int   { return rand.IntN(len(g.addresses)) }
+
+// anybodyBut returns any broker other than this one.
+func (g *killGame) anybodyBut(i int) int {
+	return (i + 1 + rand.IntN(len(g.addresses)-1)) % len(g.addresses)
+}
+
+// findLeader asks who leads.
+func (c *client) findLeader() {
+	r, err := c.ask(c.choose(c.g.anybody()), metadataRequest(6, []string{}))
+	if err != nil {
+		return
+	}
+	r.int32() // correlation ID
+	r.int32() // throttle time
+	for range r.arrayLength() {
+		r.int32()  // the ID of the broker
+		r.string() // its host
+		r.int32()  // its port
+		r.string() // and its rack
+	}
+	r.string() // cluster ID
+	if leader := r.int32(); r.err == nil && leader != nobody {
+		c.g.leader.Store(leader - 1)
+	}
+}
+
+// ---- messages ----
+
+// createOrders creates the topic that the messages go to.
+func (g *killGame) createOrders() {
+	c := g.newClient("the one that gets everything ready")
+	_, err := c.askUntilDone(g.anybody, createTopicsRequest(4, "orders", killPartitions, 1, false), func(r *reader) int16 {
+		if code := decodeCreateTopics(g.t, r.buf)[0].errorCode; code != errorTopicAlreadyExists {
+			return code
+		}
+		return errorNone
+	})
+	if err != nil {
+		g.t.Fatalf("creating the topic: %v", err)
+	}
+}
+
+// sentMessage is a message that a client was told is stored.
+type sentMessage struct {
+	storedBatch
+	times       int       // how many times it was sent
+	began, told time.Time // from the first time until the client was told
+}
+
+// storedBatch is a batch, and the offset that it has got.
+type storedBatch struct {
+	batch  []byte
+	offset int64
+}
+
+// send sends one message after another, each until it is stored. They are
+// numbered, so that each is stored once, however often it is sent.
+func (c *client) send(producer int, stop chan struct{}) {
+	g, partition := c.g, int32(producer%killPartitions)
+	for i := int32(0); !isClosed(stop); i++ {
+		m := sentMessage{began: time.Now()}
+		m.batch = numbered(makeBatch(fmt.Sprintf("message %d of client %d", i, producer)), int64(producer), 0, i)
+		var err error
+		m.times, err = c.askUntilDone(g.theLeader, produceRequest(7, -1, "orders", partition, m.batch), func(r *reader) int16 {
+			r.int32() // correlation ID
+			r.arrayLength()
+			r.string()
+			r.arrayLength()
+			r.int32()
+			code := r.int16()
+			m.offset = r.int64()
+			if code == errorOutOfOrderSequenceNumber {
+				g.report.check("stored", m.began, time.Now(), fmt.Sprintf("a broker does not know message %d of client %d, and the client was told that it is stored", i-1, producer))
+			}
+			return code
+		})
+		if err != nil {
+			g.report.wentWrong("message %d of client %d could not be stored: %v", i, producer, err)
+			return
+		}
+		m.told = time.Now()
+		g.sent[producer] = append(g.sent[producer], m)
+		c.done.Add(1)
+	}
+}
+
+// read reads at any place, all the time. Mostly it asks the broker that leads, but not
+// always: there may be one that only thinks that it leads.
+func (c *client) read(stop chan struct{}) {
+	g := c.g
+	for !isClosed(stop) {
+		time.Sleep(rand.N(10 * time.Millisecond))
+		partition, i, began := int32(rand.IntN(killPartitions)), g.theLeader(), time.Now()
+		if rand.IntN(3) == 0 {
+			i = g.anybody()
+		}
+		i = c.choose(i)
+		_, end, err := c.fetch(i, partition, 0)
+		var batches []storedBatch
+		if err == nil {
+			batches, _, err = c.fetch(i, partition, max(0, end-1-rand.Int64N(20)))
+		}
+		if err != nil {
+			c.findLeader()
+			continue
+		}
+		if len(batches) > 0 {
+			g.report.check("same for all", began, time.Now(), g.compareWithOthers(i, partition, batches))
+			c.done.Add(1)
+		}
+	}
+}
+
+// fetch reads messages from one broker. It returns the batches from an offset
+// on, and where the partition ends.
+func (c *client) fetch(i int, partition int32, offset int64) (batches []storedBatch, end int64, err error) {
+	r, err := c.ask(i, fetchRequest(6, "orders", partition, offset, 0, 0))
+	if err != nil {
+		return nil, 0, err
+	}
+	r.int32() // correlation ID
+	r.int32() // throttle time
+	r.arrayLength()
+	r.string()
+	r.arrayLength()
+	r.int32()
+	code := r.int16()
+	end = r.int64()
+	r.int64() // last stable offset
+	r.int64() // log start offset
+	r.arrayLength()
+	contents := r.bytes()
+	if r.err != nil || code != errorNone {
+		return nil, 0, fmt.Errorf("error %d (%v)", code, r.err)
+	}
+	for len(contents) > 0 {
+		size := batchLengthCountsFrom + int(int32(binary.BigEndian.Uint32(contents[8:])))
+		info, err := checkBatch(contents[:size])
+		if err != nil {
+			return nil, 0, err
+		}
+		batches = append(batches, storedBatch{contents[:size], info.baseOffset})
+		contents = contents[size:]
+	}
+	return batches, end, nil
+}
+
+// compareWithOthers remembers what somebody has read, and returns what is different
+// from what others have read in these places.
+func (g *killGame) compareWithOthers(i int, partition int32, batches []storedBatch) (problem string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, b := range batches {
+		at := place{int64(partition), b.offset}
+		if before, known := g.seen[at]; known && !bytes.Equal(before, b.batch) {
+			problem = fmt.Sprintf("broker %d has something else at offset %d of partition %d than was read there before", i+1, b.offset, partition)
+		}
+		g.seen[at] = b.batch
+	}
+	return problem
+}
+
+// ---- moments without surprises ----
+
+// rest gives everybody a moment in which nothing is wrong. Then every client has to go
+// on soon, and all brokers have to have everything soon.
+func (g *killGame) rest() {
+	g.weatherIsBad.Lock() // so it stays fine until the rest is over
+	defer g.weatherIsBad.Unlock()
+	began := time.Now()
+	g.everyClientGoesOn("goes on", nothing)
+	g.sameCopies(began)
+}
+
+// sameCopies checks that all brokers have everything soon after nothing was wrong any
+// more. The clients may not have stopped. So a broker has to have what the leader has
+// now, and maybe it has more.
+func (g *killGame) sameCopies(began time.Time) {
+	for partition := range killPartitions {
+		leader := g.contentsOf(g.theLeader(), partition)
+		for i := range g.brokers {
+			problem := ""
+			for !bytes.HasPrefix(g.contentsOf(i, partition), leader) || g.hasNewcomer() {
+				if time.Since(began) > 10*time.Second {
+					problem = fmt.Sprintf("nothing was wrong for 10 seconds, and broker %d did not have the same as broker %d in partition %d", i+1, g.theLeader()+1, partition)
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			g.report.checkAlone("same copies", nothing, problem)
+		}
+	}
+}
+
+// everyClientGoesOn checks that every client gets something done within 5 seconds. while
+// is what is wrong at the moment.
+func (g *killGame) everyClientGoesOn(promise, while string) {
+	began := time.Now()
+	// A client may be waiting for something that was nearly done before. So it only
+	// counts when it has got two things done.
+	before := make([]int64, len(g.clients))
+	for i, c := range g.clients {
+		before[i] = c.done.Load()
+	}
+	for i, c := range g.clients {
+		problem := ""
+		for c.done.Load() < before[i]+2 {
+			if time.Since(began) > 5*time.Second {
+				problem = fmt.Sprintf("%s could not go on for 5 seconds. What was wrong: %s", c.name, while)
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		g.report.waited(promise, time.Since(began))
+		g.report.checkAlone(promise, while, problem)
+	}
+}
+
+// contentsOf returns everything that a broker has of a partition.
+func (g *killGame) contentsOf(i, partition int) []byte {
+	paths, _ := filepath.Glob(filepath.Join(g.dataDir(i), "orders*", partitionFile(partition)))
+	if len(paths) != 1 {
+		return nil
+	}
+	contents, _ := os.ReadFile(paths[0])
+	return contents
+}
+
+// ---- the end of the game ----
+
+// compare checks that all brokers have the same in the end, and that it is
+// what the clients were told.
+func (g *killGame) compare() {
+	client := g.newClient("the one that reads everything in the end")
+	g.sameCopies(time.Now())
+	for partition := range int32(killPartitions) {
+		// Every client has waited until its last message was stored. So this is
+		// how many there have to be.
+		want := 0
+		for producer, sent := range g.sent {
+			if int32(producer%killPartitions) == partition {
+				want += len(sent)
+			}
+		}
+		var all []storedBatch
+		var contents []byte
+		for deadline := time.Now().Add(20 * time.Second); len(all) < want; time.Sleep(10 * time.Millisecond) {
+			batches, _, err := client.fetch(g.theLeader(), partition, int64(len(all))) // every batch has one message
+			if err != nil {
+				client.findLeader()
+			}
+			for _, b := range batches {
+				all = append(all, b)
+				contents = append(contents, b.batch...)
+			}
+			if time.Now().After(deadline) {
+				g.report.check("stored", deadline, deadline, fmt.Sprintf("there are %d messages in partition %d, and the clients were told that %d are stored (%v)", len(all), partition, want, err))
+				return
+			}
+		}
+		now := time.Now()
+
+		// All files are the same by now. And they have what the client has just read.
+		if !bytes.Equal(g.contentsOf(g.theLeader(), int(partition)), contents) {
+			g.report.wentWrong("the file of partition %d is different from what a client has read", partition)
+		}
+
+		// Whatever anybody has read before has to be there in the end.
+		problem := g.compareWithOthers(g.theLeader(), partition, all)
+		for at := range g.seen {
+			if at.number == int64(partition) && at.term >= int64(len(all)) {
+				problem = fmt.Sprintf("a message was read at offset %d of partition %d, and it is gone", at.term, partition)
+			}
+		}
+		g.report.check("same for all", now, now, problem)
+
+		// The messages of each producer are all there, once and in order.
+		type message struct {
+			producer int64
+			number   int32
+		}
+		places := make(map[message][]storedBatch)
+		for _, b := range all {
+			info := infoOf(b.batch)
+			m := message{info.producerID, info.firstSequence}
+			places[m] = append(places[m], b)
+		}
+		for producer, sent := range g.sent {
+			if int32(producer%killPartitions) != partition {
+				continue
+			}
+			last := int64(-1)
+			for number, m := range sent {
+				name := message{int64(producer), int32(number)}
+				g.checkMessage(partition, m, places[name], last)
+				delete(places, name)
+				last = m.offset
+			}
+		}
+		for m := range places {
+			g.report.wentWrong("message %d of client %d is in partition %d, and the client was not told that it is stored", m.number, m.producer, partition)
+		}
+	}
+	for i := range g.brokers {
+		contents, _ := os.ReadFile(g.logFile(i))
+		lines := string(contents)
+		g.changes = max(g.changes, strings.Count(lines, " leads (term"))
+		if strings.Contains(lines, "panic") || strings.Contains(lines, "cannot store anything") {
+			g.report.wentWrong("broker %d has given up", i+1)
+		}
+		g.report.count("a broker noticed that its disk hangs", strings.Count(lines, "the disk has not answered"))
+		begun, finished := strings.Count(lines, copyHasBegun), strings.Count(lines, copyIsComplete)
+		g.report.count("a broker got a copy of everything", finished)
+		g.report.count("a broker did not get its copy to the end, and had to try again", begun-finished)
+	}
+	g.report.count("another broker began to lead", g.changes)
+}
+
+// checkMessage checks what became of a message that a producer was told is stored. The
+// one before it is at the offset last. found is where the message is in the end.
+func (g *killGame) checkMessage(partition int32, m sentMessage, found []storedBatch, last int64) {
+	isThere := slices.ContainsFunc(found, func(b storedBatch) bool {
+		return b.offset == m.offset && bytes.Equal(b.batch[batchLengthCountsFrom:], m.batch[batchLengthCountsFrom:])
+	})
+	what := fmt.Sprintf("the message that was stored at offset %d of partition %d", m.offset, partition)
+	problem := func(isFine bool, what string) string {
+		if isFine {
+			return ""
+		}
+		return what
+	}
+	g.report.check("stored", m.began, m.told, problem(isThere && m.offset > last, what+" is not there, or it is in front of an older one"))
+	if m.times > 1 {
+		g.report.count("a message was sent more than once", 1)
+		g.report.check("once", m.began, m.told, problem(len(found) <= 1, fmt.Sprintf("%s is there %d times", what, len(found))))
+	}
+}

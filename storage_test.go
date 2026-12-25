@@ -1116,7 +1116,10 @@ func (g *crashGame) crash() {
 // checkpoint speaks for. That part of the files was never confirmed by the
 // disk.
 func (g *crashGame) damagePartitions(dir string) {
-	sizes := sizesInCheckpoint(g.t, dir)
+	sizes, err := sizesInCheckpoint(dir)
+	if err != nil {
+		g.t.Fatalf("reading the checkpoint: %v", err)
+	}
 	paths, err := filepath.Glob(filepath.Join(g.st.dir, "*", "*.log"))
 	if err != nil {
 		g.t.Fatal(err)
@@ -1151,12 +1154,11 @@ func (g *crashGame) damagePartitions(dir string) {
 
 // sizesInCheckpoint returns how long the file of each partition is, as far as
 // the checkpoint in a data folder speaks for it.
-func sizesInCheckpoint(t testing.TB, dir string) map[string]int64 {
-	t.Helper()
+func sizesInCheckpoint(dir string) (map[string]int64, error) {
 	st := &storage{dir: dir}
 	st.topics, st.offsets, st.shares, st.producerIDs = newTopicStore(dir, nil), newOffsetStore(nil), newShareStore(nil), &producerIDs{}
 	if _, err := st.loadCheckpoint(); err != nil {
-		t.Fatalf("reading the checkpoint: %v", err)
+		return nil, err
 	}
 	defer st.topics.close()
 	sizes := make(map[string]int64)
@@ -1165,7 +1167,7 @@ func sizesInCheckpoint(t testing.TB, dir string) map[string]int64 {
 			sizes[st.topics.partitionPath(topic, i)] = partition.length()
 		}
 	}
-	return sizes
+	return sizes, nil
 }
 
 func (g *crashGame) copyFile(from, to, name string) {

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -227,11 +226,11 @@ func (conn *roughConn) SetDeadline(t time.Time) error    { return conn.Conn.SetR
 
 // ---- the game ----
 
-// Three brokers, and clients that send messages all the time. Meanwhile the
-// brokers are killed and started again, one of them or several. They are frozen
-// for a while, so that an old leader wakes up when there is a new one. The power
-// is cut, for one of them or for all at the same moment. And now and then a broker
-// loses its disk.
+// Three brokers, and clients that work with them all the time (kill_clients_test.go).
+// Meanwhile the brokers are killed and started again, one of them or several. They are
+// frozen for a while, so that an old leader wakes up when there is a new one. The
+// power is cut, for one of them or for all at the same moment. And now and then a
+// broker loses its disk.
 //
 // Whatever else happens, the weather changes all the time: a disk hangs or is slow,
 // or some of the brokers cannot reach each other, in one direction or in both.
@@ -245,92 +244,102 @@ func (conn *roughConn) SetDeadline(t time.Time) error    { return conn.Conn.SetR
 // the new leader. In the end every such message has to be there, once, at the
 // place that the client was told, and all brokers have to have the same.
 //
-// And nobody may ever read a message that is gone later, or see two different
-// ones in the same place, whichever broker they ask.
+// That is one of the promises that clients can rely on, and there are more of them.
+// The list is in report_test.go. In the end the test writes a report that says how often
+// each of them was checked, and what was wrong at that moment.
+//
+// Some promises can only be checked in peace. So now and then nothing is wrong for a
+// moment. And right after that, only one thing is.
 func TestBrokersThatAreKilled(t *testing.T) {
 	g := newKillGame(t, 3)
+	defer g.writeReport()
 	for i := range g.addresses {
 		g.start(i)
 	}
-	g.createTopic()
+	g.createOrders()
 
-	stop := make(chan struct{})
-	var clients sync.WaitGroup
-	for i := range 4 {
-		g.sent = append(g.sent, nil)
-		clients.Add(1)
-		go func() {
-			defer clients.Done()
-			g.send(i, stop)
-		}()
-	}
-	clients.Add(1)
-	go func() {
-		defer clients.Done()
-		g.read(stop)
-	}()
-	stopWeather := make(chan struct{})
+	stop, stopWeather := make(chan struct{}), make(chan struct{})
+	g.startClients(stop)
 	var weather sync.WaitGroup
 	weather.Add(1)
 	go func() {
 		defer weather.Done()
 		g.changeWeather(stopWeather)
 	}()
+	everybodyStops := sync.OnceFunc(func() {
+		close(stopWeather)
+		weather.Wait()
+		close(stop)
+		g.working.Wait()
+	})
+	defer everybodyStops() // if the test gives up before it has got to the end
 
 	for end := time.Now().Add(*killTime); time.Now().Before(end) && !t.Failed(); {
 		g.wait()
 		g.doHarm()
+		if rand.IntN(20) == 0 {
+			g.rest()
+		}
 	}
-	close(stopWeather)
-	weather.Wait()
-	close(stop)
-	clients.Wait()
+	if !t.Failed() {
+		g.rest()
+	}
+	everybodyStops()
 	if !t.Failed() {
 		g.compare()
 	}
-	t.Logf("in all: %v", g.totals)
-	for _, what := range []string{"killed", "frozen", "power cut", "power cut for all", "lost disk", "copy", "copy that was not finished",
-		"a disk hangs", "all disks hang", "slow disks", "a broker is cut off", "no way between two brokers", "no way in one direction", "a broken network",
-		"a hanging disk was noticed"} {
-		if *killTime >= time.Minute && g.totals[what] < 10 {
-			t.Errorf("%q came up %d times, too few for this test to mean much", what, g.totals[what])
+}
+
+// writeReport writes down what was tested, and what has come of it.
+func (g *killGame) writeReport() {
+	if *killTime >= time.Minute && !g.t.Failed() {
+		for _, what := range slices.Concat(harms, badWeather, situations) {
+			if g.report.counts[what] == 0 {
+				g.report.wentWrong("this never came up, so the test does not mean much: %s", what)
+			}
 		}
 	}
-	if t.Failed() {
+	report := g.report.text(*killTime)
+	if *reportFile != "" {
+		if err := os.WriteFile(*reportFile, []byte(report), 0o644); err != nil {
+			g.t.Error(err)
+		}
+	}
+	g.t.Logf("the report:\n%s", report)
+	if g.t.Failed() {
 		for i := range g.addresses {
 			lines, _ := os.ReadFile(g.logFile(i))
-			t.Logf("broker %d:\n%s", i+1, lines[max(0, len(lines)-3000):])
+			g.t.Logf("broker %d:\n%s", i+1, lines[max(0, len(lines)-3000):])
 		}
 	}
 }
 
 type killGame struct {
 	t         *testing.T
+	report    *report
 	dir       string
 	addresses []string
-	brokers   []*exec.Cmd // nil while it is not running
-	totals    map[string]int
+	brokers   []*exec.Cmd  // nil while it is not running
 	leader    atomic.Int32 // the broker that leads, as far as the clients know, counted from 0
+	changes   int          // how often another broker began to lead
 
-	sent [][]storedBatch // for every client, what it was told
+	// What the clients know, see kill_clients_test.go.
+	clients []*client
+	working sync.WaitGroup
+	sent    [][]sentMessage // for every producer, what it was told
+
+	weatherIsBad sync.Mutex // locked while it is
 
 	mu      sync.Mutex
 	seen    map[place][]byte // the batches that somebody has read; a place is a partition and an offset here
 	weather []weather        // for every broker
 	stdins  []io.WriteCloser // the way to tell it; nil while it is not running
-	changes map[string]int   // how often the weather has changed
-}
-
-// storedBatch is a batch that a client has sent, and the offset that it got.
-type storedBatch struct {
-	batch  []byte
-	offset int64
 }
 
 const killPartitions = 2
 
 func newKillGame(t *testing.T, brokers int) *killGame {
-	g := &killGame{t: t, dir: t.TempDir(), totals: make(map[string]int), seen: make(map[place][]byte), changes: make(map[string]int)}
+	g := &killGame{t: t, report: newReport(t), dir: t.TempDir(), seen: make(map[place][]byte)}
 	for len(g.addresses) < brokers {
 		if address := freeAddress(t); !slices.Contains(g.addresses, address) {
 			g.addresses = append(g.addresses, address)
@@ -401,11 +410,10 @@ func (g *killGame) kill(i int) {
 // ---- the weather ----
 
 // setWeather changes the weather for all brokers.
-func (g *killGame) setWeather(what string, all []weather) {
+func (g *killGame) setWeather(all []weather) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.weather = all
-	g.changes[what]++
 	for i := range all {
 		g.tellWeather(i)
 	}
@@ -421,76 +429,102 @@ func (g *killGame) tellWeather(i int) {
 
 // changeWeather makes the weather bad and good again, until it is told to stop.
 func (g *killGame) changeWeather(stop chan struct{}) {
-	brokers := len(g.brokers)
 	for {
-		g.setWeather("the weather is fine", make([]weather, brokers))
 		select {
 		case <-stop:
 			return
 		case <-time.After(rand.N(600 * time.Millisecond)):
 		}
+		g.weatherIsBad.Lock()
+		what, all := g.anyWeather()
+		over := g.report.trouble(what)
+		g.setWeather(all)
+		time.Sleep(rand.N(900 * time.Millisecond))
+		g.setWeather(g.fineWeather())
+		over()
+		g.weatherIsBad.Unlock()
+	}
+}
 
-		all := make([]weather, brokers)
-		noWay := func(from, to int) {
-			all[from].NoWayTo = append(all[from].NoWayTo, to+1)
-			all[to].NoWayFrom = append(all[to].NoWayFrom, from+1)
-		}
-		victim := rand.IntN(brokers)
-		if rand.IntN(3) > 0 {
-			victim = int(g.leader.Load())
-		}
-		other := (victim + 1 + rand.IntN(brokers-1)) % brokers
+func (g *killGame) fineWeather() []weather { return make([]weather, len(g.brokers)) }
 
-		what := ""
-		switch dice := rand.IntN(14); {
-		case dice < 3:
-			what = "a disk hangs"
-			all[victim].DiskHangs = true
-		case dice < 4:
-			what = "all disks hang"
-			for i := range all {
-				all[i].DiskHangs = true
-			}
-		case dice < 6:
-			what = "slow disks"
-			for i := range all {
-				all[i].SlowSyncs = rand.N(150 * time.Millisecond)
-			}
-		case dice < 8:
-			what = "a broker is cut off"
-			for i := range all {
-				if i != victim {
-					noWay(i, victim)
-					noWay(victim, i)
-				}
-			}
-		case dice < 10:
-			what = "no way between two brokers"
-			noWay(victim, other)
-			noWay(other, victim)
-		case dice < 12:
-			what = "no way in one direction"
-			if rand.IntN(2) == 0 {
-				victim, other = other, victim
-			}
-			noWay(victim, other)
-		default:
-			what = "a broken network"
-			for from := range all {
-				for to := range all {
-					if from != to && rand.IntN(5) < 2 {
-						noWay(from, to)
-					}
-				}
-			}
+// noWay lets everything get lost that one broker sends to another one.
+func noWay(all []weather, from, to int) {
+	all[from].NoWayTo = append(all[from].NoWayTo, to+1)
+	all[to].NoWayFrom = append(all[to].NoWayFrom, from+1)
+}
+
+// cutOff returns the weather in which a broker cannot reach the others, and they cannot
+// reach it.
+func (g *killGame) cutOff(victim int) []weather {
+	all := g.fineWeather()
+	for i := range all {
+		if i != victim {
+			noWay(all, i, victim)
+			noWay(all, victim, i)
 		}
-		late := rand.IntN(2) == 0
+	}
+	return all
+}
+
+// anyWeather returns some kind of bad weather, and what that is for every broker.
+func (g *killGame) anyWeather() (what string, all []weather) {
+	defer func(late bool) {
 		for i := range all {
 			all[i].Late = late
 		}
-		g.setWeather(what, all)
-		time.Sleep(rand.N(900 * time.Millisecond))
+	}(rand.IntN(2) == 0)
+	all = g.fineWeather()
+	victim := rand.IntN(len(all))
+	if rand.IntN(3) > 0 {
+		victim = g.theLeader()
 	}
+	other := g.anybodyBut(victim)
+
+	switch dice := rand.IntN(14); {
+	case dice < 3:
+		all[victim].DiskHangs = true
+		return g.who(victim) + " has a disk that hangs", all
+	case dice < 4:
+		for i := range all {
+			all[i].DiskHangs = true
+		}
+		return "the disks of all brokers hang", all
+	case dice < 6:
+		for i := range all {
+			all[i].SlowSyncs = rand.N(150 * time.Millisecond)
+		}
+		return "all disks are slow", all
+	case dice < 8:
+		return g.who(victim) + " is cut off", g.cutOff(victim)
+	case dice < 10:
+		noWay(all, victim, other)
+		noWay(all, other, victim)
+		return "two brokers cannot reach each other", all
+	case dice < 12:
+		if rand.IntN(2) == 0 {
+			victim, other = other, victim
+		}
+		noWay(all, victim, other)
+		return "one broker does not hear another one", all
+	default:
+		for from := range all {
+			for to := range all {
+				if from != to && rand.IntN(5) < 2 {
+					noWay(all, from, to)
+				}
+			}
+		}
+		return "many connections are broken", all
+	}
+}
+
+// who says which broker that is, as far as the clients know.
+func (g *killGame) who(i int) string {
+	if i == g.theLeader() {
+		return "the leader"
+	}
+	return "another broker"
 }
 
 // wait waits until it is time for the next bad thing. Half of the times that is
@@ -549,22 +583,22 @@ func (g *killGame) doHarm() {
 	pause := func() { time.Sleep(rand.N(600 * time.Millisecond)) }
 	victim := rand.IntN(len(g.brokers))
 	if rand.IntN(2) == 0 {
-		victim = int(g.leader.Load())
+		victim = g.theLeader()
 	}
 	if i := g.getsCopy(); i != -1 && rand.IntN(2) == 0 {
 		victim = i
 	}
-	other := (victim + 1 + rand.IntN(len(g.brokers)-1)) % len(g.brokers)
+	other := g.anybodyBut(victim)
 
 	switch dice := rand.IntN(12); {
 	case dice < 3:
-		g.totals["killed"]++
+		defer g.report.trouble(g.who(victim) + " is killed")()
 		g.kill(victim)
 		pause()
 		g.start(victim)
 
 	case dice < 4:
-		g.totals["killed, and then another one"]++
+		defer g.report.trouble("two brokers are killed, one after the other")()
 		g.kill(victim)
 		pause()
 		g.kill(other)
@@ -574,13 +608,13 @@ func (g *killGame) doHarm() {
 		g.start(other)
 
 	case dice < 7:
-		g.totals["frozen"]++
+		defer g.report.trouble(g.who(victim) + " is frozen")()
 		g.brokers[victim].Process.Signal(syscall.SIGSTOP)
 		time.Sleep(rand.N(1200 * time.Millisecond))
 		g.brokers[victim].Process.Signal(syscall.SIGCONT)
 
 	case dice < 9:
-		g.totals["power cut"]++
+		defer g.report.trouble(g.who(victim) + " loses its power")()
 		g.kill(victim)
 		g.damage(victim)
 		pause()
@@ -592,14 +626,14 @@ func (g *killGame) doHarm() {
 		if g.hasNewcomer() {
 			return
 		}
-		g.totals["lost disk"]++
+		defer g.report.trouble(g.who(victim) + " loses its disk")()
 		g.kill(victim)
 		g.loseDisk(victim)
 		pause()
 		g.start(victim)
 
 	default:
-		g.totals["power cut for all"]++
+		defer g.report.trouble("all brokers lose their power")()
 		for i := range g.brokers {
 			g.brokers[i].Process.Kill() // first all of them, and only then wait
 		}
@@ -660,7 +694,11 @@ func (g *killGame) damage(i int) {
 // now on the disk has to confirm whatever comes after that once more.
 func (g *killGame) noteCheckpoint(i int) {
 	paths, _ := filepath.Glob(filepath.Join(g.dataDir(i), "*", "*.log"))
-	sizes := sizesInCheckpoint(g.t, g.dataDir(i))
+	sizes, err := sizesInCheckpoint(g.dataDir(i))
+	if err != nil {
+		g.report.wentWrong("broker %d cannot read its own checkpoint any more: %v", i+1, err)
+		g.t.FailNow()
+	}
 	var notes []byte
 	for _, path := range paths {
 		notes = fmt.Appendln(notes, path, sizes[path])
@@ -683,7 +721,7 @@ func (g *killGame) damageFile(path string, safe int64) {
 	if safe = safe + rand.Int64N(max(1, int64(len(contents))-safe+1)); safe >= int64(len(contents)) {
 		return
 	}
-	g.totals["file that lost its end"]++
+	g.report.count("a file lost its end in a power cut, because the disk had not confirmed it", 1)
 	switch behind := contents[safe:]; rand.IntN(3) {
 	case 0:
 		contents = contents[:safe]
@@ -697,282 +735,4 @@ func (g *killGame) damageFile(path string, safe int64) {
 	if err := os.WriteFile(path, contents, 0o644); err != nil {
 		g.t.Fatal(err)
 	}
-}
-
-// ---- the clients ----
-
-// ask sends one request to a broker, and returns what comes back.
-func (g *killGame) ask(i int, request []byte) (*reader, error) {
-	conn, err := net.DialTimeout("tcp", g.addresses[i], time.Second)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(2 * time.Second))
-	if err := writeFrame(conn, request); err != nil {
-		return nil, err
-	}
-	response, err := readFrame(conn)
-	return &reader{buf: response}, err
-}
-
-// askTheLeader asks the broker that leads, until it has done what was asked. When
-// it does not lead any more, or cannot be reached, askTheLeader looks for the
-// next one. What was asked must be fine to ask twice. answer reads the error
-// code from a response.
-func (g *killGame) askTheLeader(request []byte, answer func(*reader) int16) error {
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		i := int(g.leader.Load())
-		r, err := g.ask(i, request)
-		if err == nil {
-			switch code := answer(r); {
-			case r.err != nil:
-				return r.err
-			case code == errorNone:
-				return nil
-			case code != errorNotLeader && code != errorNotController && code != errorKafkaStorage:
-				return fmt.Errorf("broker %d answered with error %d", i+1, code)
-			}
-		}
-		g.findLeader()
-	}
-	return errors.New("for 30 seconds there was no broker that could do it")
-}
-
-// findLeader asks any broker who leads.
-func (g *killGame) findLeader() {
-	r, err := g.ask(rand.IntN(len(g.addresses)), metadataRequest(6, []string{}))
-	if err != nil {
-		return
-	}
-	r.int32() // correlation ID
-	r.int32() // throttle time
-	for range r.arrayLength() {
-		r.int32()  // the ID of the broker
-		r.string() // its host
-		r.int32()  // its port
-		r.string() // and its rack
-	}
-	r.string() // cluster ID
-	if leader := r.int32(); r.err == nil && leader != nobody {
-		g.leader.Store(leader - 1)
-	}
-}
-
-func (g *killGame) createTopic() {
-	request := createTopicsRequest(4, "orders", killPartitions, 1, false)
-	err := g.askTheLeader(request, func(r *reader) int16 {
-		r.int32() // correlation ID
-		r.int32() // throttle time
-		r.arrayLength()
-		r.string()
-		if code := r.int16(); code != errorTopicAlreadyExists {
-			return code
-		}
-		return errorNone
-	})
-	if err != nil {
-		g.t.Fatalf("creating the topic: %v", err)
-	}
-}
-
-// send sends one message after another, each until it is stored. They are
-// numbered, so that each is stored once, however often it is sent.
-func (g *killGame) send(client int, stop chan struct{}) {
-	partition := int32(client % killPartitions)
-	for i := int32(0); ; i++ {
-		select {
-		case <-stop:
-			return
-		default:
-		}
-		batch := numbered(makeBatch(fmt.Sprintf("message %d of client %d", i, client)), int64(client), 0, i)
-		var offset int64
-		err := g.askTheLeader(produceRequest(7, -1, "orders", partition, batch), func(r *reader) int16 {
-			r.int32() // correlation ID
-			r.arrayLength()
-			r.string()
-			r.arrayLength()
-			r.int32()
-			code := r.int16()
-			offset = r.int64()
-			return code
-		})
-		if err != nil {
-			g.t.Errorf("sending message %d of client %d: %v", i, client, err)
-			return
-		}
-		g.sent[client] = append(g.sent[client], storedBatch{batch, offset})
-	}
-}
-
-// read reads at any place, all the time. Mostly it asks the broker that leads,
-// but not always: there may be one that thinks it leads, and does not.
-func (g *killGame) read(stop chan struct{}) {
-	for {
-		select {
-		case <-stop:
-			return
-		case <-time.After(rand.N(10 * time.Millisecond)):
-		}
-		partition := int32(rand.IntN(killPartitions))
-		i := int(g.leader.Load())
-		if rand.IntN(3) == 0 {
-			i = rand.IntN(len(g.addresses))
-		}
-		_, end, err := g.fetch(i, partition, 0)
-		if err != nil || end == 0 {
-			continue
-		}
-		from := max(0, end-1-rand.Int64N(20))
-		if batches, _, err := g.fetch(i, partition, from); err == nil {
-			g.note(i, partition, batches)
-		}
-	}
-}
-
-// fetch reads messages from one broker. It returns the batches from an offset
-// on, and where the partition ends.
-func (g *killGame) fetch(i int, partition int32, offset int64) (batches []storedBatch, end int64, err error) {
-	r, err := g.ask(i, fetchRequest(6, "orders", partition, offset, 0, 0))
-	if err != nil {
-		return nil, 0, err
-	}
-	r.int32() // correlation ID
-	r.int32() // throttle time
-	r.arrayLength()
-	r.string()
-	r.arrayLength()
-	r.int32()
-	code := r.int16()
-	end = r.int64()
-	r.int64() // last stable offset
-	r.int64() // log start offset
-	r.arrayLength()
-	contents := r.bytes()
-	if r.err != nil || code != errorNone {
-		return nil, 0, fmt.Errorf("error %d (%v)", code, r.err)
-	}
-	for len(contents) > 0 {
-		size := batchLengthCountsFrom + int(int32(binary.BigEndian.Uint32(contents[8:])))
-		info, err := checkBatch(contents[:size])
-		if err != nil {
-			return nil, 0, err
-		}
-		batches = append(batches, storedBatch{contents[:size], info.baseOffset})
-		contents = contents[size:]
-	}
-	return batches, end, nil
-}
-
-// note remembers what somebody has read, and checks that it is the same as
-// what others have read in these places.
-func (g *killGame) note(i int, partition int32, batches []storedBatch) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for _, b := range batches {
-		at := place{int64(partition), b.offset}
-		if before, known := g.seen[at]; known && !bytes.Equal(before, b.batch) {
-			g.t.Errorf("broker %d has something else at offset %d of partition %d than was read there before", i+1, b.offset, partition)
-		}
-		g.seen[at] = b.batch
-	}
-}
-
-// ---- the end of the game ----
-
-// compare checks that all brokers have the same in the end, and that it is
-// what the clients were told.
-func (g *killGame) compare() {
-	t := g.t
-	g.totals["message read while things went wrong"] = len(g.seen)
-	for what, count := range g.changes {
-		g.totals[what] = count
-	}
-	for i := range g.brokers {
-		g.start(i)
-	}
-	stored := 0
-	for partition := range int32(killPartitions) {
-		// Every client has waited until its last message was stored. So this is
-		// how many there have to be.
-		want := 0
-		for client, told := range g.sent {
-			if int32(client%killPartitions) == partition {
-				want += len(told)
-			}
-		}
-		stored += want
-
-		var all []storedBatch
-		var contents []byte
-		for deadline := time.Now().Add(20 * time.Second); len(all) < want; time.Sleep(10 * time.Millisecond) {
-			batches, _, err := g.fetch(int(g.leader.Load()), partition, int64(len(all))) // every batch has one message
-			if err != nil {
-				g.findLeader()
-			}
-			for _, b := range batches {
-				all = append(all, b)
-				contents = append(contents, b.batch...)
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("there are %d messages in partition %d, want %d (error %v)", len(all), partition, want, err)
-			}
-		}
-		g.note(int(g.leader.Load()), partition, all)
-
-		// The files of all brokers have to be the same, byte for byte. It can take
-		// a moment until the last one has caught up.
-		for i := range g.brokers {
-			eventually(t, fmt.Sprintf("broker %d has the same in partition %d as the leader", i+1, partition), func() bool {
-				paths, _ := filepath.Glob(filepath.Join(g.dataDir(i), "*", partitionFile(int(partition))))
-				if len(paths) != 1 {
-					return false
-				}
-				copied, err := os.ReadFile(paths[0])
-				return err == nil && bytes.Equal(copied, contents)
-			})
-		}
-
-		// Whatever anybody has read has to be there in the end.
-		for at := range g.seen {
-			if at.number == int64(partition) && at.term >= int64(len(all)) {
-				t.Errorf("a message was read at offset %d of partition %d, and it is gone", at.term, partition)
-			}
-		}
-
-		// The messages of each client are all there, once and in order.
-		next := make(map[int64]int)
-		for _, b := range all {
-			client := infoOf(b.batch).producerID
-			told := g.sent[client]
-			if next[client] < len(told) {
-				if want := told[next[client]]; b.offset != want.offset || !bytes.Equal(b.batch[batchLengthCountsFrom:], want.batch[batchLengthCountsFrom:]) {
-					t.Errorf("message %d of client %d is not at offset %d of partition %d, where it was stored", next[client], client, want.offset, partition)
-				}
-			}
-			next[client]++
-		}
-		for client, told := range g.sent {
-			if int32(client%killPartitions) == partition && next[int64(client)] != len(told) {
-				t.Errorf("client %d has stored %d messages, and there are %d", client, len(told), next[int64(client)])
-			}
-		}
-	}
-	g.totals["message stored"] = stored
-	for i := range g.brokers {
-		lines, _ := os.ReadFile(g.logFile(i))
-		g.totals["change of the leader"] = max(g.totals["change of the leader"], strings.Count(string(lines), " leads (term"))
-		if strings.Contains(string(lines), "panic") || strings.Contains(string(lines), "cannot store anything") {
-			t.Errorf("broker %d has given up", i+1)
-		}
-		if strings.Contains(journalFileNames(t, g.dataDir(i)), " ") {
-			g.totals["broker with more than one journal file"]++
-		}
-		g.totals["a hanging disk was noticed"] += strings.Count(string(lines), "the disk has not answered")
-		begun, finished := strings.Count(string(lines), copyHasBegun), strings.Count(string(lines), copyIsComplete)
-		g.totals["copy"] += finished
-		g.totals["copy that was not finished"] += begun - finished
-	}
-	eventually(t, "every broker votes again that has lost its disk", func() bool { return !g.hasNewcomer() })
 }
