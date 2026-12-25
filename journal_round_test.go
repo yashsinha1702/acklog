@@ -324,6 +324,34 @@ func TestHowTimePasses(t *testing.T) {
 	}
 }
 
+// What the others have confirmed since the last round counts already. The client gets
+// its answer before the leader waits for its disk again. But if the leader's own disk
+// does not have the change yet, that comes first.
+func TestNobodyWaitsForTheNextSync(t *testing.T) {
+	h := newJournalByHand(t)
+	h.lead()
+	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
+	a, b, c, d := changeOf("a", false), changeOf("b", false), changeOf("c", true), changeOf("d", false)
+	h.round(input{changes: []*pendingChange{a}},
+		"to 2 in term 1: after change 1, and 1 count: a1",
+		"sync")
+	h.round(from(2, 1, appendAnswer{fits: true, has: 2}).and(input{changes: []*pendingChange{b}}),
+		"to 2 in term 1: after change 2, and 2 count: b1",
+		"carries out a",
+		"sync")
+	expectOutcome(t, a, nil)
+	expectNoOutcome(t, b)
+
+	// Nobody waits for c, so it is only written. Broker 2 has it on its disk first.
+	h.round(from(2, 1, appendAnswer{fits: true, has: 3}), "carries out b")
+	h.round(input{changes: []*pendingChange{c}},
+		"to 2 in term 1: after change 3, and 3 count: c1")
+	h.round(from(2, 1, appendAnswer{fits: true, has: 4}).and(input{changes: []*pendingChange{d}}),
+		"to 2 in term 1: after change 4, and 3 count: d1",
+		"sync",
+		"carries out c")
+}
+
 // The clients of an old leader wait for their changes. Then it hears from the
 // new leader, which has something else in the same places, and that counts
 // already. Nobody may take this for the change of the client.

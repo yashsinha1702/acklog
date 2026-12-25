@@ -419,6 +419,13 @@ func (j *journal) work(somebodyWaits bool) error {
 	for _, m := range j.raft.takeRequests() {
 		j.send(m)
 	}
+	if j.raft.role == leading {
+		// The others may have confirmed some changes since the last round. The clients
+		// that wait for those should not have to wait for this disk once more.
+		if err := j.carryOutCommitted(); err != nil {
+			return err
+		}
+	}
 
 	unsaved := j.raft.unsaved()
 	if unsaved.newVote {
@@ -440,6 +447,10 @@ func (j *journal) work(somebodyWaits bool) error {
 	for _, m := range j.raft.takeAnswers() {
 		j.send(m)
 	}
+	return j.carryOutCommitted()
+}
+
+func (j *journal) carryOutCommitted() error {
 	for _, e := range j.raft.takeCommitted() {
 		if err := j.carryOutEntry(e); err != nil {
 			return err

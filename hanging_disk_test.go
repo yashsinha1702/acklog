@@ -405,9 +405,9 @@ func TestALeaderThatHasGivenUp(t *testing.T) {
 	x := changeOf("x", false)
 	h.round(from(2, 2, appendAnswer{fits: true, has: 3}).and(input{changes: []*pendingChange{x}}),
 		"to 2 in term 2: after change 3, and 3 count: x2",
-		"sync",
 		"carries out a",
 		"takes over",
+		"sync",
 	)
 	if term, _ := h.leads(); term != 0 {
 		t.Errorf("the broker leads in term %d, and it has said that it does not", term)
