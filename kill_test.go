@@ -279,10 +279,12 @@ func TestBrokersThatAreKilled(t *testing.T) {
 		g.doHarm()
 		if rand.IntN(20) == 0 {
 			g.rest()
+			g.withoutOne()
 		}
 	}
 	if !t.Failed() {
 		g.rest()
+		g.withoutOne()
 	}
 	everybodyStops()
 	if !t.Failed() {

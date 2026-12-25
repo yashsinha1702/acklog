@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -531,6 +533,70 @@ func (g *killGame) sameCopies(began time.Time) {
 			g.report.checkAlone("same copies", nothing, problem)
 		}
 	}
+}
+
+// withoutOne puts one broker out of order, right after a rest. Nothing else is wrong.
+// Every client has to go on soon with the other two, while that one is still out.
+func (g *killGame) withoutOne() {
+	g.weatherIsBad.Lock()
+	defer g.weatherIsBad.Unlock()
+	victim := g.anybody()
+	if rand.IntN(3) > 0 {
+		victim = g.theLeader()
+	}
+	happens := []string{"is killed", "is frozen", "has a disk that hangs", "is cut off"}[rand.IntN(4)]
+	what := g.who(victim) + " " + happens
+	defer g.report.trouble(what)()
+	switch happens {
+	case "is killed":
+		g.kill(victim)
+		defer g.start(victim)
+	case "is frozen":
+		g.brokers[victim].Process.Signal(syscall.SIGSTOP)
+		defer g.brokers[victim].Process.Signal(syscall.SIGCONT)
+	case "has a disk that hangs":
+		all := g.fineWeather()
+		all[victim].DiskHangs = true
+		g.setWeather(all)
+		defer g.setWeather(g.fineWeather())
+	case "is cut off":
+		g.setWeather(g.cutOff(victim))
+		defer g.setWeather(g.fineWeather())
+	}
+	if happens == "has a disk that hangs" || happens == "is cut off" {
+		defer g.askPatiently(victim, what)()
+	}
+	g.everyClientGoesOn("without one", what)
+}
+
+// askPatiently asks a broker that is out of order for all kinds of things, and waits. Most
+// real clients are that patient: they stay with a broker for half a minute or longer,
+// unless it hangs up. The function that it returns waits until all of this is over.
+func (g *killGame) askPatiently(victim int, while string) (wait func()) {
+	var asking sync.WaitGroup
+	for what, request := range map[string][]byte{
+		"who leads":                       metadataRequest(6, []string{}),
+		"for a producer ID":               initProducerIDRequest(1, false, ""),
+		"where a partition ends":          listOffsetsRequest(3, "orders", 0, latestOffset),
+		"how far a group has got":         offsetFetchRequest(4, "patient", "orders", 0),
+		"to note how far a group has got": offsetCommitRequest(4, "patient", -1, "", "orders", 0, 1, ""),
+	} {
+		asking.Add(1)
+		go func() {
+			defer asking.Done()
+			c := g.newClient("a patient client")
+			c.patience = 5 * time.Second
+			for range 2 { // the second time, the broker may have noticed what is wrong
+				began, problem := time.Now(), ""
+				if _, err := c.ask(victim, request); errors.Is(err, os.ErrDeadlineExceeded) {
+					problem = fmt.Sprintf("%s, and somebody who asked it %s has waited for 5 seconds", while, what)
+				}
+				g.report.waited("hangs up", time.Since(began))
+				g.report.checkAlone("hangs up", while, problem)
+			}
+		}()
+	}
+	return asking.Wait
 }
 
 // everyClientGoesOn checks that every client gets something done within 5 seconds. while
