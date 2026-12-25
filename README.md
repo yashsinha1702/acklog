@@ -1125,10 +1125,10 @@ test let it be.
 
 ## How fast it is
 
-Measured on 23 Dec 2026 on a small cloud machine: 2 CPU cores, shared by the
+Measured on 25 Dec 2026 on a small cloud machine: 2 CPU cores, shared by the
 broker and the program that measures it, and a disk that confirms a small
-write in about 0.16 ms. Read these as rough numbers, and measure on your own
-machine (see "Run it" below). Every number is the middle of at least four
+write in about 0.09 ms. Read these as rough numbers, and measure on your own
+machine (see "Run it" below). Every number is the middle of at least three
 runs.
 
 **Sending.** Every producer has its own connection, sends a request with 10
@@ -1137,10 +1137,10 @@ All producers send to the same partition. Messages per second:
 
 | | 1 producer | 8 producers | 64 producers |
 |---|---|---|---|
-| not waiting for the disk (`-fsync=false`) | 368,000 | 671,000 | 679,000 |
-| waiting for the disk | 22,000 | 78,000 | 327,000 |
-| requests covered by each sync | 1 | 4 | 25 |
-| waiting for a pretended disk that takes 2 ms | 4,100 | 15,900 | 110,000 |
+| not waiting for the disk (`-fsync=false`) | 694,000 | 1,151,000 | 1,268,000 |
+| waiting for the disk | 65,000 | 236,000 | 744,000 |
+| requests covered by each sync | 1 | 4 | 22 |
+| waiting for a pretended disk that takes 2 ms | 4,500 | 18,100 | 135,000 |
 | requests covered by each sync | 1 | 4 | 32 |
 
 Many disks need a millisecond or more to confirm a write, so the last two
@@ -1154,8 +1154,9 @@ running, so the producers take turns in two halves.
 
 **What the journal is good for, and what it costs.** Before the journal, every
 partition had only its own file, and its own syncs. The version just before it
-(commit `e5f72f5`) was measured in turns with this one. Messages per second,
-waiting for the disk:
+(commit `e5f72f5`) was measured in turns with the first one that had it. That was on
+23 Dec 2026, when the machine was only half as fast, so compare these numbers only with
+each other. Messages per second, waiting for the disk:
 
 | | without the journal | with the journal |
 |---|---|---|
@@ -1176,57 +1177,88 @@ to many partitions six times as fast. It has two prices:
   waiting for the disk it notices it most: 368,000 messages a second, where it
   was 899,000.
 
+With a real client (see below) the difference was not larger than between two runs of the
+same version, about 10 %.
+
 **Three brokers.** Here the broker that the producers send to leads two others,
-and answers when two of the three have the messages on their disks. Measured on
-24 Dec 2026, in turns with a single broker. (That one is as fast as it was
-before there could be others.) Messages per second:
+and answers when two of the three have the messages on their disks. Messages per
+second:
 
 | | 1 producer | 8 producers | 64 producers |
 |---|---|---|---|
-| one broker | 36,000 | 148,000 | 392,000 |
-| three brokers | 22,000 | 56,000 | 198,000 |
-| one broker, with a pretended disk that takes 2 ms | 4,100 | 16,100 | 111,000 |
-| three brokers, each with such a disk | 3,800 | 11,400 | 76,000 |
+| one broker | 65,000 | 236,000 | 744,000 |
+| three brokers | 42,000 | 100,000 | 353,000 |
+| one broker, with a pretended disk that takes 2 ms | 4,500 | 18,100 | 135,000 |
+| three brokers, each with such a disk | 4,400 | 12,500 | 88,000 |
+| and a message takes 1 ms from one broker to another | 2,200 | 9,000 | 66,000 |
+| and it takes 10 ms | 430 | 2,200 | 13,700 |
 
 In the first two rows the three brokers share two processor cores and one disk,
-and all of them have to do the whole work. The last two rows are closer to three
-computers. A lone producer hardly notices there that it waits for two disks,
-because they work at the same time. What is still missing is a real network
-between the brokers.
+and all of them have to do the whole work. The fourth row is closer to three
+computers in one room. A lone producer hardly notices there that it waits for two
+disks, because they work at the same time. The last two rows are for brokers in different
+towns, or in different countries. (The way between them is pretended, like the disk.)
+
+**Where does the time go?** If there is more than one producer, three brokers store only
+two thirds of what one broker does, although their disks are just as fast. That is
+because of the rounds in which the leader works. It sends the changes to the others, and
+then it waits for its own disk. The others are done a moment after the leader, and by then
+it has begun with the next round. So their answers have to wait until its disk is done
+once more:
+
+```
+           0 ms                      2 ms                      4 ms
+leader     | round 1: its disk works | round 2: its disk works | round 3: "it is stored"
+the others  | their disks work        | "we have round 1"
+```
+
+You notice it most if you do not send all the time. With a hundred clients that send something
+now and then, 1,000 requests a second together, half of the requests take 5.8 ms or less, and
+99 in 100 take 9.4 ms or less.
+
+It could be faster. A change counts when most of the brokers have it, and the leader does not
+have to be one of them. So it could answer while its own disk is still at work. I have tried
+that, in a quick and dirty way: 1.4 times as many messages, and 3.6 ms instead of 5.8. But the
+rules and their tests have to know about it before it can go in here.
+
+Over a long distance it is something else: the others get the next changes only when they have
+confirmed the last ones. With 10 ms from one broker to another, that is less than 50 times a
+second, however fast the disks are.
 
 And when the leader dies? I killed it 40 times. The next message could be stored
 0.9 to 1.7 seconds later, half of the times within 1.2 seconds. Real clients
 need a little longer to find the next leader. "How clients find the leader" has
 the numbers.
 
-And when a broker loses its disk? There was a gigabyte of messages. 2.5 to 2.9
+And when a broker loses its disk? There was a gigabyte of messages. 2.0 to 2.2
 seconds after the broker was started with an empty folder, it had all of them again,
-and voted (three tries). For the clients it was a busy moment: of the messages that
-were sent one at a time, half were confirmed within 2 to 7 ms, and usually it is
-1.4 ms. None had to wait for longer than 0.16 seconds. That is also because all three
-brokers share one disk here, and the copy is written to that one.
+and voted (three tries). Clients noticed little of that: of the messages that were sent one
+at a time, half were confirmed within 0.9 ms, and usually it is 0.7 ms. But one in a
+hundred took 13 ms or longer, and the slowest one 0.09 seconds. That is also because all
+three brokers share one disk here, and the copy is written to that one.
 
-**Reading.** One consumer that asks for 1 MB at a time gets about 3,900,000
-messages a second, 450 MB a second. The journal has no part in reading.
+**Reading.** One consumer that asks for 1 MB at a time gets 7,000,000 to 7,900,000
+messages a second, more than 800 MB a second. The journal has no part in reading.
 
 **With a real client.** `compat/bench_librdkafka.py` drives librdkafka from
 Python, with the broker waiting for the disk:
 
 - One producer sends a million 100-byte messages as fast as it can: about
-  800,000 a second. The client packs thousands of messages into each request,
-  so one sync covers all of them.
+  1,530,000 a second to one broker, and 1,120,000 to three. The client packs thousands
+  of messages into each request, so one sync covers all of them.
 - Producers send one message at a time and wait for each answer:
 
   | | 1 producer | 8 producers | 32 producers |
   |---|---|---|---|
-  | messages per second | 2,200 | 8,900 | 15,700 |
-  | half of them were confirmed within | 0.36 ms | 0.70 ms | 1.75 ms |
+  | one broker: messages per second | 5,200 | 19,900 | 35,800 |
+  | half of them were confirmed within | 0.18 ms | 0.32 ms | 0.73 ms |
+  | three brokers: messages per second | 2,900 | 8,900 | 18,400 |
+  | half of them were confirmed within | 0.32 ms | 0.81 ms | 1.50 ms |
 
-- One consumer reads everything back at 230,000 to 260,000 messages a second.
-  Here the Python client is the limit, not the broker.
-
-Without the journal these numbers were the same, give or take 10 %. That is
-no more than two runs of the same version differ.
+- One consumer reads everything back at 480,000 messages a second from one broker, and
+  at 450,000 from the leader of three. Here the Python client is the limit, not the
+  broker. (librdkafka takes a break of a whole second when it has more messages than the
+  program has taken. In this check it is a millisecond, see `fetch.queue.backoff.ms`.)
 
 **Share groups, one message at a time.** This is a share group used as a
 queue of jobs. Every consumer has its own connection and one message. When it
@@ -1236,16 +1268,16 @@ second:
 
 | | 1 consumer | 8 consumers | 64 consumers |
 |---|---|---|---|
-| not waiting for the disk (`-fsync=false`) | 32,000 | 51,000 | 41,000 |
-| waiting for the disk | 2,800 | 10,400 | 26,000 |
-| requests covered by each sync | 1 | 3.5 | 19 |
-| waiting for a pretended disk that takes 2 ms | 400 | 1,600 | 11,700 |
-| requests covered by each sync | 1 | 4 | 31 |
+| not waiting for the disk (`-fsync=false`) | 56,000 | 90,000 | 86,000 |
+| waiting for the disk | 7,100 | 30,400 | 55,200 |
+| requests covered by each sync | 1 | 4 | 18 |
+| waiting for a pretended disk that takes 2 ms | 440 | 1,800 | 13,000 |
+| requests covered by each sync | 1 | 4 | 32 |
 
 Sharing the wait is what makes this usable. A disk that takes 2 ms can
-confirm 500 writes a second at best, and 64 consumers finish 11,700 messages
+confirm 500 writes a second at best, and 64 consumers finish 13,000 messages
 on it. The first row shows a limit of a different kind: without the wait, 64
-consumers get less done than 8. The state of all share groups is behind a
+consumers get no more done than 8. The state of all share groups is behind a
 single lock, and they queue up for it.
 
 **Share groups with a real client.** `compat/bench_share_librdkafka.py` lets
@@ -1255,9 +1287,9 @@ disk. Messages per second:
 
 | Messages in a batch | The consumer takes | Share consumer | Ordinary consumer |
 |---|---|---|---|
-| 100 | 500 at a time | 329,000 | 1,000,000 |
-| about 9,000 | 500 at a time | 74,000 | 1,030,000 |
-| about 9,000 | 50 at a time | 8,600 | 1,060,000 |
+| 100 | 500 at a time | 875,000 | 1,870,000 |
+| about 9,000 | 500 at a time | 157,000 | 2,040,000 |
+| about 9,000 | 50 at a time | 17,900 | 2,270,000 |
 
 The first row is what handing out one message at a time costs: the locking,
 the acknowledging, and a request and a wait for the disk for every 500
