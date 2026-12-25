@@ -49,6 +49,18 @@ func (g *killGame) startClients(stop chan struct{}) {
 	start("the one that reads", func(c *client) { c.read(stop) })
 	start("the one that creates topics", func(c *client) { c.createTopics(stop) })
 	start("the one that takes producer IDs", func(c *client) { c.takeProducerIDs(stop) })
+	start("the one that notes how far its group has got", func(c *client) { c.commitPlaces(stop) })
+	start("the one that asks how things are", func(c *client) { c.askAgainAndAgain(stop) })
+
+	// And there are some that are just starting. They have no work to go on with, so they
+	// are not in the list.
+	for range 3 {
+		g.working.Add(1)
+		go func() {
+			defer g.working.Done()
+			g.startAgainAndAgain(stop)
+		}()
+	}
 }
 
 // ---- asking ----
@@ -210,6 +222,9 @@ func (c *client) send(producer int, stop chan struct{}) {
 		}
 		m.told = time.Now()
 		g.sent[producer] = append(g.sent[producer], m)
+		g.mu.Lock()
+		g.ends[partition] = max(g.ends[partition], m.offset+1)
+		g.mu.Unlock()
 		c.done.Add(1)
 	}
 }
@@ -373,6 +388,117 @@ func (c *client) takeProducerIDs(stop chan struct{}) {
 		c.done.Add(1)
 		time.Sleep(rand.N(20 * time.Millisecond))
 	}
+}
+
+// ---- how things are ----
+
+const killGroup = "readers"
+
+// commitPlaces is the consumer of a group. It gets one message further every time, and
+// notes that.
+func (c *client) commitPlaces(stop chan struct{}) {
+	for place := int64(1); !isClosed(stop); place++ {
+		_, err := c.askUntilDone(c.g.theLeader, offsetCommitRequest(4, killGroup, -1, "", "orders", 0, place, ""), func(r *reader) int16 {
+			return decodeOffsetCommit(c.g.t, r.buf)
+		})
+		if err != nil {
+			c.g.report.wentWrong("nobody could note that the group has got to %d: %v", place, err)
+			return
+		}
+		c.g.committed.Store(place)
+		c.done.Add(1)
+		time.Sleep(rand.N(10 * time.Millisecond))
+	}
+}
+
+// askAgainAndAgain asks how things are, all the time.
+func (c *client) askAgainAndAgain(stop chan struct{}) {
+	for !isClosed(stop) {
+		time.Sleep(rand.N(10 * time.Millisecond))
+		if err := c.askHowThingsAre(c.choose(c.g.theLeader())); err != nil {
+			c.findLeader()
+			continue
+		}
+		c.done.Add(1)
+	}
+}
+
+// startAgainAndAgain is one consumer after another that is just starting, and takes over
+// from somebody else. It knows nothing about the brokers yet, so it asks any of them. That
+// may be one that only thinks that it leads.
+func (g *killGame) startAgainAndAgain(stop chan struct{}) {
+	for !isClosed(stop) {
+		time.Sleep(rand.N(10 * time.Millisecond))
+		c := g.newClient("a consumer that is just starting")
+		c.patience = 50*time.Millisecond + rand.N(300*time.Millisecond)
+		c.askHowThingsAre(g.anybody())
+	}
+}
+
+// askHowThingsAre asks a broker how far the group has got, or where a partition ends. If
+// the broker does not know, that is an error. If it says something that is not true any
+// more, a promise is broken.
+func (c *client) askHowThingsAre(i int) error {
+	g, began := c.g, time.Now()
+	var what string
+	var atLeast, got int64
+	var err error
+	if partition := int32(rand.IntN(killPartitions + 1)); partition < killPartitions {
+		g.mu.Lock()
+		what, atLeast = fmt.Sprintf("partition %d ends", partition), g.ends[partition]
+		g.mu.Unlock()
+		got, err = c.askForEnd(i, partition)
+	} else {
+		what, atLeast = "the group has got", g.committed.Load()
+		got, err = c.askForPlace(i)
+	}
+	if err != nil {
+		return err
+	}
+	problem := ""
+	if got < atLeast {
+		problem = fmt.Sprintf("%s at %d or later, and broker %d says %d", what, atLeast, i+1, got)
+	}
+	g.report.check("up to date", began, time.Now(), problem)
+	return nil
+}
+
+var errDoesNotLead = errors.New("this broker says that it does not lead")
+
+// askForPlace asks a broker how far the group has got.
+func (c *client) askForPlace(i int) (int64, error) {
+	r, err := c.ask(i, offsetFetchRequest(4, killGroup, "orders", 0))
+	if err != nil {
+		return 0, err
+	}
+	r.int32() // correlation ID
+	r.int32() // throttle time
+	if r.arrayLength() == 0 {
+		return 0, errDoesNotLead
+	}
+	r.string()
+	r.arrayLength()
+	r.int32()
+	return max(0, r.int64()), r.err // it is -1 if nobody has noted anything yet
+}
+
+// askForEnd asks a broker where a partition ends.
+func (c *client) askForEnd(i int, partition int32) (int64, error) {
+	r, err := c.ask(i, listOffsetsRequest(3, "orders", partition, latestOffset))
+	if err != nil {
+		return 0, err
+	}
+	r.int32() // correlation ID
+	r.int32() // throttle time
+	r.arrayLength()
+	r.string()
+	r.arrayLength()
+	r.int32()
+	if code := r.int16(); code != errorNone {
+		return 0, errDoesNotLead
+	}
+	r.int64() // the time of the message
+	return r.int64(), r.err
 }
 
 // ---- moments without surprises ----

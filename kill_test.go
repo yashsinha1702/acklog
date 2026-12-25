@@ -324,16 +324,18 @@ type killGame struct {
 	changes   int          // how often another broker began to lead
 
 	// What the clients know, see kill_clients_test.go.
-	clients []*client
-	working sync.WaitGroup
-	sent    [][]sentMessage // for every producer, what it was told
+	clients   []*client
+	working   sync.WaitGroup
+	sent      [][]sentMessage // for every producer, what it was told
+	committed atomic.Int64    // how far the group has got, as far as its consumer was told
 
 	weatherIsBad sync.Mutex // locked while it is
 
 	mu      sync.Mutex
-	seen    map[place][]byte // the batches that somebody has read; a place is a partition and an offset here
-	weather []weather        // for every broker
-	stdins  []io.WriteCloser // the way to tell it; nil while it is not running
+	seen    map[place][]byte      // the batches that somebody has read; a place is a partition and an offset here
+	ends    [killPartitions]int64 // where each partition ends, as far as the producers were told
+	weather []weather             // for every broker
+	stdins  []io.WriteCloser      // the way to tell it; nil while it is not running
 }
 
 const killPartitions = 2
