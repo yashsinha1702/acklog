@@ -108,6 +108,7 @@ package main
 //	raft.tick()         a little time has passed
 //	raft.receive(m)     a message from another broker is here
 //	raft.add(change)    someone wants to add a change to the journal
+//	raft.giveUp()       this broker is in no state to lead
 //	raft.startFrom(c)   this broker has a copy of everything up to a change
 //
 // After one or more of these there is work to do. It has to be done in this
@@ -123,6 +124,9 @@ package main
 // these changes". The broker may be killed at any moment, and it has to keep
 // its promises after that. So the disk comes first. A request promises
 // nothing, and while this broker writes, the others are writing already too.
+//
+// The last step can also be done between any two of the others. What takeCommitted
+// returns counts, and it is on this broker's disk.
 //
 // If all that has happened is that changes were added, nobody was promised
 // anything yet. Then the work may end after step 1, and the rest is done another
@@ -264,8 +268,8 @@ func (p *peer) isUp() bool {
 	return p.heard && p.isInTouch()
 }
 
-// message is what one broker sends to another. The body is one of the five types
-// below.
+// message is what one broker sends to another. The body is one of the types below.
+// All but the last one are sent as they are.
 type message struct {
 	from, to int32
 	term     int64 // the term of the broker that sends it
@@ -322,6 +326,12 @@ type appendAnswer struct {
 
 	newcomer int64 // the number of its disk if it is a newcomer, or 0
 }
+
+// partOfMessage says that a long message is on its way from one broker to the
+// other, and that the network needs a while for it. Whoever sends it is alive, and so
+// is whoever says that a part has arrived. The network makes this up at both ends
+// (listenTo in server.go, and link in cluster.go), so it has no term.
+type partOfMessage struct{}
 
 // newRaft returns the rules for a broker that is started.
 func newRaft(id int32, others []int32, disk remembered, random func(n int) int) *raft {
@@ -432,6 +442,12 @@ func (r *raft) receive(m message) {
 		if r.sawNothing() && len(body.disks) == len(r.disks) {
 			from.disks, r.disks[from.id-1] = body.disks, body.disks[from.id-1]
 			r.compareDisks()
+		}
+	case partOfMessage:
+		if r.role == leading {
+			from.silence = 0
+		} else if from.id == r.leader {
+			r.silence = 0
 		}
 	}
 }
@@ -561,6 +577,14 @@ func (r *raft) lead() {
 func (r *raft) follow(leader int32) {
 	r.role = following
 	r.leader = leader
+}
+
+// giveUp makes this broker stop leading, for a reason that these rules know nothing
+// about. The next leader may be any broker, and also this one again.
+func (r *raft) giveUp() {
+	if r.role == leading {
+		r.follow(nobody)
+	}
 }
 
 // sawNothing says whether this broker has not seen anything yet, no election and
@@ -817,12 +841,17 @@ func (r *raft) takeAnswers() []message {
 	return answers
 }
 
-// takeCommitted returns the changes that count, in order. Each is returned
-// once. After a restart it begins again with the first one after the
-// checkpoint.
+// takeCommitted returns the changes that count, in order, as far as the disk of
+// this broker has them. Each is returned once. After a restart it begins again with
+// the first one after the checkpoint.
+//
+// Most of the brokers may have a change before this one does. But if it was carried
+// out here, and then the journal here ended before it, things would not fit together
+// any more (see goOn in journal_files.go).
 func (r *raft) takeCommitted() []entry {
-	entries := r.part(r.carriedOut, r.committed)
-	r.carriedOut = r.committed
+	upTo := min(r.committed, r.savedEntries)
+	entries := r.part(r.carriedOut, upTo)
+	r.carriedOut = upTo
 	return entries
 }
 

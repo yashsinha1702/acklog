@@ -106,6 +106,7 @@ func newRaftGame(t testing.TB, seed int64) *raftGame {
 	likely(3*oneOf(0, 1, 1, 3), g.losePatience)
 	likely(6*oneOf(0, 1, 1, 3), g.takeOver)
 	likely(3*oneOf(0, 1, 1, 3), g.killOne)
+	likely(3*oneOf(0, 0, 1), g.giveUp)
 	likely(10*oneOf(0, 1, 1, 3), g.forgetSomething)
 	likely(oneOf(0, 1, 1, 3), g.loseOneDisk)
 	likely(30, g.giveCopies)
@@ -308,6 +309,16 @@ func (g *raftGame) takeOver(b *pretendBroker) {
 	g.cutOff(leader.id)
 	b.raft.stand()
 	g.workWithBadLuck(b)
+}
+
+// giveUp lets a leader stop, although nothing is wrong as far as the rules know.
+func (g *raftGame) giveUp(*pretendBroker) {
+	if leader := g.leadingOne(); leader != nil {
+		g.happens("leader gave up")
+		g.note("broker %d gives up the lead", leader.id)
+		leader.raft.giveUp()
+		g.workWithBadLuck(leader)
+	}
 }
 
 func (g *raftGame) killOne(b *pretendBroker) {

@@ -187,7 +187,7 @@ func (c *pretendCluster) loseDisk(id int32) {
 const never = -1
 
 // workSteps is how many steps there are in work.
-const workSteps = 7
+const workSteps = 8
 
 // work does everything that the rules want done now, in the order that raft.go
 // asks for. After killAfter steps the broker is killed.
@@ -201,6 +201,7 @@ func (c *pretendCluster) work(b *pretendBroker, killAfter int) {
 	}
 	for i, step := range [workSteps]func(){
 		func() { c.send(r.takeRequests()) },
+		func() { c.carryOut(b, r.takeCommitted()) }, // this can be done at any time
 		func() {
 			if unsaved.newVote {
 				b.term, b.votedFor, b.newcomer = unsaved.term, unsaved.votedFor, unsaved.newcomer
@@ -257,6 +258,9 @@ func (c *pretendCluster) carryOut(b *pretendBroker, entries []entry) {
 		b.carriedOut++
 		if e.number != b.carriedOut {
 			c.failf("broker %d carries out change %d, and it should be number %d", b.id, e.number, b.carriedOut)
+		}
+		if e.number > int64(len(b.journal)) || !same(e, b.journal[e.number-1]) {
+			c.failf("broker %d carries out %s as change %d, and does not have it on its disk", b.id, show(e), e.number)
 		}
 		if e.number <= int64(len(c.counted)) {
 			if first := c.counted[e.number-1]; !same(e, first) {
@@ -837,6 +841,39 @@ func TestALeaderThatIsAloneStops(t *testing.T) {
 	c.expectRole(1, leading, 2)
 	c.tick(1)
 	c.expectRole(1, following, 2)
+}
+
+// A long message is on its way from the leader to broker 2, and the network is busy
+// with it. They hear nothing else from each other, and broker 3 hears nothing at
+// all. As long as something of that message arrives, the leader stays the leader.
+func TestAPartOfAMessageIsASignOfLife(t *testing.T) {
+	c := newPretendCluster(t, 3)
+	c.elect(1)
+	c.cutOff(1)
+	part := func(from, to int32) {
+		c.broker(to).raft.receive(message{from: from, to: to, body: partOfMessage{}})
+		c.work(c.broker(to), never)
+	}
+	for range 5 * electionTicks {
+		c.pass(1)
+		part(1, 2)
+		part(2, 1)
+	}
+	c.expectRole(1, leading, 1)
+	c.expectRole(2, following, 1)
+
+	// Whoever does not lead can send as much as it likes.
+	for range 2 * electionTicks {
+		c.pass(1)
+		part(3, 2)
+		part(2, 1)
+	}
+	if c.broker(2).raft.leader == 1 {
+		t.Errorf("broker 2 only hears from broker 3, and still thinks that broker 1 leads")
+	}
+	c.expectRole(1, leading, 1)
+	c.pass(electionTicks)
+	c.expectRole(1, following, 1)
 }
 
 // Two brokers stand for election at the same moment, and the votes are split.
