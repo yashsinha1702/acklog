@@ -217,10 +217,11 @@ func (r *report) waited(promise string, took time.Duration) {
 	r.longest[promise] = max(r.longest[promise], took)
 }
 
-// write is called in the end. It looks whether everything has come up that has to, and
-// writes the report.
+// write is called in the end. It writes the report. In five minutes everything should come
+// up that is in the lists, so write looks at that, too. In a shorter test some of it may
+// be missing.
 func (r *report) write() {
-	if *killTime >= time.Minute && !r.t.Failed() {
+	if *killTime >= 5*time.Minute && !r.t.Failed() {
 		for _, what := range slices.Concat(harms, badWeather, situations) {
 			if r.counts[what] == 0 {
 				r.wentWrong("this never came up, so the test does not mean much: %s", what)
