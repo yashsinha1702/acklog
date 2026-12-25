@@ -13,9 +13,11 @@ if (!topic || !text) {
   process.exit(1)
 }
 
-const kafka = new Kafka({ clientId: 'send', brokers: address.split(','), logLevel: logLevel.NOTHING, retry: { retries: 0 } })
+// If the leader goes away just now, the client tries again. The producer numbers what
+// it sends, so a message that is sent twice is stored once.
+const kafka = new Kafka({ clientId: 'send', brokers: address.split(','), logLevel: logLevel.NOTHING, retry: { retries: 4 } })
 const admin = kafka.admin()
-const producer = kafka.producer()
+const producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1 })
 
 try {
   await admin.connect()

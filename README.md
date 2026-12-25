@@ -1354,6 +1354,13 @@ hang (`hang`, which needs Linux and `strace`), or take away a broker's disk (`lo
 python compat/three_brokers.py ./acklog
 ```
 
+Do one of these things to the leader, and then send a message from another terminal. It
+takes a second or two until it is stored, and `send.mjs` says where:
+
+```
+node compat/send.mjs orders "who leads now?" localhost:9192,localhost:9193,localhost:9194
+```
+
 ### Real clients
 
 To try it with real clients, keep the broker running and use a second
