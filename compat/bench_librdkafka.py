@@ -96,11 +96,13 @@ try:
         print(f"       half were confirmed within {waits[len(waits) // 2] * 1000:.2f} ms, "
               f"99 in 100 within {waits[len(waits) * 99 // 100] * 1000:.2f} ms")
 
-    # 3. Read everything back.
+    # 3. Read everything back. When the client has more messages than this program
+    # has taken, it takes a break, and usually that is a whole second. Then the
+    # breaks would be most of what we measure.
     expected = bulk + producers * each
     print(f"3. one consumer reads all {expected:,} messages back")
-    consumer = Consumer({"bootstrap.servers": address, "client.id": "bench",
-                         "group.id": "not-used", "enable.auto.commit": False})
+    consumer = Consumer({"bootstrap.servers": address, "client.id": "bench", "group.id": "not-used",
+                         "enable.auto.commit": False, "fetch.queue.backoff.ms": 1})
     consumer.assign([TopicPartition(topic, 0, OFFSET_BEGINNING)])
     count = 0
     in_order = True

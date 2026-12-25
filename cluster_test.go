@@ -36,7 +36,8 @@ type testCluster struct {
 	syncWrites  bool
 	journalSize int64
 	tickTime    time.Duration
-	patient     bool // clients wait for a leader for as long as it takes, even if this computer is busy
+	patient     bool          // clients wait for a leader for as long as it takes, even if this computer is busy
+	distance    time.Duration // how long a message is on its way from one broker to another
 
 	mu      sync.Mutex
 	blocked map[route]bool // on these routes every message gets lost
@@ -128,6 +129,9 @@ func (c *testCluster) start(id int32) {
 			conn, err := dial(ctx, address)
 			if err != nil {
 				return nil, err
+			}
+			if c.distance > 0 {
+				conn = newLongWay(conn, c.distance)
 			}
 			return &badConn{Conn: conn, cluster: c, at: at}, nil
 		}
@@ -254,6 +258,50 @@ func (conn *badConn) Write(frame []byte) (int, error) {
 		time.Sleep(time.Duration(len(frame)) * conn.cluster.tickTime / time.Duration(thin))
 	}
 	return conn.Conn.Write(frame)
+}
+
+// longWay is a connection to a broker that is far away. What is written to it is on
+// its way for a while. It can be a lot that is on its way at the same time.
+type longWay struct {
+	net.Conn
+	underWay chan delayed
+	closed   chan struct{}
+	close    sync.Once
+}
+
+type delayed struct {
+	frame   []byte
+	arrives time.Time
+}
+
+func newLongWay(conn net.Conn, takes time.Duration) *longWay {
+	w := &longWay{Conn: conn, underWay: make(chan delayed, 1000), closed: make(chan struct{})}
+	go func() {
+		for {
+			select {
+			case d := <-w.underWay:
+				time.Sleep(time.Until(d.arrives.Add(takes)))
+				conn.Write(d.frame)
+			case <-w.closed:
+				return
+			}
+		}
+	}()
+	return w
+}
+
+func (w *longWay) Write(frame []byte) (int, error) {
+	select {
+	case w.underWay <- delayed{frame, time.Now()}:
+		return len(frame), nil
+	case <-w.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (w *longWay) Close() error {
+	w.close.Do(func() { close(w.closed) })
+	return w.Conn.Close()
 }
 
 // eventually waits until something is true.

@@ -14,8 +14,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,8 +63,8 @@ func benchServer(b *testing.B, syncWrites bool, partitions int) *Server {
 }
 
 // benchCluster starts three brokers with the topic, and returns the one that
-// leads.
-func benchCluster(b *testing.B, partitions int) *Server {
+// leads. A message from one to another is on its way for as long as distance says.
+func benchCluster(b *testing.B, partitions int, distance time.Duration) *Server {
 	b.Helper()
 	log.SetOutput(io.Discard)
 	b.Cleanup(func() { log.SetOutput(os.Stderr) })
@@ -77,6 +79,7 @@ func benchCluster(b *testing.B, partitions int) *Server {
 		}
 	})
 	c.tickTime = tickTime // the clock that a real cluster has
+	c.distance = distance
 	c.startAll()
 	leader := c.server(c.waitForLeader())
 	if code, message := leader.topics.create("bench", partitions, false); code != errorNone {
@@ -93,6 +96,7 @@ type sending struct {
 	messages   int           // in every batch; a request holds one batch
 	syncTakes  time.Duration // how long a pretended disk takes; 0 means the real disk
 	copies     bool          // whether there are three brokers that keep the messages
+	distance   time.Duration // and how long a message is on its way from one to another
 }
 
 // BenchmarkProduce measures sending messages. Every producer has its own
@@ -155,6 +159,69 @@ func BenchmarkProduceToThreeBrokers(b *testing.B) {
 	}
 }
 
+// BenchmarkProduceToDistantBrokers is the same with a pretended disk that takes 2
+// ms, and with brokers that are some way from each other: a message takes 1 ms, as
+// between two towns, or 10 ms, as between two countries. The producers are where
+// the leader is.
+func BenchmarkProduceToDistantBrokers(b *testing.B) {
+	for _, distance := range []time.Duration{time.Millisecond, 10 * time.Millisecond} {
+		for _, producers := range []int{1, 8, 64} {
+			b.Run(fmt.Sprintf("distance=%v/producers=%d", distance, producers), func(b *testing.B) {
+				benchmarkProduce(b, sending{syncWrites: true, producers: producers, partitions: 1, messages: 10, syncTakes: 2 * time.Millisecond, copies: true, distance: distance})
+			})
+		}
+	}
+}
+
+// BenchmarkProduceNowAndThen measures how long clients wait when they send something
+// now and then, and not again as soon as they have their answer. There are 100 of
+// them, and together they send 1,000 requests a second to the leader of three
+// brokers. Every broker has a pretended disk that takes 2 ms.
+func BenchmarkProduceNowAndThen(b *testing.B) {
+	const clients, perSecond = 100, 1000
+	syncFile = func(*os.File) error {
+		time.Sleep(2 * time.Millisecond)
+		return nil
+	}
+	defer func() { syncFile = (*os.File).Sync }()
+	server := benchCluster(b, 1, 0)
+	request := produceRequest(7, -1, "bench", 0, benchBatch(10))
+
+	var mu sync.Mutex
+	var waits []time.Duration
+	var done sync.WaitGroup
+	b.ResetTimer()
+	for range clients {
+		conn, err := net.Dial("tcp", server.Addr())
+		if err != nil {
+			b.Fatalf("connecting: %v", err)
+		}
+		defer conn.Close()
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			for range b.N/clients + 1 {
+				time.Sleep(time.Duration(rand.ExpFloat64() * float64(clients*time.Second/perSecond)))
+				start := time.Now()
+				writeFrame(conn, request)
+				if _, err := readFrame(conn); err != nil {
+					b.Errorf("a request failed: %v", err)
+					return
+				}
+				mu.Lock()
+				waits = append(waits, time.Since(start))
+				mu.Unlock()
+			}
+		}()
+	}
+	done.Wait()
+	b.StopTimer()
+
+	slices.Sort(waits)
+	b.ReportMetric(float64(waits[len(waits)/2].Microseconds())/1000, "ms-for-half")
+	b.ReportMetric(float64(waits[len(waits)*99/100].Microseconds())/1000, "ms-for-99%")
+}
+
 func benchmarkProduce(b *testing.B, s sending) {
 	if s.syncTakes > 0 {
 		syncFile = func(*os.File) error {
@@ -165,7 +232,7 @@ func benchmarkProduce(b *testing.B, s sending) {
 	}
 	var server *Server
 	if s.copies {
-		server = benchCluster(b, s.partitions)
+		server = benchCluster(b, s.partitions, s.distance)
 	} else {
 		server = benchServer(b, s.syncWrites, s.partitions)
 	}
