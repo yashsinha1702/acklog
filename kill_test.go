@@ -485,7 +485,7 @@ func (g *killGame) anyWeather() (what string, all []weather) {
 	}
 	other := g.anybodyBut(victim)
 
-	switch dice := rand.IntN(14); {
+	switch dice := rand.IntN(16); {
 	case dice < 3:
 		all[victim].DiskHangs = true
 		return g.who(victim) + " has a disk that hangs", all
@@ -494,18 +494,18 @@ func (g *killGame) anyWeather() (what string, all []weather) {
 			all[i].DiskHangs = true
 		}
 		return "the disks of all brokers hang", all
-	case dice < 6:
+	case dice < 8:
 		for i := range all {
 			all[i].SlowSyncs = rand.N(150 * time.Millisecond)
 		}
 		return "all disks are slow", all
-	case dice < 8:
-		return g.who(victim) + " is cut off", g.cutOff(victim)
 	case dice < 10:
+		return g.who(victim) + " is cut off", g.cutOff(victim)
+	case dice < 12:
 		noWay(all, victim, other)
 		noWay(all, other, victim)
 		return "two brokers cannot reach each other", all
-	case dice < 12:
+	case dice < 14:
 		if rand.IntN(2) == 0 {
 			victim, other = other, victim
 		}
@@ -594,7 +594,7 @@ func (g *killGame) doHarm() {
 	}
 	other := g.anybodyBut(victim)
 
-	switch dice := rand.IntN(12); {
+	switch dice := rand.IntN(14); {
 	case dice < 3:
 		defer g.report.trouble(g.who(victim) + " is killed")()
 		g.kill(victim)
@@ -637,6 +637,8 @@ func (g *killGame) doHarm() {
 		g.start(victim)
 
 	default:
+		// If a broker said that it has something before its disk had it, this is when that
+		// would come out, most of all when the disks are slow.
 		defer g.report.trouble("all brokers lose their power")()
 		for i := range g.brokers {
 			g.brokers[i].Process.Kill() // first all of them, and only then wait
