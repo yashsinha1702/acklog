@@ -49,6 +49,14 @@ import (
 // everyone who is waiting for something there is woken up. It does not know who
 // leads now, so it hangs up on them, too. To its clients it looks as if it had
 // died, and they know what to do then.
+//
+// Some of them come back at once, and ask who leads. This broker does not keep their
+// question. It would be the last one to know, and there is another reason: clients
+// that think that it still leads send it messages, right behind the question, and
+// those would have to wait as well. A client that hears of the new leader from
+// somebody else in the meantime has some of its messages here, and some there.
+// librdkafka can lose the order then. It notices, and begins to number its messages
+// anew (producers.go), and then some can be stored twice.
 
 // leaderTicks is how long a client's request waits for a leader, in ticks. Most
 // elections are over after 10 to 20.
@@ -85,9 +93,12 @@ func (s *Server) knowsLeader() bool {
 func (s *Server) askLeader(request []byte) (answer []byte, err error) {
 	timeIsUp := time.After(s.maxLeaderWait)
 	for !s.leads() {
+		if s.storage.journal.hasJustLed(s.maxLeaderWait) {
+			return nil, errNoLeader
+		}
 		leader, changed := s.storage.journal.currentLeader()
 		if l := s.cluster.link(leader); l != nil {
-			if answer := l.ask(request); answer != nil {
+			if answer := l.ask(request, changed); answer != nil {
 				return answer, nil
 			}
 		}
@@ -103,20 +114,30 @@ func (s *Server) askLeader(request []byte) (answer []byte, err error) {
 }
 
 // ask sends a client's request to another broker, on a connection of its own,
-// and returns the answer. It returns nil if there is none.
+// and returns the answer. It returns nil if there is none. It does not wait any
+// longer when that broker does not lead any more: maybe it is the one that has
+// been cut off.
 //
 // The other broker takes this one for a client. If it does not lead any more
 // either, it passes the request on again. That cannot go round in circles: a
 // broker that has led knows that before anyone else does, so it only passes
 // the request on to somebody who has led after it.
-func (l *link) ask(request []byte) []byte {
-	conn, err := l.dial(context.Background(), l.address)
+func (l *link) ask(request []byte, leaderChanged <-chan struct{}) []byte {
+	ctx, giveUp := context.WithTimeout(context.Background(), quietTicks*l.tickTime)
+	defer giveUp()
+	go func() {
+		select {
+		case <-leaderChanged:
+			giveUp()
+		case <-ctx.Done():
+		}
+	}()
+
+	conn, err := l.dial(ctx, l.address)
 	if err != nil {
 		return nil
 	}
-	defer conn.Close()
-
-	conn.SetDeadline(time.Now().Add(quietTicks * l.tickTime))
+	context.AfterFunc(ctx, func() { conn.Close() })
 	if err := writeFrame(conn, request); err != nil {
 		return nil
 	}

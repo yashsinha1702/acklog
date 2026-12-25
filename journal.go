@@ -117,14 +117,15 @@ type journal struct {
 	inLine          []*pendingChange // the changes that wait for the next round, in order
 	messages        []message        // what other brokers have sent, in order
 	closed          bool
-	leading         int64   // the term in which this broker leads and has taken over, or 0
-	leader          int32   // who leads as far as this broker knows, or nobody
-	up, inSync      []int32 // if this broker leads: which ones are running, and which of them keep up
-	carriedOut      int64   // the last change that was carried out as of the last round
-	broken          error   // set when something went wrong, see fail
-	checkpointAfter int64   // how many bytes a file gets before it is time for a checkpoint
-	checkpointing   bool    // whether a checkpoint is being stored
-	oldest          int64   // the oldest change that is still in the files, as of the last checkpoint
+	leading         int64     // the term in which this broker leads and has taken over, or 0
+	leader          int32     // who leads as far as this broker knows, or nobody
+	gaveUpAt        time.Time // when this broker last stopped being the leader
+	up, inSync      []int32   // if this broker leads: which ones are running, and which of them keep up
+	carriedOut      int64     // the last change that was carried out as of the last round
+	broken          error     // set when something went wrong, see fail
+	checkpointAfter int64     // how many bytes a file gets before it is time for a checkpoint
+	checkpointing   bool      // whether a checkpoint is being stored
+	oldest          int64     // the oldest change that is still in the files, as of the last checkpoint
 
 	needsCopy     bool          // whether this broker is too far behind
 	hangs         bool          // whether the disk hangs, see hanging_disk.go
@@ -135,8 +136,9 @@ type journal struct {
 	// The files, the rules and the fields below belong to the goroutine in run.
 	// It holds this lock while it does a round. Whoever holds it in between can
 	// use them, too, and whatever the changes are carried out on (see copy.go).
-	atWork  sync.Mutex
-	waiting []*pendingChange // the changes that are in the journal and do not count yet, in order
+	atWork   sync.Mutex
+	waiting  []*pendingChange // the changes that are in the journal and do not count yet, in order
+	lastTick time.Time        // when time has last passed for the rules, see ticks
 
 	// What was true after the last round, for the log.
 	knownLeader    int32
@@ -208,6 +210,7 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 		knownLeader:     nobody,
 		knownLost:       make(map[int32]bool),
 		knownNewcomers:  make(map[int32]int64),
+		lastTick:        time.Now(),
 	}
 }
 
@@ -329,10 +332,6 @@ func (j *journal) run() {
 // round does everything that there is to do now. It waits for the disk, unless
 // all that came in is changes that nobody waits for. last says that the journal
 // is being closed after this round.
-//
-// It counts one tick at most, however long the last round took. If the disk has
-// kept this broker busy for a second, it must not think that the others were
-// silent for a second: their messages may just be waiting here.
 func (j *journal) round(messages []message, changes []*pendingChange, ticked, last bool) {
 	j.atWork.Lock()
 	defer j.atWork.Unlock()
@@ -349,7 +348,7 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked, la
 	if j.hasHung() {
 		j.raft.giveUp()
 	}
-	if ticked {
+	for range j.ticks(ticked) {
 		j.raft.tick()
 	}
 	for _, p := range changes {
@@ -378,6 +377,29 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked, la
 	}
 	j.noteProgress()
 	j.forgetOldChanges()
+}
+
+// ticks returns how many ticks have passed for the rules since the last round.
+//
+// It is one at most, however long that round took. If the disk has kept this
+// broker busy for a second, it must not think that the others were silent for a
+// second: their messages may just be waiting here.
+//
+// But a leader that is cut off should notice that soon, also if its disk is slow. Its
+// clients stay with it until then, and hear nothing new. So a leader counts up to
+// three.
+func (j *journal) ticks(ticked bool) int {
+	passed := int(time.Since(j.lastTick) / j.tickTime)
+	switch {
+	case j.raft.role == leading && passed > 1:
+		passed = min(passed, 3)
+	case ticked:
+		passed = 1
+	default:
+		return 0
+	}
+	j.lastTick = time.Now()
+	return passed
 }
 
 // noteProgress notes how far this broker is, for those who want to know.
@@ -534,10 +556,22 @@ func (j *journal) setLeader(leader int32) {
 
 // changeLeader is setLeader for someone who holds the mutex already.
 func (j *journal) changeLeader(leader int32) {
-	if leader != j.leader {
-		j.leader = leader
-		j.leaderChanged.announce()
+	if leader == j.leader {
+		return
 	}
+	if j.leader == j.vote.id {
+		j.gaveUpAt = time.Now()
+	}
+	j.leader = leader
+	j.leaderChanged.announce()
+}
+
+// hasJustLed says whether this broker was the leader until a moment ago, and does not
+// know who is the next one.
+func (j *journal) hasJustLed(moment time.Duration) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.leader == nobody && time.Since(j.gaveUpAt) < moment
 }
 
 // leads returns the term in which this broker leads, or 0 if it does not lead.

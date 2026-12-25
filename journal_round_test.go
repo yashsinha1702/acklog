@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // In this file the journal is not running. The tests do one round after another
@@ -53,6 +54,7 @@ func (h *journalByHand) start(dir string) {
 		return nil
 	}
 	h.journal = newJournal(files, newVoteFile(dir, 1, 3))
+	h.tickTime = time.Hour // no time passes here, unless the test says so
 	h.send = func(m message) {
 		if _, isList := m.body.(diskList); isList {
 			return // this is only for the very first start
@@ -294,6 +296,32 @@ func TestRoundsOfALeader(t *testing.T) {
 	// When the broker is closed, everything is made safe.
 	h.round(input{changes: []*pendingChange{changeOf("d", true)}, last: true},
 		"sync")
+}
+
+// However long the last round took, a broker counts one tick for it. Only a leader
+// counts more, up to three.
+func TestHowTimePasses(t *testing.T) {
+	h := newJournalByHand(t)
+	for _, c := range []struct {
+		role   role
+		passed time.Duration // in ticks
+		ticked bool
+		want   int
+	}{
+		{following, 0, false, 0}, {following, 0, true, 1}, {following, 5, false, 0}, {following, 5, true, 1},
+		{asking, 5, true, 1}, {standing, 5, true, 1},
+		{leading, 0, false, 0}, {leading, 0, true, 1}, {leading, 1, false, 0}, {leading, 1, true, 1},
+		{leading, 2, false, 2}, {leading, 2, true, 2}, {leading, 3, false, 3}, {leading, 50, true, 3},
+	} {
+		h.raft.role = c.role
+		h.lastTick = time.Now().Add(-c.passed * h.tickTime)
+		if got := h.ticks(c.ticked); got != c.want {
+			t.Errorf("role %d, %d ticks after the last round, and the clock says that it is time (%t): %d ticks count, want %d", c.role, c.passed, c.ticked, got, c.want)
+		}
+		if got := h.ticks(false); c.want > 0 && got != 0 {
+			t.Errorf("role %d: the same time was counted again", c.role)
+		}
+	}
 }
 
 // The clients of an old leader wait for their changes. Then it hears from the

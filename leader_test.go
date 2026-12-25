@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -325,6 +326,47 @@ func TestNobodyLeads(t *testing.T) {
 	}
 }
 
+// A leader is cut off, and stops leading. Whoever asks it then who leads is not kept
+// waiting, unlike at any other broker. Somebody else has to know better, and there
+// may be messages right behind the question.
+func TestALeaderThatHasJustStopped(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	server := c.server(leader)
+	c.cutOff(leader)
+	eventually(t, "the leader notices that it is alone", func() bool { return !server.knowsLeader() })
+	ask := func() (took time.Duration) {
+		t.Helper()
+		start := time.Now()
+		if _, err := server.handleRequest(metadataRequest(6, nil)); err != errNoLeader {
+			t.Errorf("got error %v, want %q", err, errNoLeader)
+		}
+		return time.Since(start)
+	}
+	server.maxLeaderWait = time.Minute
+	if took := ask(); took > 5*time.Second {
+		t.Errorf("the client was kept waiting for %v", took)
+	}
+	other := leader%3 + 1
+	if server := c.server(other); server.storage.journal.hasJustLed(time.Minute) {
+		t.Errorf("broker %d says that it has led, and it has not", other)
+	}
+
+	// A little later, it is a broker like any other.
+	server.maxLeaderWait = 5 * testTick
+	time.Sleep(server.maxLeaderWait)
+	if took := ask(); took < server.maxLeaderWait {
+		t.Errorf("a long time after that the broker still hangs up after %v", took)
+	}
+
+	// It is over as well when it knows who is next.
+	c.heal()
+	c.waitForCopies(c.waitForLeader())
+	if server.storage.journal.hasJustLed(time.Minute) {
+		t.Errorf("the broker knows who leads, and says that it does not")
+	}
+}
+
 // ---- requests that only the leader takes ----
 
 // A broker that does not lead refuses everything else, and says so with the
@@ -600,6 +642,42 @@ func TestALeaderThatDoesNotAnswer(t *testing.T) {
 		if took := time.Since(start); took > 5*time.Second {
 			t.Errorf("%s: the client had to wait for %v", what, took)
 		}
+	}
+}
+
+// A request was passed on to a leader that is cut off, and nobody knows that yet. As
+// soon as there is another one, the request goes there.
+func TestARequestThatIsWithTheOldLeader(t *testing.T) {
+	captureLog(t)
+	asked := make(chan bool, 2)
+	var first atomic.Bool
+	server := passOnTo(t, func(conn net.Conn) {
+		request, _ := readFrame(conn)
+		asked <- true
+		if first.CompareAndSwap(false, true) {
+			io.Copy(io.Discard, conn) // the old leader says nothing
+			return
+		}
+		writeFrame(conn, request)
+	})
+	server.cluster.links[0].tickTime = time.Minute // so it would wait for a long time
+	server.maxLeaderWait = time.Minute
+	request := metadataRequest(6, nil)
+	answered := make(chan []byte)
+	go func() {
+		answer, _ := server.handleRequest(request)
+		answered <- answer
+	}()
+	<-asked
+	server.storage.journal.setLeader(nobody)
+	server.storage.journal.setLeader(2) // which is another broker by now
+	select {
+	case answer := <-answered:
+		if !bytes.Equal(answer, request) {
+			t.Errorf("the client got the answer %v, want that of the new leader", answer)
+		}
+	case <-time.After(5 * time.Second):
+		t.Errorf("the client still waits for the old leader")
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -323,6 +324,37 @@ func TestASlowDiskIsNoReasonToGiveUp(t *testing.T) {
 	if strings.Contains(lines.String(), "the disk") {
 		t.Errorf("the brokers logged %q", lines)
 	}
+}
+
+// The leader is cut off, and its disk is slow. It has to notice that it is alone
+// about as soon as any other leader would. Otherwise its clients stay with it for
+// much longer, and see nothing of what happens in the meantime.
+func TestALeaderWithASlowDiskIsCutOff(t *testing.T) {
+	captureLog(t)
+	c, disks := newClusterWithBadDisks(t, 3)
+	c.tickTime = 5 * testTick
+	c.startAll()
+	leader := c.waitForLeader()
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	c.waitForCopies(leader)
+	orders, _ := c.storage(leader).topics.get("orders")
+	_, over := c.storage(leader).journal.leads()
+	disks.makeSlow(electionTicks * c.tickTime / 2)
+	c.cutOff(leader)
+	started := time.Now()
+	for i := range 1000 { // so there is something to wait for in every round
+		c.storage(leader).topics.addBatch(orders, 0, makeBatch(fmt.Sprint(i)))
+		select {
+		case <-over:
+			disks.makeSlow(0)
+			if took, limit := time.Since(started), 3*electionTicks*c.tickTime; took > limit {
+				t.Errorf("it took %v until the leader noticed that it is alone, want %v at most", took, limit)
+			}
+			return
+		case <-time.After(testTick):
+		}
+	}
+	t.Errorf("the leader goes on, and is alone")
 }
 
 // The clients of a single broker have nowhere else to go. They just wait until the
