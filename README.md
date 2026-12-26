@@ -63,7 +63,8 @@ number its batches, so that a batch it has to send twice is stored once.
 - A share group works in the middle of all that. The test checks that a message is with one
   consumer at a time, that what is done stays done, that nothing is forgotten, and that
   nobody listens to a consumer that is too late.
-- Consumer groups are not part of that test yet. The report says so, too.
+- So does a consumer group. The test checks that a partition belongs to one member at a
+  time, whichever broker leads.
 
 "How several brokers agree" explains how it works, what happens when something
 breaks, and how all that is tested. "How fast it is" has the numbers, "Run it"
@@ -1139,14 +1140,18 @@ The rest does have a network, a disk and a clock (`journal.go`,
    clients (`kill_clients_test.go`) send messages and read them, create topics, take
    producer IDs, note how far a group has got, and ask for that. And a share group works
    through all messages (`kill_shares_test.go`). Its consumers are of all kinds: they finish
-   a message or give it back, forget it, take too long, or are gone all of a sudden. All of
-   them check what they are told. In the end all three brokers need to have the same
-   messages, and every message that a client was told is stored has to be there, once, where
-   the client was told. Every run of the tests does that for six seconds. In a run of an
-   hour, the leader changed 2,806 times, the weather was bad 4,210 times, and 364 disks were
-   lost. Brokers got 1,040 copies, after 593 tries that were interrupted. 473,445 messages
-   were stored. None got lost, and none was there twice. The share group was handed messages
-   584,163 times, and finished or gave up on every single one.
+   a message or give it back, forget it, take too long, or are gone all of a sudden. And a
+   consumer group shares the partitions of another topic (`kill_groups_test.go`). Its
+   members leave and join, are gone without a word, or are busy for so long that the group
+   takes them for dead, and then go on as if nothing had happened. All of them check what
+   they are told. In the end all three brokers need to have the same messages, and every
+   message that a client was told is stored has to be there, once, where the client was
+   told. Every run of the tests does that for six seconds. In a run of an hour, the leader
+   changed 2,613 times, the weather was bad 4,167 times, and 315 disks were lost. Brokers
+   got 988 copies, after 495 tries that were interrupted. 450,702 messages were stored. None
+   got lost, and none was there twice. The share group was handed messages 554,660 times,
+   and finished or gave up on every single one. In the consumer group, 4,147 times a member
+   got partitions, and 1,729 times one kept them when there was a new leader.
 8. **Real clients** (`compat/failover_*`), see "How clients find the leader". Once I let
    them work for 40 minutes, while something bad happened to one of the brokers every ten
    seconds. None of 587,246 messages got lost, or was there twice. And in the end the brokers
@@ -1215,28 +1220,32 @@ the one with the brokers that are killed keeps a record of what it has checked, 
 was wrong with the brokers at that moment. From that it writes a report.
 [REPORT.md](REPORT.md) is from a run of an hour. This is what it says:
 
-- **What the broker promises.** There are fourteen promises in the test so far. The first one is:
+- **What the broker promises.** There are fifteen promises in the test. The first one is:
   a message that a client was told is stored is there in the end. The report says how often
   each of them was checked.
-- **What was wrong meanwhile.** That 473,445 messages were stored says nothing about a
+- **What was wrong meanwhile.** That 450,702 messages were stored says nothing about a
   leader that loses its disk, unless one has lost it at just that moment. So there is a
   table with a row for everything that can go wrong, and a column for every promise. If
   something has not come up, the cell says **never**.
 - **What came together.** Two bad things at once are worse than one after the other. So
   every pair has a cell, too.
 - **What was not tested.** First it lists the empty cells once more, in words. In this run
-  there are none. Then come the promises that are not part of the test yet, which is the one
-  about consumer groups. And in the end there is what the test cannot say anything about,
-  for example because all brokers run on one computer.
+  there are none. Then comes what the test cannot say anything about, for example because
+  all brokers run on one computer.
 
 If the test finds nothing, is that a good sign, or is it a bad test? To find out, I put
-mistakes into the broker, 35 of them, one at a time. A change counts as soon as one broker
+mistakes into the broker, 53 of them, one at a time. A change counts as soon as one broker
 has it, for example, or a broker does not write down whom it has voted for, or a consumer
-whose time is up is still heard. The test noticed 34 of them within about five minutes, 29
-of those within the first one. In 31 cases the report names the promise that was broken, and
-in three it says what else went wrong. The one that is left is the half line that figure 8
-is about. It only does harm after four elections, at just the wrong moments, and chance does
-not bring that. The test that visits every situation finds it.
+whose time is up is still heard, or the next leader does not know who is in a consumer
+group. The test noticed 47 of them within about five minutes, 37 of those within the first
+one. In 45 cases the report names the promise that was broken, and in two it says what else
+went wrong.
+
+Six are left. For one of them it takes four elections at just the wrong moments, and chance
+does not bring that (it is the half line that figure 8 is about). Two are a matter of luck:
+in other runs the test did notice them, after 38 seconds and after eight minutes. The other
+three have not done any harm in this test so far. There are tests for single parts of the
+broker, and these notice all six.
 
 This is what came out on the way:
 
@@ -1265,6 +1274,9 @@ This is what came out on the way:
   disk knew that a message was out, so the broker could forget it. In three and a half
   minutes that came up 316 times among 25,000. Now the consumer waits, and it has never come
   up again.
+- **In a consumer group, two members could have the same partition.** The first storm with a
+  consumer group in it found that after four seconds, see "When the broker is gone for a
+  moment".
 - **Once the test blamed a broker that had done nothing wrong.** After a power cut it could
   not read its own files. For every file, the test notes how much the disk has confirmed,
   and destroys the rest. But a broker can wait for the same file twice at the same time, and
@@ -1488,6 +1500,7 @@ go test -run TestRaftInEverySituation -v . -raft-terms 3 -raft-checkpoints     #
 go test -run TestRaftInEverySituation -v . -raft-terms 2 -raft-disks 1         # with a lost disk (about two minutes)
 go test -run TestBrokersThatAreKilled -v . -kill-time 5m     # kill three brokers again and again, in bad weather, for five minutes
 go test -run TestBrokersThatAreKilled -v -timeout 0 . -kill-time 1h -report REPORT.md      # the same for an hour, and write the report
+go test -race -run TestBrokersThatAreKilled . -kill-time 5m      # the same for five minutes, and look for data races in the brokers
 go test -run TestRealBrokersInABrokenNetwork -v . -kill-time 1m                # 200 networks with broken connections (about two and a half minutes)
 ```
 
@@ -1755,7 +1768,7 @@ random while clients work with them, and the test writes down what it has checke
       was wrong, and clients that check more than messages
 - [x] share groups in the same storm: a message is with one consumer at a time, also if
       an old leader does not know yet that it is over
-- [ ] consumer groups in the same storm
+- [x] consumer groups in the same storm: a partition belongs to one member at a time
 - [ ] brokers with a mistake in them: does the report notice, and does it name the right
       promise?
 
