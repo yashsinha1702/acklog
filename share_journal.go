@@ -85,9 +85,12 @@ func shareChange(key sharedPartitionKey, p *sharedPartition) []byte {
 // There is nothing to change in the partition that the store works with: it is
 // where the change says already, or further. The note is for the next
 // checkpoint, and for whoever takes over.
+//
+// It is a copy. The change may be a small part of a long message from another
+// broker, and all of that would stay in memory for as long as the note does.
 func (st *shareStore) carryOut(fields *reader) {
 	key := readPartitionKey(fields)
-	st.stored[key] = fields.buf // the rest of the change
+	st.stored[key] = bytes.Clone(fields.buf) // the rest of the change
 }
 
 // writeTo writes the notes into a checkpoint.

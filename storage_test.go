@@ -337,6 +337,50 @@ func TestEverythingSurvivesARestart(t *testing.T) {
 	}
 }
 
+// A change can be a small part of a long message from another broker. Whoever keeps a piece
+// of it keeps all of that in memory. So nobody may, whatever kind of change it is. The same
+// goes for the checkpoint, which has everything in it.
+func TestNobodyKeepsAPieceOfAChange(t *testing.T) {
+	st, other := openTestStorage(t, t.TempDir(), false), openTestStorage(t, t.TempDir(), false)
+	fillStorage(t, st)
+	settle(t, st)
+	expectTheSame := func(after string) {
+		t.Helper()
+		if got, want := contentsOf(t, other), contentsOf(t, st); got != want {
+			t.Errorf("after %s there is\n%s\nwant\n%s", after, got, want)
+		}
+	}
+	kinds := make(map[int8]bool)
+	for _, change := range changesIn(t, st.dir) {
+		kinds[int8(change[0])] = true
+		message := bytes.Clone(change)
+		if _, err := other.carryOut(message); err != nil {
+			t.Fatalf("carrying out % x: %v", change, err)
+		}
+		for i := range message {
+			message[i] = '?'
+		}
+	}
+	if len(kinds) != int(changeProducerIDs) {
+		t.Errorf("there are %d kinds of changes in this test, want all %d", len(kinds), changeProducerIDs)
+	}
+	expectTheSame("the changes")
+
+	var checkpoint writer
+	st.offsets.writeTo(&checkpoint)
+	st.shares.writeTo(&checkpoint)
+	fields := &reader{buf: checkpoint.buf}
+	other.offsets.readFrom(fields)
+	other.shares.readFrom(fields)
+	if fields.err != nil || len(fields.buf) > 0 {
+		t.Fatalf("reading the checkpoint: error %v, and %d bytes are left", fields.err, len(fields.buf))
+	}
+	for i := range checkpoint.buf {
+		checkpoint.buf[i] = '?'
+	}
+	expectTheSame("the checkpoint")
+}
+
 // A new data folder has nothing in it but the first file of the journal, and
 // the vote that the broker gave itself.
 func TestANewDataFolder(t *testing.T) {
