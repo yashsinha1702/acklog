@@ -132,7 +132,6 @@ type input struct {
 	messages []message
 	changes  []*pendingChange
 	ticked   bool
-	last     bool // the broker is being closed
 }
 
 // from returns a message from another broker, as the input for a round.
@@ -148,15 +147,15 @@ func (in input) and(other input) input {
 }
 
 // from clients comes a change like this.
-func changeOf(word string, lazy bool) *pendingChange {
-	return &pendingChange{change: []byte(word), lazy: lazy, finished: make(chan struct{})}
+func changeOf(word string) *pendingChange {
+	return &pendingChange{change: []byte(word), finished: make(chan struct{})}
 }
 
 // round lets the broker do a round, and checks what it does.
 func (h *journalByHand) round(in input, want ...string) {
 	h.t.Helper()
 	h.did = nil
-	h.journal.round(in.messages, in.changes, in.ticked, in.last)
+	h.journal.round(in.messages, in.changes, in.ticked)
 	if !slices.Equal(h.did, want) {
 		h.t.Errorf("the broker did\n\t%s\nwant\n\t%s", strings.Join(h.did, "\n\t"), strings.Join(want, "\n\t"))
 	}
@@ -166,10 +165,10 @@ func (h *journalByHand) round(in input, want ...string) {
 func (h *journalByHand) lead() {
 	h.t.Helper()
 	for h.raft.role == following {
-		h.journal.round(nil, nil, true, false)
+		h.journal.round(nil, nil, true)
 	}
-	h.journal.round(from(2, h.raft.term, voteAnswer{trial: true, yes: true}).messages, nil, false, false)
-	h.journal.round(from(2, h.raft.term, voteAnswer{yes: true}).messages, nil, false, false)
+	h.journal.round(from(2, h.raft.term, voteAnswer{trial: true, yes: true}).messages, nil, false)
+	h.journal.round(from(2, h.raft.term, voteAnswer{yes: true}).messages, nil, false)
 	if h.raft.role != leading {
 		h.t.Fatal("the broker does not lead")
 	}
@@ -220,7 +219,7 @@ func TestRoundsOfAFollower(t *testing.T) {
 		"carries out a")
 
 	// Clients should go to the leader.
-	p := changeOf("x", false)
+	p := changeOf("x")
 	h.round(input{changes: []*pendingChange{p}})
 	expectOutcome(t, p, errNotLeader)
 
@@ -271,7 +270,7 @@ func TestRoundsOfALeader(t *testing.T) {
 	}
 
 	// Broker 3 does not answer. Broker 2 is enough.
-	a := changeOf("a", false)
+	a := changeOf("a")
 	h.round(input{changes: []*pendingChange{a}},
 		"to 2 in term 1: after change 1, and 1 count: a1",
 		"sync")
@@ -280,22 +279,6 @@ func TestRoundsOfALeader(t *testing.T) {
 		"carries out a")
 	expectOutcome(t, a, nil)
 
-	// Nobody waits for b, so there is no sync for it. Broker 2 has it on its disk
-	// before this broker does. So it does not count, until there is a reason for
-	// a sync here too.
-	b, c := changeOf("b", true), changeOf("c", false)
-	h.round(input{changes: []*pendingChange{b}},
-		"to 2 in term 1: after change 2, and 2 count: b1")
-	h.round(from(2, 1, appendAnswer{fits: true, has: 3}).and(input{changes: []*pendingChange{c}}),
-		"to 2 in term 1: after change 3, and 2 count: c1",
-		"sync",
-		"carries out b")
-	expectOutcome(t, b, nil)
-	expectNoOutcome(t, c)
-
-	// When the broker is closed, everything is made safe.
-	h.round(input{changes: []*pendingChange{changeOf("d", true)}, last: true},
-		"sync")
 }
 
 // However long the last round took, a broker counts one tick for it. Only a leader
@@ -325,13 +308,12 @@ func TestHowTimePasses(t *testing.T) {
 }
 
 // What the others have confirmed since the last round counts already. The client gets
-// its answer before the leader waits for its disk again. But if the leader's own disk
-// does not have the change yet, that comes first.
+// its answer before the leader waits for its disk again.
 func TestNobodyWaitsForTheNextSync(t *testing.T) {
 	h := newJournalByHand(t)
 	h.lead()
 	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
-	a, b, c, d := changeOf("a", false), changeOf("b", false), changeOf("c", true), changeOf("d", false)
+	a, b := changeOf("a"), changeOf("b")
 	h.round(input{changes: []*pendingChange{a}},
 		"to 2 in term 1: after change 1, and 1 count: a1",
 		"sync")
@@ -341,15 +323,6 @@ func TestNobodyWaitsForTheNextSync(t *testing.T) {
 		"sync")
 	expectOutcome(t, a, nil)
 	expectNoOutcome(t, b)
-
-	// Nobody waits for c, so it is only written. Broker 2 has it on its disk first.
-	h.round(from(2, 1, appendAnswer{fits: true, has: 3}), "carries out b")
-	h.round(input{changes: []*pendingChange{c}},
-		"to 2 in term 1: after change 3, and 3 count: c1")
-	h.round(from(2, 1, appendAnswer{fits: true, has: 4}).and(input{changes: []*pendingChange{d}}),
-		"to 2 in term 1: after change 4, and 3 count: d1",
-		"sync",
-		"carries out c")
 }
 
 // The clients of an old leader wait for their changes. Then it hears from the
@@ -359,7 +332,7 @@ func TestAnotherChangeInTheSamePlace(t *testing.T) {
 	h := newJournalByHand(t)
 	h.lead()
 	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
-	x, y := changeOf("x", false), changeOf("y", false)
+	x, y := changeOf("x"), changeOf("y")
 	h.round(input{changes: []*pendingChange{x}},
 		"to 2 in term 1: after change 1, and 1 count: x1",
 		"sync")
@@ -390,7 +363,7 @@ func TestAChangeOfTheLeaderIsAnnounced(t *testing.T) {
 		t.Helper()
 		_, changed := h.currentLeader()
 		_, over := h.leads()
-		h.journal.round(in.messages, in.changes, in.ticked, in.last)
+		h.journal.round(in.messages, in.changes, in.ticked)
 		leader, _ := h.currentLeader()
 		term, _ := h.leads()
 		if leader != wantLeader || term != wantTerm {
@@ -413,7 +386,7 @@ func TestAChangeOfTheLeaderIsAnnounced(t *testing.T) {
 	step(from(3, 2, voteAnswer{yes: true}), 1, 0, true)
 	step(from(3, 2, appendAnswer{fits: true, has: 2}), 1, 2, true)
 	step(tick, 1, 2, false)
-	step(input{changes: []*pendingChange{changeOf("a", false)}}, 1, 2, false)
+	step(input{changes: []*pendingChange{changeOf("a")}}, 1, 2, false)
 	step(from(2, 5, voteRequest{lastNumber: 9, lastTerm: 4}), nobody, 0, true)
 }
 
@@ -434,20 +407,20 @@ func TestWhichBrokersAreUp(t *testing.T) {
 	}
 	h.lead()
 	expect(1)
-	h.journal.round(from(2, 1, appendAnswer{fits: true, has: 1}).messages, nil, false, false)
+	h.journal.round(from(2, 1, appendAnswer{fits: true, has: 1}).messages, nil, false)
 	expect(1, 2)
 	if !slices.Equal(atTakeOver, []int32{1, 2}) {
 		t.Errorf("when it took over, brokers %v were up, want 1 and 2", atTakeOver)
 	}
-	h.journal.round(from(3, 1, appendAnswer{fits: true, has: 1}).messages, nil, false, false)
+	h.journal.round(from(3, 1, appendAnswer{fits: true, has: 1}).messages, nil, false)
 	expect(1, 2, 3)
 	for range electionTicks - 1 {
-		h.journal.round(from(2, 1, appendAnswer{fits: true, has: 1}).messages, nil, true, false)
+		h.journal.round(from(2, 1, appendAnswer{fits: true, has: 1}).messages, nil, true)
 		expect(1, 2, 3)
 	}
-	h.journal.round(from(2, 1, appendAnswer{fits: true, has: 1}).messages, nil, true, false)
+	h.journal.round(from(2, 1, appendAnswer{fits: true, has: 1}).messages, nil, true)
 	expect(1, 2)
-	h.journal.round(from(3, 1, appendAnswer{fits: true, has: 1}).messages, nil, false, false)
+	h.journal.round(from(3, 1, appendAnswer{fits: true, has: 1}).messages, nil, false)
 	expect(1, 2, 3)
 }
 
@@ -458,7 +431,7 @@ func TestWhichBrokersKeepUp(t *testing.T) {
 	h := newJournalByHand(t)
 	h.lead()
 	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
-	h.round(input{changes: []*pendingChange{changeOf("a", false)}},
+	h.round(input{changes: []*pendingChange{changeOf("a")}},
 		"to 2 in term 1: after change 1, and 1 count: a1",
 		"sync")
 	h.round(from(2, 1, appendAnswer{fits: true, has: 2}), "carries out a")
@@ -477,7 +450,7 @@ func TestWhichBrokersKeepUp(t *testing.T) {
 	} {
 		lines.clear()
 		for range 3 {
-			h.journal.round(from(3, 1, c.answer).messages, nil, false, false)
+			h.journal.round(from(3, 1, c.answer).messages, nil, false)
 		}
 		if up, inSync := h.brokers(); !slices.Equal(up, []int32{1, 2, 3}) || !slices.Equal(inSync, c.inSync) {
 			t.Errorf("%s: brokers %v are up, and %v keep up, want all of them and %v", c.what, up, inSync, c.inSync)
@@ -568,33 +541,6 @@ func TestACheckpointInTheMiddle(t *testing.T) {
 	h.checkpoints.Wait()
 	if got, want := showAll(entriesIn(t, h.files.dir)), "c3 d3 x5 x5"; got != want {
 		t.Errorf("then the files have %q, want %q", got, want)
-	}
-}
-
-// It is time for a checkpoint, and nobody waits for the last changes. They go
-// into the new file, and that file is safe. So there is no need to make the old
-// one safe as well.
-func TestACheckpointBeforeALazyChangeIsSafe(t *testing.T) {
-	h := newJournalByHand(t)
-	h.lead()
-	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
-	h.setSize(1)
-	h.round(input{changes: []*pendingChange{changeOf("a", true)}},
-		"to 2 in term 1: after change 1, and 1 count: a1",
-		"checkpoint after change 1 of term 1",
-		`begins a new file with "a1"`)
-	h.checkpoints.Wait()
-	h.forgetOldChanges() // if the checkpoint was quick, this has happened already
-	h.setSize(1000)
-
-	// The disk has everything, so a tick only gives the others a sign of life.
-	h.round(input{ticked: true},
-		"to 2 in term 1: after change 1, and 1 count:",
-		"to 3 in term 1: after change 1, and 1 count:")
-	h.round(input{changes: []*pendingChange{changeOf("b", false)}},
-		"sync")
-	if got, want := showAll(entriesIn(t, h.files.dir)), "-1 a1 a1 b1"; got != want {
-		t.Errorf("the files have %q, want %q", got, want)
 	}
 }
 

@@ -223,8 +223,8 @@ func (g *raftGame) lateMessages() {
 // ---- what can happen in a round ----
 
 // clientAdds adds up to three changes, on a broker that thinks that it leads.
-// Sometimes nobody waits for them. Then the broker sends them to the others, and
-// its own disk gets them with whatever comes next.
+// Sometimes it sends them to the others at once, and its own disk gets them later,
+// with whatever comes next. (The rules allow that. The journal always waits.)
 func (g *raftGame) clientAdds(*pretendBroker) {
 	b := g.leadingOne()
 	if b == nil {

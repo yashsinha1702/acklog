@@ -268,11 +268,7 @@ func TestCloseFinishesWhatIsInLine(t *testing.T) {
 	var words []string
 	for i := range 200 {
 		words = append(words, fmt.Sprint(i))
-		if i%2 == 0 {
-			d.add([]byte(words[i]))
-		} else {
-			d.addLazily([]byte(words[i]))
-		}
+		d.add([]byte(words[i]))
 	}
 	d.close()
 	d.expect("after closing", words...)
@@ -596,85 +592,6 @@ func TestWithoutFsyncNobodyWaitsForTheDisk(t *testing.T) {
 	}
 }
 
-// A change that nobody waits for is written like any other, but it does not
-// keep the disk busy. The next one that somebody waits for covers both.
-func TestALazyChangeIsNoReasonToWaitForTheDisk(t *testing.T) {
-	stopTheClock(t)
-	d := openDiary(t, t.TempDir(), true)
-	var syncs atomic.Int64
-	d.files.waitForDisk = func(*os.File) error {
-		syncs.Add(1)
-		return nil
-	}
-	path := d.files.pathOf(1)
-	size := fileSize(t, path)
-
-	d.addLazily([]byte("a"))
-	d.addLazily([]byte("b"))
-	want := size + int64(len(bytesOf(wordsFrom(2, 1, "a", "b"))))
-	eventually(t, "both changes are in the file", func() bool { return fileSize(t, path) == want })
-	if count := syncs.Load(); count != 0 {
-		t.Errorf("two changes that nobody waits for led to %d syncs", count)
-	}
-
-	d.put("c")
-	if count := syncs.Load(); count != 1 {
-		t.Errorf("there were %d syncs after a change that somebody waits for, want 1", count)
-	}
-	d.expect("in the end", "a", "b", "c")
-	d = d.restarted()
-	d.expect("after a restart", "a", "b", "c")
-	if got, want := showAll(entriesIn(t, d.files.dir)), "-1 a1 b1 c1 -2"; got != want {
-		t.Errorf("the journal has %q, want %q", got, want)
-	}
-}
-
-// If nobody waits for anything, the next tick takes care of those changes.
-func TestALazyChangeIsSafeAfterATick(t *testing.T) {
-	d := openDiary(t, t.TempDir(), true)
-	var syncs atomic.Int64
-	d.files.waitForDisk = func(*os.File) error {
-		syncs.Add(1)
-		return nil
-	}
-	for range 100 {
-		d.addLazily([]byte("a"))
-	}
-	eventually(t, "the disk has the changes", func() bool { return syncs.Load() > 0 })
-	d.put("b")
-	d.expect("in the end", append(slices.Repeat([]string{"a"}, 100), "b")...)
-}
-
-// It does not matter in which order they come: as soon as somebody waits for one
-// of the changes in a round, the disk has to have them.
-func TestALazyChangeDoesNotKeepOthersFromWaiting(t *testing.T) {
-	for _, lazyFirst := range []bool{true, false} {
-		d := openDiary(t, t.TempDir(), true)
-		begins, finish := blockDisk(d.journal)
-		d.add([]byte("a"))
-		<-begins
-
-		// These two are the next round.
-		if lazyFirst {
-			d.addLazily([]byte("lazy"))
-		}
-		b := d.add([]byte("b"))
-		if !lazyFirst {
-			d.addLazily([]byte("lazy"))
-		}
-		finish <- nil
-		select {
-		case <-begins:
-			notYet(t, "b", b)
-			finish <- nil
-		case <-b.finished:
-			t.Errorf("lazy change first: %v. The other one was answered without a sync", lazyFirst)
-		}
-		b.wait()
-		d.files.waitForDisk = (*os.File).Sync
-	}
-}
-
 // ---- when the disk fails ----
 
 // After a failure the journal takes nothing more, whatever comes later. Nobody
@@ -701,7 +618,7 @@ func TestTheJournalTakesNothingMoreAfterAFailure(t *testing.T) {
 		}
 		// Even if the disk works again: nobody knows what is in the file now.
 		d.files.waitForDisk = func(*os.File) error { return nil }
-		d.addLazily([]byte("c"))
+		d.add([]byte("c"))
 		for range 2 {
 			if _, err := d.add([]byte("d")).wait(); err != first {
 				t.Errorf("%s: a later change got the error %v, want the same as the first: %v", what, err, first)

@@ -400,7 +400,7 @@ func TestTheDiskOfASingleBrokerHangs(t *testing.T) {
 // it follows.
 func TestALeaderThatHasGivenUp(t *testing.T) {
 	h := newJournalByHand(t)
-	h.journal.round(from(2, 1, appendRequest{entries: append([]entry{{number: 1, term: 1}}, wordsFrom(2, 1, "a")...)}).messages, nil, false, false)
+	h.journal.round(from(2, 1, appendRequest{entries: append([]entry{{number: 1, term: 1}}, wordsFrom(2, 1, "a")...)}).messages, nil, false)
 	h.restart()
 	h.lead()
 	carryOut := h.carryOut
@@ -408,7 +408,7 @@ func TestALeaderThatHasGivenUp(t *testing.T) {
 		h.giveUp()
 		return carryOut(change)
 	}
-	x := changeOf("x", false)
+	x := changeOf("x")
 	h.round(from(2, 2, appendAnswer{fits: true, has: 3}).and(input{changes: []*pendingChange{x}}),
 		"to 2 in term 2: after change 3, and 3 count: x2",
 		"carries out a",
@@ -432,7 +432,7 @@ func TestALeaderThatHasGivenUp(t *testing.T) {
 
 	// Then all is as usual. It can win the next election.
 	h.lead()
-	h.journal.round(from(2, h.raft.term, appendAnswer{fits: true, has: h.raft.last()}).messages, nil, false, false)
+	h.journal.round(from(2, h.raft.term, appendAnswer{fits: true, has: h.raft.last()}).messages, nil, false)
 	if term, _ := h.leads(); term != h.raft.term {
 		t.Errorf("the broker has won the next election, and leads in term %d, want %d", term, h.raft.term)
 	}
@@ -500,7 +500,7 @@ func TestMessagesForABrokerWhoseDiskHangs(t *testing.T) {
 	}
 
 	// From the next round on they are taken in again.
-	h.journal.round(nil, nil, true, false)
+	h.journal.round(nil, nil, true)
 	h.receive(message{from: 2, to: 1, term: 3, body: appendRequest{}})
 	if messages, _, _ := h.whatArrived(); len(messages) != 1 {
 		t.Errorf("the disk works again, and %d messages wait for the next round, want 1", len(messages))
@@ -510,7 +510,7 @@ func TestMessagesForABrokerWhoseDiskHangs(t *testing.T) {
 // Whoever leads is known even if it is not this broker that has led.
 func TestAFollowerWhoseDiskHangsKeepsItsLeader(t *testing.T) {
 	h := newJournalByHand(t)
-	h.journal.round(from(3, 1, appendRequest{}).messages, nil, false, false)
+	h.journal.round(from(3, 1, appendRequest{}).messages, nil, false)
 	_, changed := h.currentLeader()
 	h.giveUp()
 	if who, _ := h.currentLeader(); who != 3 {

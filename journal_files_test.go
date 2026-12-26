@@ -464,55 +464,6 @@ func TestDeletingOldFiles(t *testing.T) {
 	}
 }
 
-// ---- writing ----
-
-// Changes that nobody waits for are written at once. When the disk is to have
-// them, the rules ask for the same changes once more, and then they must not
-// be in the file twice.
-func TestWritingTheSameChangesAgain(t *testing.T) {
-	dir := t.TempDir()
-	writeJournalFile(t, dir, 1, nil)
-	f, _, err := openFiles(t, dir, entry{}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct {
-		entries []entry
-		want    string // everything that is in the file
-	}{
-		{wordsFrom(1, 1, "a", "b"), "a1 b1"},
-		{wordsFrom(1, 1, "a", "b"), "a1 b1"},
-		{wordsFrom(2, 1, "b", "c", "d"), "a1 b1 c1 d1"},
-		{nil, "a1 b1 c1 d1"},
-		{wordsFrom(5, 1, "e"), "a1 b1 c1 d1 e1"},
-		// These are not the same: they come from a later term.
-		{wordsFrom(4, 2, "x", "y"), "a1 b1 c1 d1 e1 x2 y2"},
-		{wordsFrom(3, 3, "z"), "a1 b1 c1 d1 e1 x2 y2 z3"},
-		{wordsFrom(3, 3, "z", "a"), "a1 b1 c1 d1 e1 x2 y2 z3 a3"},
-	} {
-		if err := f.write(c.entries); err != nil {
-			t.Fatal(err)
-		}
-		if got := showAll(entriesIn(t, dir)); got != c.want {
-			t.Errorf("after writing %q the file has %q, want %q", showAll(c.entries), got, c.want)
-		}
-	}
-
-	// It is the same in the next file, and after a restart.
-	if err := f.goOn(2, wordsFrom(3, 3, "z", "a")); err != nil {
-		t.Fatal(err)
-	}
-	f.write(wordsFrom(3, 3, "z", "a", "b"))
-	f, _, err = openFiles(t, dir, entry{number: 2, term: 1}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.write(wordsFrom(5, 3, "b", "c"))
-	if got, want := showAll(entriesIn(t, dir)), "a1 b1 c1 d1 e1 x2 y2 z3 a3 z3 a3 b3 c3"; got != want {
-		t.Errorf("in the end the files have %q, want %q", got, want)
-	}
-}
-
 // ---- the next file ----
 
 // The new file gets its name when it is whole. What a broker leaves behind that
@@ -603,8 +554,8 @@ func TestTheJournalGoesOnAfterACopy(t *testing.T) {
 	if _, err := oldFile.Stat(); err == nil {
 		t.Errorf("the old file is still open")
 	}
-	if f.first != 71 || f.last.number != 70 || f.last.term != 4 {
-		t.Errorf("the file begins with change %d, after change %d of term %d; want change 71, after change 70 of term 4", f.first, f.last.number, f.last.term)
+	if f.first != 71 {
+		t.Errorf("the file begins with change %d, want 71", f.first)
 	}
 	for _, c := range []struct {
 		checkpoint entry

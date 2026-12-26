@@ -85,7 +85,6 @@ type journalFiles struct {
 	first  int64    // the first change in it, which is its name
 	size   int64    // how many bytes it has
 	unsafe bool     // something was written that no sync has covered yet, see makeSafe
-	last   entry    // the last change in the journal, only with its number and its term
 	buffer []byte   // what write writes; kept so that the next time can use the memory again
 }
 
@@ -97,24 +96,13 @@ func newJournalFiles(dir string, syncWrites bool) *journalFiles {
 
 // write adds changes to the end of the journal. It does not wait for the disk,
 // that is what makeSafe is for.
-//
-// Some of the changes may have been written before. If the last change in the
-// file is among them, then so are all changes before it, and only the rest is
-// written.
 func (f *journalFiles) write(entries []entry) error {
-	if len(entries) > 0 {
-		i := f.last.number - entries[0].number
-		if i >= 0 && i < int64(len(entries)) && entries[i].term == f.last.term {
-			entries = entries[i+1:]
-		}
-	}
 	if len(entries) == 0 {
 		return nil
 	}
 	f.buffer = f.buffer[:0]
 	for _, e := range entries {
 		f.buffer = appendEntry(f.buffer, e)
-		f.last = entry{number: e.number, term: e.term}
 	}
 	if _, err := writeAt(f.file, f.buffer, f.size); err != nil {
 		return err
@@ -197,7 +185,6 @@ func (f *journalFiles) startFrom(change entry, store func() error) error {
 	}
 	f.close()
 	f.file, f.first, f.size, f.unsafe = file, change.number+1, 0, false
-	f.last = entry{number: change.number, term: change.term}
 
 	for _, first := range old {
 		if err := os.Remove(f.pathOf(first)); err != nil {
@@ -281,8 +268,6 @@ func (f *journalFiles) open(checkpoint entry) ([]entry, error) {
 			return nil, err
 		}
 	}
-	last := entries[len(entries)-1]
-	f.last = entry{number: last.number, term: last.term}
 	return entries, nil
 }
 

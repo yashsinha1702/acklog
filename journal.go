@@ -153,7 +153,6 @@ type journal struct {
 // pendingChange is a change on its way through the journal.
 type pendingChange struct {
 	change []byte
-	lazy   bool  // nobody waits for it, see addLazily
 	number int64 // where it is in the journal, once it is there
 	term   int64
 
@@ -223,20 +222,8 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 // So if changes have to stay in order, it is enough to hold a lock while
 // adding them.
 func (j *journal) add(change []byte) *pendingChange {
-	return j.putInLine(&pendingChange{change: change})
-}
-
-// addLazily is for a change that nobody waits for, because it would do no harm
-// if a power cut took it away. It is written like any other change, but it is no
-// reason to wait for the disk. The next change that somebody waits for does
-// that for both, or the next tick.
-func (j *journal) addLazily(change []byte) {
-	j.putInLine(&pendingChange{change: change, lazy: true})
-}
-
-func (j *journal) putInLine(p *pendingChange) *pendingChange {
-	p.finished = make(chan struct{})
-	if len(p.change) > j.maxChange {
+	p := &pendingChange{change: change, finished: make(chan struct{})}
+	if len(change) > j.maxChange {
 		p.finish(outcome{}, errChangeTooLong)
 		return p
 	}
@@ -319,7 +306,7 @@ func (j *journal) run() {
 			ticked = true
 		}
 		messages, changes, last := j.whatArrived()
-		j.round(messages, changes, ticked, last)
+		j.round(messages, changes, ticked)
 		if last {
 			// These do not count yet, and this broker is not going to find out
 			// whether they ever will.
@@ -329,10 +316,8 @@ func (j *journal) run() {
 	}
 }
 
-// round does everything that there is to do now. It waits for the disk, unless
-// all that came in is changes that nobody waits for. last says that the journal
-// is being closed after this round.
-func (j *journal) round(messages []message, changes []*pendingChange, ticked, last bool) {
+// round does everything that there is to do now.
+func (j *journal) round(messages []message, changes []*pendingChange, ticked bool) {
 	j.atWork.Lock()
 	defer j.atWork.Unlock()
 
@@ -340,8 +325,6 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked, la
 		finishAll(changes, err)
 		return
 	}
-	somebodyWaits := ticked || last || len(messages) > 0
-
 	for _, m := range messages {
 		j.raft.receive(m)
 	}
@@ -352,7 +335,6 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked, la
 		j.raft.tick()
 	}
 	for _, p := range changes {
-		somebodyWaits = somebodyWaits || !p.lazy
 		number, ok := j.raft.add(p.change)
 		if !ok {
 			p.finish(outcome{}, errNotLeader)
@@ -364,7 +346,7 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked, la
 	j.noteLeader()
 	j.noteOthers()
 
-	err := j.work(somebodyWaits)
+	err := j.work()
 	if err == nil {
 		err = j.checkpointIfLong()
 	}
@@ -411,11 +393,7 @@ func (j *journal) noteProgress() {
 
 // work does what the rules want done now, in the order that they ask for. The
 // top of raft.go says why the order matters.
-//
-// If nobody waits for the disk, work stops when everything is written. To the
-// rules it looks as if the disk were still busy: they are going to ask for the
-// same changes to be saved again.
-func (j *journal) work(somebodyWaits bool) error {
+func (j *journal) work() error {
 	for _, m := range j.raft.takeRequests() {
 		j.send(m)
 	}
@@ -435,9 +413,6 @@ func (j *journal) work(somebodyWaits bool) error {
 	}
 	if err := j.files.write(unsaved.entries); err != nil {
 		return err
-	}
-	if !somebodyWaits {
-		return nil
 	}
 	if err := j.files.makeSafe(); err != nil {
 		return err
@@ -815,7 +790,7 @@ func (j *journal) start() error {
 	if len(j.raft.others) == 0 {
 		j.raft.ask()
 		j.noteLeader()
-		if err := j.work(true); err != nil {
+		if err := j.work(); err != nil {
 			return err
 		}
 	} else {
