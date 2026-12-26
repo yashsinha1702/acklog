@@ -61,6 +61,8 @@ class Clients:
         self.finished = set()               # the broker said that it has taken in the acknowledgement
         self.unsure = set()                 # it was gone before it could say
         self.came_back = []                 # messages that were handed out although they were finished
+        self.counts = defaultdict(set)      # message -> the counts that it was handed out with: 1 for the first time, and so on
+        self.same_count = []                # messages that were handed out twice with the same count
         self.problems = Counter()
         self.sending, self.reading = threading.Event(), threading.Event()
         self.sending.set(), self.reading.set()
@@ -118,6 +120,9 @@ class Clients:
                     self.taken[number].append(time.time())
                     if number in self.finished:
                         self.came_back.append(number)
+                    if message.delivery_count() in self.counts[number]:
+                        self.same_count.append(number)
+                    self.counts[number].add(message.delivery_count())
                 consumer.acknowledge(message, AcknowledgeType.ACCEPT)
             if not batch:
                 continue
@@ -245,9 +250,9 @@ def expect_everything(clients, what):
     # Then the message does not come again, and that is right.
     again = sum(len(times) > 1 for times in clients.taken.values())
     unsure = clients.unsure - clients.finished
-    check(clients.finished | unsure == set(stored) and not clients.came_back,
-          f"the share group has finished all of them, {again} were handed out more than once, and none that was finished "
-          f"(for {len(unsure)} of them the broker was gone before it could say so)")
+    check(clients.finished | unsure == set(stored) and not clients.came_back and not clients.same_count,
+          f"the share group has finished all of them, {again} were handed out more than once, never twice with the same count, "
+          f"and none that was finished (for {len(unsure)} of them the broker was gone before it could say so)")
 
 
 if len(sys.argv) < 2:

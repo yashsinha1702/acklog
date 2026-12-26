@@ -175,22 +175,17 @@ try:
     # ---- three consumers, and a broker that keeps being killed ----
     # Every consumer finishes its messages with commit_sync before it asks for
     # more, and keeps going, whatever happens to the broker.
-    #
-    # The broker writes down that a message is out, and does not keep the consumer
-    # waiting for that. So if it is killed at that very moment, the message comes
-    # again as if it had not been out before. That may only happen then.
     total, kills = 6000, 5
     topic = new_topic("crowd", 3, total)
     group = f"compat-restart-crowd-{run}"
     lock = threading.Lock()
     stop = threading.Event()
-    last_time = {}                 # message -> when a consumer has had it the last time, and with which count
+    last_count = {}                # message -> the count that it had the last time
     more_than_once = set()         # messages that have come again
     finished = set()               # the broker said that it has taken in the acknowledgement
     unsure = set()                 # the broker was killed before it could say
     came_back = []                 # messages that came although they were finished
-    not_counted = []               # when a message was out, and the broker did not know that later
-    killed = []                    # when the broker was killed
+    not_counted = []               # messages that came again, and the count did not go up
 
     def work():
         consumer = share_consumer(group, topic, **{"max.poll.records": 50})
@@ -198,18 +193,16 @@ try:
             batch = poll(consumer, 0.2)
             if not batch:
                 continue
-            now = time.time()
             with lock:
                 for partition, offset, count in batch:
                     message = (partition, offset)
                     if message in finished:
                         came_back.append(message)
-                    if message in last_time:
+                    if message in last_count:
                         more_than_once.add(message)
-                        before, count_before = last_time[message]
-                        if count <= count_before:
-                            not_counted.append(before)
-                    last_time[message] = (now, count)
+                        if count <= last_count[message]:
+                            not_counted.append(message)
+                    last_count[message] = count
             time.sleep(0.005)  # the work
             try:
                 answer = {where.partition: error for where, error in consumer.commit_sync().items()}
@@ -228,7 +221,6 @@ try:
     for n in range(1, kills + 1):
         while len(finished) < n * total // (kills + 1) and time.time() < deadline:
             time.sleep(0.001)
-        killed.append(time.time())
         broker.restart()
     while len(finished | unsure) < total and time.time() < deadline:
         time.sleep(0.05)
@@ -238,13 +230,11 @@ try:
         worker.join()
 
     everything = {(i % 3, i // 3) for i in range(total)}
-    check(finished | unsure == everything and set(last_time) == everything,
+    check(finished | unsure == everything and set(last_count) == everything,
           f"three consumers work through {total} messages while the broker is killed {kills} times: every message is handled")
     check(came_back == [], f"none of the {len(finished)} messages that the broker had said are finished came back")
-    without_reason = [t for t in not_counted if min(abs(t - k) for k in killed) > 0.05]
-    check(without_reason == [] and more_than_once,
-          f"{len(more_than_once)} messages came more than once, with the right count, unless they had been handed out "
-          "at the very moment when the broker was killed")
+    check(not_counted == [] and more_than_once,
+          f"{len(more_than_once)} messages came more than once, and the count went up every time")
     consumer = share_consumer(group, topic)
     left = poll_until_quiet(consumer)
     consumer.close()
@@ -260,7 +250,6 @@ try:
         waiting_since = time.time()
         while not got and time.time() - waiting_since < 3:
             got = poll(consumer)
-        time.sleep(0.1)  # the broker does not keep a consumer waiting until it has written the count
         broker.restart()
         consumer.close()
         if not got:
