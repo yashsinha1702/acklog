@@ -38,6 +38,7 @@ type brokerSettings struct {
 	Dir         string
 	JournalSize int64
 	OnDisk      string // the file in which it notes how much its disk has of every file
+	LockTime    time.Duration
 }
 
 // weather is what a broker has to live with for a while. Whenever it changes, the
@@ -128,6 +129,7 @@ func beABroker(settings string) {
 		log.Fatal(err)
 	}
 	server.storage.journal.setSize(s.JournalSize)
+	server.shares.lockTime = s.LockTime
 	log.Print(brokerHasStarted)
 	log.Fatal(server.Serve())
 }
@@ -289,7 +291,9 @@ func playKillGame(t *testing.T, r *report, howLong time.Duration) {
 		close(stopWeather)
 		weather.Wait()
 		close(stop)
+		tooLong := time.AfterFunc(time.Minute, func() { r.wentWrong("the clients are still busy a minute after the end of the game") })
 		g.working.Wait()
+		tooLong.Stop()
 	})
 	defer everybodyStops() // if the test gives up before it has got to the end
 
@@ -332,12 +336,14 @@ type killGame struct {
 	brokers   []*exec.Cmd  // nil while it is not running
 	leader    atomic.Int32 // the broker that leads, as far as the clients know, counted from 0
 	changes   int          // how often another broker began to lead
+	orders    topicID      // the topic that the messages go to
 
 	// What the clients know, see kill_clients_test.go.
 	clients   []*client
 	working   sync.WaitGroup
 	sent      [][]sentMessage // for every producer, what it was told
 	committed atomic.Int64    // how far the group has got, as far as its consumer was told
+	jobs      jobList         // what the consumers of the share group know, see kill_shares_test.go
 
 	weatherIsBad sync.Mutex // locked while it is
 
@@ -352,6 +358,7 @@ const killPartitions = 2
 
 func newKillGame(t *testing.T, r *report, brokers int) *killGame {
 	g := &killGame{t: t, report: r, dir: t.TempDir(), seen: make(map[place][]byte)}
+	g.jobs.jobs = make(map[jobPlace]*job)
 	for len(g.addresses) < brokers {
 		if address := freeAddress(t); !slices.Contains(g.addresses, address) {
 			g.addresses = append(g.addresses, address)
@@ -372,7 +379,7 @@ func (g *killGame) start(i int) {
 		return
 	}
 	journalSize := []int64{3_000, 20_000, 200_000}[rand.IntN(3)]
-	settings, err := json.Marshal(brokerSettings{ID: i + 1, Addresses: g.addresses, Dir: g.dataDir(i), JournalSize: journalSize, OnDisk: g.onDisk(i)})
+	settings, err := json.Marshal(brokerSettings{ID: i + 1, Addresses: g.addresses, Dir: g.dataDir(i), JournalSize: journalSize, OnDisk: g.onDisk(i), LockTime: killLockTime})
 	if err != nil {
 		g.t.Fatal(err)
 	}

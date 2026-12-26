@@ -45,14 +45,30 @@ func (g *killGame) startClients(stop chan struct{}) {
 		}()
 	}
 	g.sent = make([][]sentMessage, 4)
+	var producers sync.WaitGroup
 	for i := range g.sent {
-		start(fmt.Sprintf("producer %d", i), func(c *client) { c.send(i, stop) })
+		producers.Add(1)
+		start(fmt.Sprintf("producer %d", i), func(c *client) {
+			defer producers.Done()
+			c.send(i, stop)
+		})
 	}
 	start("the one that reads", func(c *client) { c.read(stop) })
 	start("the one that creates topics", func(c *client) { c.createTopics(stop) })
 	start("the one that takes producer IDs", func(c *client) { c.takeProducerIDs(stop) })
 	start("the one that notes how far its group has got", func(c *client) { c.commitPlaces(stop) })
 	start("the one that asks how things are", func(c *client) { c.askAgainAndAgain(stop) })
+
+	// The share group has to finish all messages. So it goes on until there are no new ones
+	// any more, and until the last of them is done.
+	noMore := make(chan struct{})
+	go func() {
+		producers.Wait()
+		close(noMore)
+	}()
+	for i := range 4 {
+		start(fmt.Sprintf("share consumer %d", i), func(c *client) { c.takeJobs(noMore) })
+	}
 
 	// And there are some that are just starting. They have no work to go on with, so they
 	// are not in the list.
@@ -193,6 +209,9 @@ func (g *killGame) createOrders() {
 		}
 		return errorNone
 	})
+	if err == nil {
+		g.orders, err = c.askForTopicID("orders")
+	}
 	if err != nil {
 		g.t.Fatalf("creating the topic: %v", err)
 	}
@@ -599,6 +618,7 @@ func (g *killGame) askPatiently(victim int, while string) (wait func()) {
 		"where a partition ends":          listOffsetsRequest(3, "orders", 0, latestOffset),
 		"how far a group has got":         offsetFetchRequest(4, "patient", "orders", 0),
 		"to note how far a group has got": offsetCommitRequest(4, "patient", -1, "", "orders", 0, 1, ""),
+		"for messages of a share group":   shareFetchFor("patient", "patient", 0, g.about(nil)...).bytes(),
 	} {
 		asking.Add(1)
 		go func() {
@@ -659,6 +679,7 @@ func (g *killGame) contentsOf(i, partition int) []byte {
 func (g *killGame) compare() {
 	client := g.newClient("the one that reads everything in the end")
 	g.sameCopies(time.Now())
+	var ends [killPartitions]int64
 	for partition := range int32(killPartitions) {
 		// Every client has waited until its last message was stored. So this is
 		// how many there have to be.
@@ -685,6 +706,7 @@ func (g *killGame) compare() {
 			}
 		}
 		now := time.Now()
+		ends[partition] = int64(len(all))
 
 		// All files are the same by now. And they have what the client has just read.
 		if !bytes.Equal(g.contentsOf(g.theLeader(), int(partition)), contents) {
@@ -727,6 +749,7 @@ func (g *killGame) compare() {
 			g.report.wentWrong("message %d of client %d is in partition %d, and the client was not told that it is stored", m.number, m.producer, partition)
 		}
 	}
+	g.checkJobs(ends)
 	for i := range g.brokers {
 		contents, _ := os.ReadFile(g.logFile(i))
 		lines := string(contents)

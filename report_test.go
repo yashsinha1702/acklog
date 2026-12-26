@@ -37,15 +37,15 @@ var promises = []promise{
 	{name: "topics", text: "A topic that a client was told is created stays, and keeps its ID."},
 	{name: "producer IDs", text: "No two producers get the same ID."},
 	{name: "up to date", text: "Whoever asks how far a consumer group has got, or where a partition ends, gets an answer that knows about everything that was stored before."},
+	{name: "one at a time", text: "In a share group, a message is locked for one consumer at a time, until that one is done with it, gives it back, takes too long or is gone, or until another broker begins to lead. Every time that it is handed out has a number of its own: the first time, the second time, and so on."},
+	{name: "done is done", text: "When a consumer of a share group was told that its message is done, nobody in that group gets the message again."},
+	{name: "nobody forgotten", text: "A share group hands out every message until a consumer is done with it, or it was out five times. It is never handed out a sixth time."},
+	{name: "too late", text: "When a consumer has lost the lock of a message, it has no say in what becomes of it."},
 	{name: "goes on", while: []string{nothing}, text: "When nothing is wrong any more, every client can go on within 5 seconds."},
 	{name: "without one", while: outOfOrder, text: "Two of three brokers are enough. When one of them is killed, stands still, is cut off, or its disk hangs, every client can go on within 5 seconds, while that one is still out of order."},
 	{name: "hangs up", while: outOfOrder[4:], text: "A broker that is cut off, or whose disk hangs, does not keep anybody waiting. Whoever asks it for something gets an answer within 5 seconds, or it hangs up, so that they look for another broker."},
 	{name: "same copies", while: []string{nothing}, text: "When nothing is wrong any more, every broker has all messages within 10 seconds, and they are the same everywhere. That goes for one that was away or has lost its disk, too."},
 
-	{name: "one at a time", text: "In a share group, a message is locked for one consumer at a time.", elsewhere: "with one broker"},
-	{name: "done is done", text: "When a consumer of a share group was told that its message is done, nobody in that group gets the message again.", elsewhere: "with one broker that is killed, and with librdkafka and a few dozen breakdowns"},
-	{name: "nobody forgotten", text: "A share group hands out every message until a consumer is done with it, or it was out five times.", elsewhere: "with one broker that is killed, and with librdkafka and a few dozen breakdowns"},
-	{name: "too late", text: "When a consumer has lost the lock of a message, it has no say in what becomes of it.", elsewhere: "with one broker"},
 	{name: "one owner", text: "In a consumer group, a partition belongs to one member at a time.", elsewhere: "with one broker, and with three real clients"},
 }
 
@@ -103,6 +103,10 @@ var situations = []string{
 	"a broker noticed that its disk hangs",
 	"a broker got a copy of everything",
 	"a broker did not get its copy to the end, and had to try again",
+	"a message was handed out for the fifth time",
+	"a message was given up on after five times",
+	"a consumer was too late, and nobody listened to it any more",
+	"a consumer was gone, with messages in its hands",
 }
 
 // notHere is what this game cannot test.
