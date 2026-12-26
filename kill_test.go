@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -90,13 +91,14 @@ func beABroker(settings string) {
 		log.Fatal(err)
 	}
 	syncFile = func(file *os.File) error {
+		began := time.Now()
 		stat, err := file.Stat()
 		if err != nil {
 			return err
 		}
 		time.Sleep(now.Load().SlowSyncs + rand.N(3*time.Millisecond))
 		waitForDisk()
-		_, err = fmt.Fprintln(notes, strings.TrimSuffix(file.Name(), "~new"), stat.Size())
+		_, err = fmt.Fprintln(notes, strings.TrimSuffix(file.Name(), "~new"), stat.Size(), began.UnixNano())
 		return err
 	}
 	writeAt = func(file *os.File, p []byte, at int64) (int, error) {
@@ -679,20 +681,42 @@ func (g *killGame) loseDisk(i int) {
 // disk has not confirmed is gone, or it is garbage, or it is there after all.
 func (g *killGame) damage(i int) {
 	notes, _ := os.ReadFile(g.onDisk(i))
-	safe := make(map[string]int64)
-	for note := range strings.Lines(string(notes)) {
-		var path string
-		var size int64
-		fmt.Sscan(note, &path, &size)
-		safe[path] = size
-	}
+	safe := confirmed(string(notes))
 	for _, pattern := range []string{"~*", "*/*.log"} {
 		paths, _ := filepath.Glob(filepath.Join(g.dataDir(i), pattern))
 		for _, path := range paths {
-			if !strings.HasSuffix(path, "~new") {
+			// If the next version of a file is on its way, the note is about that one. And
+			// this one has got its name when the disk had all of it.
+			if !strings.HasSuffix(path, "~new") && !exists(unfinished(path)) {
 				g.damageFile(path, safe[path])
 			}
 		}
+	}
+}
+
+// confirmed reads the notes of a broker, and returns how many bytes of each file its disk
+// has confirmed.
+//
+// A broker can wait for the same file twice at the same time: once for a checkpoint, and
+// once for a copy. The wait that has begun first may be over last. So every note says when
+// its wait has begun, and what counts is the one that has begun last.
+func confirmed(notes string) map[string]int64 {
+	sizes, latest := make(map[string]int64), make(map[string]int64)
+	for note := range strings.Lines(notes) {
+		var path string
+		var size, began int64
+		fmt.Sscan(note, &path, &size, &began)
+		if began > latest[path] {
+			sizes[path], latest[path] = size, began
+		}
+	}
+	return sizes
+}
+
+func TestTheLastWaitForTheDiskCounts(t *testing.T) {
+	got := confirmed("a 10 1\nb 30 3\nb 20 2\na 5 4\n")
+	if want := map[string]int64{"a": 5, "b": 30}; !maps.Equal(got, want) {
+		t.Errorf("the disk has confirmed %v, want %v", got, want)
 	}
 }
 
@@ -708,7 +732,7 @@ func (g *killGame) noteCheckpoint(i int) {
 	}
 	var notes []byte
 	for _, path := range paths {
-		notes = fmt.Appendln(notes, path, sizes[path])
+		notes = fmt.Appendln(notes, path, sizes[path], time.Now().UnixNano())
 	}
 	file, err := os.OpenFile(g.onDisk(i), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err == nil {
