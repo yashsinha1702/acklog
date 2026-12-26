@@ -103,6 +103,7 @@ func (s *Server) shareAcknowledge(group, memberID string, epoch int32, partition
 		p.ackErrorCode = p.errorCode
 	}
 	s.takeInAcknowledgements(group, memberID, partitions)
+	waitForAcknowledgements(partitions)
 
 	if epoch == closeSessionEpoch {
 		s.shares.leave(group, memberID)

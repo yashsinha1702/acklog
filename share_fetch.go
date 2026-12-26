@@ -13,7 +13,8 @@ import (
 // The consumer does not say which offsets it wants. It names partitions, and
 // the broker picks messages that are free and locks them for this consumer
 // (share_partitions.go). Two consumers that ask at the same moment get
-// different messages.
+// different messages. The answer comes when the journal has the locks, so that the
+// next leader knows about them, too (share_journal.go).
 //
 // The answer says which messages those are. Messages travel in the record
 // batches they arrived in, and a batch is never taken apart. So an answer can
@@ -216,6 +217,7 @@ func (s *Server) shareFetch(connection connectionID, req *shareFetchRequest) (er
 	s.takeInAcknowledgements(req.group, req.memberID, req.partitions.inOrder)
 
 	if req.epoch == closeSessionEpoch {
+		waitForAcknowledgements(req.partitions.inOrder)
 		s.shares.leave(req.group, req.memberID)
 		return errorNone, "", nil
 	}
@@ -224,6 +226,7 @@ func (s *Server) shareFetch(connection connectionID, req *shareFetchRequest) (er
 	if err != nil {
 		return errorNone, "", err
 	}
+	waitForAcknowledgements(req.partitions.inOrder)
 	if errorCode == errorNotLeader {
 		// Only the leader hands out messages. Clients begin to look for it when
 		// they find this error with a partition. If it is about the request as a
@@ -250,6 +253,16 @@ func (s *Server) shareFetch(connection connectionID, req *shareFetchRequest) (er
 			continue
 		}
 		p.batches, p.ranges = batches, piece.ranges
+	}
+
+	// The consumer gets the messages only when it counts that they are locked for
+	// it. If another broker leads by now, that never happens, and that one has
+	// maybe handed them to somebody else.
+	for _, piece := range pieces {
+		if _, err := piece.change.wait(); err != nil {
+			p := req.partitions.find(piece.at.topic.id, piece.at.index)
+			p.batches, p.ranges, p.errorCode = nil, nil, notStored(err, errorNotLeader)
+		}
 	}
 	return errorNone, "", nil
 }

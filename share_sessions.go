@@ -338,12 +338,16 @@ func (st *shareStore) acknowledge(group, member string, at topicPartition, acks 
 // handedOut is what a member was handed from one partition.
 type handedOut struct {
 	at         topicPartition
-	start, end int64         // where the record batches with the messages are in the log file
-	ranges     []lockedRange // which messages in those batches are locked for the member
+	start, end int64          // where the record batches with the messages are in the log file
+	ranges     []lockedRange  // which messages in those batches are locked for the member
+	change     *pendingChange // that they are locked, on its way through the journal
 }
 
 // handOut locks free messages for a member: at most maxRecords of them, in
 // record batches of at most maxBytes, from the partitions in the order given.
+//
+// The member may not have them yet. The caller first has to wait for the changes
+// that say that they are locked (see share_journal.go).
 //
 // If there was nothing to hand out, unlockIn says how long it is until the
 // first lock in these partitions runs out, and with it the next chance of
@@ -381,8 +385,8 @@ func (st *shareStore) handOut(group, member string, partitions []topicPartition,
 			last = min(last, covered)
 			if last >= first {
 				ranges := p.lock(member, first, last, now.Add(st.lockTime))
-				st.journal.addLazily(shareChange(keyFor(group, at), p))
-				pieces = append(pieces, handedOut{at: at, start: start, end: end, ranges: ranges})
+				change := st.journal.add(shareChange(keyFor(group, at), p))
+				pieces = append(pieces, handedOut{at, start, end, ranges, change})
 				maxRecords -= int(last - first + 1)
 				maxBytes -= int(end - start)
 			}

@@ -32,16 +32,18 @@ import (
 //
 // # When it is written
 //
-// When messages are handed out. This is for the count: a message that has
-// been handed out should not look like a new one. But nobody waits for the
-// journal here. If the broker crashes at that very moment, or if the power is
-// cut soon after, the change can be missing. Then the message is handed out
-// again with a count that is too low.
+// When messages are handed out. The consumer gets them only when the change counts. So
+// every leader after this one knows that they were out, and how often, and the next
+// time gets the next number. And a broker that has been replaced and does not know it yet
+// cannot hand out anything, because its changes do not count. The new leader may be
+// handing out the same messages.
 //
-// When a consumer says what became of its messages. Here the broker does wait
-// for the journal, and only then tells the consumer that this was taken in.
-// From that moment on the message is done for good, whatever happens to the
-// broker.
+// When a consumer says what became of its messages. It hears that this was taken in only
+// when the change counts. From that moment on the message is done for good, whatever
+// happens to the broker.
+//
+// Mostly a consumer does both with one request: it says what became of the last messages,
+// and asks for more. Then it waits only once, for both.
 //
 // Nothing is written when a lock ends by itself, because its time ran out or
 // because its consumer went away. The journal goes on saying that the message

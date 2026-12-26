@@ -93,8 +93,8 @@ func (s *Server) findPartition(id topicID, index int32) (topicPartition, int16) 
 // partition by partition, and notes for each partition how that went. The
 // partitions have to be looked up already.
 //
-// When it returns, everything that was taken in is stored, so the consumer can
-// be told.
+// The consumer may not be told yet that all is well. That has to wait until
+// everything is stored, see waitForAcknowledgements.
 func (s *Server) takeInAcknowledgements(group, memberID string, partitions []*requestedPartition) {
 	for _, p := range partitions {
 		switch {
@@ -106,10 +106,13 @@ func (s *Server) takeInAcknowledgements(group, memberID string, partitions []*re
 			p.change, p.ackErrorCode = s.shares.acknowledge(group, memberID, p.at, p.acks)
 		}
 	}
+}
 
-	// Only now, when all of them are on their way through the journal, does
-	// the broker wait. That way it is one wait for the disk, and not one for
-	// every partition.
+// waitForAcknowledgements waits until everything is stored that was taken in.
+// It comes last, when all changes of a request are on their way through the
+// journal. That way it is one wait for the disk, and not one for every
+// partition.
+func waitForAcknowledgements(partitions []*requestedPartition) {
 	for _, p := range partitions {
 		if p.change == nil {
 			continue

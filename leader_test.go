@@ -559,11 +559,13 @@ func TestWhoeverWaitsHearsThatTheLeaderIsGone(t *testing.T) {
 
 // A broker that stands still for a moment does not know that the others have chosen
 // another leader. It still thinks that it leads, and it remembers how things were. But
-// nobody may hear that from it.
+// nobody may hear that from it. And a share group may not get messages from it: the next
+// leader hands out the same ones.
 func TestAnOldLeaderTellsNothingOld(t *testing.T) {
 	captureLog(t)
 	c, old := startedCluster(t, 3)
 	mustCreate(t, c.storage(old).topics, "orders", 1)
+	orders, _ := c.storage(old).topics.get("orders")
 	getOn := func(leader int32, place int64) {
 		t.Helper()
 		if got := produceOne(t, c.server(leader), 7, produceRequest(7, -1, "orders", 0, makeBatch("a message"))); got.errorCode != errorNone {
@@ -597,8 +599,9 @@ func TestAnOldLeaderTellsNothingOld(t *testing.T) {
 
 	// It is asked, and has to find out first how things are.
 	questions := map[string][]byte{
-		"how far the group has got": offsetFetchRequest(4, "billing", "orders", 0),
-		"where the partition ends":  listOffsetsRequest(3, "orders", 0, latestOffset),
+		"how far the group has got":     offsetFetchRequest(4, "billing", "orders", 0),
+		"where the partition ends":      listOffsetsRequest(3, "orders", 0, latestOffset),
+		"for messages of a share group": shareFetchFor("jobs", "ana", 0, of(orders, 0)).bytes(),
 	}
 	type answer struct {
 		to       string

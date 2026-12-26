@@ -919,7 +919,6 @@ func TestAShareGroupAndTheNextLeader(t *testing.T) {
 	if got, want := takeAll(t, c.server(first), "ana", 1, one(0, 0, ackAccept), one(1, 1, ackRelease)), "1 (2)"; got != want {
 		t.Errorf("then it handed out %q, want %q", got, want)
 	}
-	time.Sleep(5 * testTick) // nobody waits until the others know about the last hand-out
 
 	c.cutOff(first)
 	second := c.waitForLeader(first)

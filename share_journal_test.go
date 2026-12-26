@@ -227,14 +227,15 @@ func TestWhatShareGroupsWriteAndWhen(t *testing.T) {
 	settle(t, ts.storage)
 	written := lastChange(t, ts.storage.dir)
 	syncs.Store(0)
+	// Changes that come at the same moment can share a wait, so there may be fewer.
 	expect := func(what string, changes, waits int64) {
 		t.Helper()
 		settle(t, ts.storage) // this is one change and one wait itself
 		if got := lastChange(t, ts.storage.dir) - written - 1; got != changes {
 			t.Errorf("%s: %d changes, want %d", what, got, changes)
 		}
-		if got := syncs.Load() - 1; got != waits {
-			t.Errorf("%s: the broker waited for the disk %d times, want %d", what, got, waits)
+		if got := syncs.Load() - 1; got < min(waits, 1) || got > waits {
+			t.Errorf("%s: the broker waited for the disk %d times, want %d at most", what, got, waits)
 		}
 		written = lastChange(t, ts.storage.dir)
 		syncs.Store(0)
@@ -250,7 +251,7 @@ func TestWhatShareGroupsWriteAndWhen(t *testing.T) {
 	}
 	expect("three batches of messages", 3, 3)
 	ts.handOut("g", "a", all, 25, maxFetchBytes)
-	expect("handing out messages from three partitions", 3, 0)
+	expect("handing out messages from three partitions", 3, 3)
 	ts.expectPicture("g", p2, "0|aaaaa")
 
 	if code := ts.acknowledge("g", "a", p0, []acknowledgement{one(0, 3, ackAccept), one(50, 50, ackAccept)}); code != errorInvalidRecordState {
@@ -272,11 +273,11 @@ func TestWhatShareGroupsWriteAndWhen(t *testing.T) {
 
 	ts.open(2, "g", "b", all...)
 	ts.handOut("g", "b", all, 100, maxFetchBytes)
-	expect("handing out again", 3, 0)
+	expect("handing out again", 3, 3)
 	ts.connectionClosed(2)
 	expect("a connection that ends", 0, 0)
 	ts.handOut("g", "c", all, 100, maxFetchBytes)
-	expect("handing out once more", 3, 0)
+	expect("handing out once more", 3, 3)
 	ts.advance(shareLockTime)
 	if code := ts.acknowledge("g", "c", p0, []acknowledgement{one(4, 4, ackAccept)}); code != errorInvalidRecordState {
 		t.Errorf("acknowledging too late: error %d", code)
@@ -319,67 +320,63 @@ func TestShareGroupsAndCheckpoints(t *testing.T) {
 
 // ---- telling the consumer ----
 
-// The promise to a consumer: once it hears that its acknowledgements were
-// taken in, they are on the disk. This goes for both requests.
+// The promise to a consumer: whatever it hears is on the disk. That goes for the
+// messages that are locked for it, and for what it says about them.
 func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 	server, orders := serverWithOrders(t, 6, 1)
 	server.storage.journal.files.syncWrites = true
 	begins, finish := blockDisk(server.storage.journal)
 
-	// Handing out waits for no disk. If it did, this would never return.
-	request := shareFetchFor("workers", "ana", 0, of(orders, 0))
-	request.maxRecords = 4
-	shareFetch(t, server, 1, request)
-
-	answers := make(chan []byte, 1)
-	ask := func(request []byte) {
+	// afterOneSync sends a request of Ana's that needs the disk once, and returns the
+	// answer. meanwhile is called while she waits.
+	afterOneSync := func(what string, request []byte, meanwhile func()) []byte {
+		t.Helper()
+		answers := make(chan []byte, 1)
 		go func() {
 			response, err := server.handleRequestOn(1, request)
 			if err != nil {
-				t.Errorf("unexpected error: %v", err)
+				t.Errorf("%s: unexpected error: %v", what, err)
 			}
 			answers <- response
 		}()
-	}
-	expectNoAnswerYet := func(what string) {
-		t.Helper()
+		<-begins
+		meanwhile()
 		select {
 		case <-answers:
 			t.Errorf("%s was answered before the disk had it", what)
 		case <-time.After(50 * time.Millisecond):
 		}
+		finish <- nil
+		return <-answers
+	}
+	nothing := func() {}
+
+	request := shareFetchFor("workers", "ana", 0, of(orders, 0))
+	request.maxRecords = 4
+	answer := decodeShareFetch(t, afterOneSync("the first ShareFetch", request.bytes(), nothing))
+	expectLocked(t, answer, orders, 0, lockedRange{first: 0, last: 3, deliveries: 1})
+
+	// With one request Ana can say something and ask for more. That needs the disk
+	// once, and not twice. And nobody has to wait for her: Bo hears at once that there is
+	// nothing left for him.
+	request = shareFetchFor("workers", "ana", 1, of(orders, 0, one(0, 1, ackAccept)))
+	answer = decodeShareFetch(t, afterOneSync("the second ShareFetch", request.bytes(), func() {
+		expectLocked(t, shareFetch(t, server, 2, shareFetchFor("workers", "bo", 0, of(orders, 0))), orders, 0)
+	}))
+	expectLocked(t, answer, orders, 0, lockedRange{first: 4, last: 6, deliveries: 1})
+	if code := answer.partition(orders, 0).ackErrorCode; code != errorNone {
+		t.Errorf("what Ana said was refused with error %d", code)
 	}
 
-	ask(shareAcknowledgeBytes("workers", "ana", 1, of(orders, 0, one(0, 1, ackAccept))))
-	<-begins
-	expectNoAnswerYet("ShareAcknowledge")
-	finish <- nil
-	if answer := decodeShareAcknowledge(t, <-answers); answer.errorOf(t, orders, 0) != errorNone {
+	said := shareAcknowledgeBytes("workers", "ana", 2, of(orders, 0, one(2, 2, ackAccept)))
+	if answer := decodeShareAcknowledge(t, afterOneSync("ShareAcknowledge", said, nothing)); answer.errorOf(t, orders, 0) != errorNone {
 		t.Errorf("ShareAcknowledge: %+v", answer)
 	}
+	last := shareAcknowledgeBytes("workers", "ana", closeSessionEpoch, of(orders, 0, one(3, 3, ackAccept)))
+	afterOneSync("the closing request", last, nothing)
 
-	ask(shareFetchFor("workers", "ana", 2, of(orders, 0, one(2, 2, ackAccept))).bytes())
-	<-begins
-	expectNoAnswerYet("ShareFetch")
-	// While Ana waits for the disk, nobody else has to wait for her.
-	expectLocked(t, shareFetch(t, server, 2, shareFetchFor("workers", "bo", 0, of(orders, 0))), orders, 0, lockedRange{first: 4, last: 6, deliveries: 1})
-	finish <- nil
-	if p := decodeShareFetch(t, <-answers).partition(orders, 0); p == nil || p.ackErrorCode != errorNone {
-		t.Errorf("ShareFetch: %+v", p)
-	}
-
-	// And closing a session is no different.
-	ask(shareAcknowledgeBytes("workers", "ana", closeSessionEpoch, of(orders, 0, one(3, 3, ackAccept))))
-	<-begins
-	expectNoAnswerYet("the closing request")
-	finish <- nil
-	<-answers
-
-	// A request with nothing in it that was taken in has nothing to wait for,
-	// even though the disk does not have Cy's hand-out yet.
-	server.shares.connectionClosed(2) // Bo goes away, and message 4 to 6 are free again
-	expectLocked(t, shareFetch(t, server, 3, shareFetchFor("workers", "cy", 0, of(orders, 0))), orders, 0, lockedRange{first: 4, last: 6, deliveries: 2})
-	if code := shareAcknowledge(t, server, "workers", "cy", 1, of(orders, 0, one(3, 3, ackAccept))).errorOf(t, orders, 0); code != errorInvalidRecordState {
+	// If nothing was taken in, there is nothing to wait for.
+	if code := shareAcknowledge(t, server, "workers", "bo", 1, of(orders, 0, one(3, 3, ackAccept))).errorOf(t, orders, 0); code != errorInvalidRecordState {
 		t.Errorf("acknowledging a message that is done: error %d", code)
 	}
 	server.storage.journal.files.waitForDisk = (*os.File).Sync
@@ -416,17 +413,17 @@ func TestAllPartitionsOfARequestShareOneSync(t *testing.T) {
 func TestConsumersShareSyncs(t *testing.T) {
 	const consumers = 30
 	server, orders := serverWithOrders(t, consumers)
+	for i := range consumers {
+		request := shareFetchFor("workers", fmt.Sprint("consumer ", i), 0, of(orders, 0))
+		request.maxRecords = 1
+		expectLocked(t, shareFetch(t, server, connectionID(1+i), request), orders, 0, lockedRange{first: int64(i), last: int64(i), deliveries: 1})
+	}
 	var syncs atomic.Int64
 	server.storage.journal.files.syncWrites = true
 	server.storage.journal.files.waitForDisk = func(*os.File) error {
 		time.Sleep(20 * time.Millisecond)
 		syncs.Add(1)
 		return nil
-	}
-	for i := range consumers {
-		request := shareFetchFor("workers", fmt.Sprint("consumer ", i), 0, of(orders, 0))
-		request.maxRecords = 1
-		expectLocked(t, shareFetch(t, server, connectionID(1+i), request), orders, 0, lockedRange{first: int64(i), last: int64(i), deliveries: 1})
 	}
 
 	var all sync.WaitGroup
@@ -540,21 +537,20 @@ func TestAFailedSyncIsToldForEveryPartition(t *testing.T) {
 	}
 }
 
-// Handing out does not wait for the journal. So if this is the first thing that
-// cannot be written, the consumer gets its messages all the same. It hears of
-// the failure when it says what became of them. After a restart the messages
-// are handed out again, and only their count is too low.
+// If it cannot be written down that messages are locked for a consumer, it does not
+// get them. After a restart they are handed out for the first time.
 func TestAHandOutThatCannotBeWrittenDown(t *testing.T) {
 	captureLog(t)
 	server, orders := serverWithOrders(t, 3)
 	server.storage.journal.files.file.Close()
 
-	expectLocked(t, shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0))), orders, 0, lockedRange{first: 0, last: 2, deliveries: 1})
-	if code := shareAcknowledge(t, server, "workers", "ana", 1, of(orders, 0, one(0, 2, ackAccept))).errorOf(t, orders, 0); code != errorKafkaStorage {
-		t.Errorf("acknowledging: error %d, want %d", code, errorKafkaStorage)
+	// To Ana this is about the partition. Bo comes later, and the broker knows by then
+	// that it cannot store anything.
+	if p := shareFetch(t, server, 1, shareFetchFor("workers", "ana", 0, of(orders, 0))).partition(orders, 0); p == nil || p.errorCode != errorKafkaStorage || len(p.ranges) > 0 {
+		t.Errorf("Ana was answered %+v, want error %d and no messages", p, errorKafkaStorage)
 	}
 	if answer := shareFetch(t, server, 2, shareFetchFor("workers", "bo", 0, of(orders, 0))); answer.errorCode != errorKafkaStorage {
-		t.Errorf("asking for messages: error %d, want %d", answer.errorCode, errorKafkaStorage)
+		t.Errorf("Bo was answered with error %d, want %d", answer.errorCode, errorKafkaStorage)
 	}
 
 	server = restarted(t, server)

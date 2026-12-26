@@ -105,11 +105,17 @@ func (ts *testShares) acknowledge(group, member string, at topicPartition, acks 
 	return errorCode
 }
 
-// handOut hands out messages, and fails the test if the journal cannot be
-// written.
+// handOut hands out messages, and waits until it is stored that they are locked. It
+// fails the test if the journal cannot be written.
 func (ts *testShares) handOut(group, member string, partitions []topicPartition, maxRecords, maxBytes int) ([]handedOut, time.Duration) {
 	ts.t.Helper()
 	pieces, unlockIn, err := ts.shareStore.handOut(group, member, partitions, maxRecords, maxBytes)
+	for i := range pieces {
+		if err == nil {
+			_, err = pieces[i].change.wait()
+		}
+		pieces[i].change = nil // so that the tests can compare the rest
+	}
 	if err != nil {
 		ts.t.Fatalf("handing out messages: %v", err)
 	}
