@@ -342,8 +342,9 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 		<-begins
 		meanwhile()
 		select {
-		case <-answers:
+		case early := <-answers:
 			t.Errorf("%s was answered before the disk had it", what)
+			answers <- early
 		case <-time.After(50 * time.Millisecond):
 		}
 		finish <- nil
@@ -368,12 +369,22 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 		t.Errorf("what Ana said was refused with error %d", code)
 	}
 
-	said := shareAcknowledgeBytes("workers", "ana", 2, of(orders, 0, one(2, 2, ackAccept)))
-	if answer := decodeShareAcknowledge(t, afterOneSync("ShareAcknowledge", said, nothing)); answer.errorOf(t, orders, 0) != errorNone {
+	// Now there is nothing left for her. But what she says needs the disk, too, whichever
+	// way she says it.
+	fetch := func(epoch int32, acks ...acknowledgement) []byte {
+		return shareFetchFor("workers", "ana", epoch, of(orders, 0, acks...)).bytes()
+	}
+	acknowledge := func(epoch int32, ack acknowledgement) []byte {
+		return shareAcknowledgeBytes("workers", "ana", epoch, of(orders, 0, ack))
+	}
+	answer = decodeShareFetch(t, afterOneSync("a ShareFetch that gets nothing", fetch(2, one(2, 2, ackAccept)), nothing))
+	expectLocked(t, answer, orders, 0)
+	if answer := decodeShareAcknowledge(t, afterOneSync("ShareAcknowledge", acknowledge(3, one(3, 3, ackAccept)), nothing)); answer.errorOf(t, orders, 0) != errorNone {
 		t.Errorf("ShareAcknowledge: %+v", answer)
 	}
-	last := shareAcknowledgeBytes("workers", "ana", closeSessionEpoch, of(orders, 0, one(3, 3, ackAccept)))
-	afterOneSync("the closing request", last, nothing)
+	afterOneSync("a ShareFetch that closes the session", fetch(closeSessionEpoch, one(4, 4, ackAccept)), nothing)
+	afterOneSync("a ShareFetch that opens another session", fetch(openSessionEpoch), nothing)
+	afterOneSync("a ShareAcknowledge that closes the session", acknowledge(closeSessionEpoch, one(5, 5, ackAccept)), nothing)
 
 	// If nothing was taken in, there is nothing to wait for.
 	if code := shareAcknowledge(t, server, "workers", "bo", 1, of(orders, 0, one(3, 3, ackAccept))).errorOf(t, orders, 0); code != errorInvalidRecordState {

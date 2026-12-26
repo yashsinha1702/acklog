@@ -951,6 +951,29 @@ func TestAShareGroupAndTheNextLeader(t *testing.T) {
 	}
 }
 
+// A consumer says that a message is done, and waits for more. Meanwhile the leader finds
+// out that it is over. So what the consumer has said does not count, and it has to hear that.
+func TestAConsumerThatWaitsAtAnOldLeader(t *testing.T) {
+	captureLog(t)
+	c, old := startedCluster(t, 3)
+	mustCreate(t, c.storage(old).topics, "orders", 1)
+	store(t, c.storage(old).topics, "orders", 0, "a")
+	takeAll(t, c.server(old), "ana", 0)
+	c.waitForCopies(old)
+	c.cutOff(old)
+
+	orders, _ := c.server(old).topics.get("orders")
+	request := shareFetchRequest{group: "jobs", memberID: "ana", epoch: 1, maxWait: time.Minute, minBytes: 1, maxBytes: maxFetchBytes, maxRecords: 1}
+	p := request.partitions.find(orders.id, 0)
+	p.acks = []acknowledgement{one(0, 0, ackAccept)}
+	if errorCode, _, err := c.server(old).shareFetch(1, &request); errorCode != errorNone || err != nil {
+		t.Errorf("the consumer was answered with error %d (%v)", errorCode, err)
+	}
+	if p.errorCode != errorNotLeader || p.ackErrorCode != errorNotLeader {
+		t.Errorf("asking for more: error %d; what the consumer has said: error %d. Want %d for both", p.errorCode, p.ackErrorCode, errorNotLeader)
+	}
+}
+
 // ---- checkpoints ----
 
 // Every broker makes its own checkpoints. A broker that was away for a little
