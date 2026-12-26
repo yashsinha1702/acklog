@@ -625,13 +625,14 @@ func (g *killGame) askPatiently(victim int, while string) (wait func()) {
 			defer asking.Done()
 			c := g.newClient("a patient client")
 			c.patience = 5 * time.Second
-			for range 2 { // the second time, the broker may have noticed what is wrong
+			for range 2 {
 				began, problem := time.Now(), ""
 				if _, err := c.ask(victim, request); errors.Is(err, os.ErrDeadlineExceeded) {
 					problem = fmt.Sprintf("%s, and somebody who asked it %s has waited for 5 seconds", while, what)
 				}
 				g.report.waited("hangs up", time.Since(began))
 				g.report.checkAlone("hangs up", while, problem)
+				time.Sleep(rand.N(500 * time.Millisecond)) // so that it has noticed what is wrong
 			}
 		}()
 	}
