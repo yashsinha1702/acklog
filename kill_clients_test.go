@@ -69,6 +69,9 @@ func (g *killGame) startClients(stop chan struct{}) {
 	for i := range 4 {
 		start(fmt.Sprintf("share consumer %d", i), func(c *client) { c.takeJobs(noMore) })
 	}
+	for i := range 4 {
+		start(fmt.Sprintf("member %d", i), func(c *client) { c.beAMember(stop) })
+	}
 
 	// And there are some that are just starting. They have no work to go on with, so they
 	// are not in the list.
@@ -200,21 +203,23 @@ func (c *client) findLeader() {
 
 // ---- messages ----
 
-// createOrders creates the topic that the messages go to.
-func (g *killGame) createOrders() {
+// createTopic creates a topic that the clients need, and returns its ID.
+func (g *killGame) createTopic(name string, partitions int32) topicID {
 	c := g.newClient("the one that gets everything ready")
-	_, err := c.askUntilDone(g.anybody, createTopicsRequest(4, "orders", killPartitions, 1, false), func(r *reader) int16 {
+	_, err := c.askUntilDone(g.anybody, createTopicsRequest(4, name, partitions, 1, false), func(r *reader) int16 {
 		if code := decodeCreateTopics(g.t, r.buf)[0].errorCode; code != errorTopicAlreadyExists {
 			return code
 		}
 		return errorNone
 	})
+	var id topicID
 	if err == nil {
-		g.orders, err = c.askForTopicID("orders")
+		id, err = c.askForTopicID(name)
 	}
 	if err != nil {
-		g.t.Fatalf("creating the topic: %v", err)
+		g.t.Fatalf("creating the topic %q: %v", name, err)
 	}
+	return id
 }
 
 // sentMessage is a message that a client was told is stored.
@@ -490,7 +495,7 @@ func (c *client) askHowThingsAre(i int) error {
 		got, err = c.askForEnd(i, partition)
 	} else {
 		what, atLeast = "the group has got", g.committed.Load()
-		got, err = c.askForPlace(i)
+		got, err = c.askForPlace(i, killGroup, "orders", 0)
 	}
 	if err != nil {
 		return err
@@ -505,9 +510,9 @@ func (c *client) askHowThingsAre(i int) error {
 
 var errDoesNotLead = errors.New("this broker says that it does not lead")
 
-// askForPlace asks a broker how far the group has got.
-func (c *client) askForPlace(i int) (int64, error) {
-	r, err := c.ask(i, offsetFetchRequest(4, killGroup, "orders", 0))
+// askForPlace asks a broker how far a group has got in a partition.
+func (c *client) askForPlace(i int, group, topic string, partition int32) (int64, error) {
+	r, err := c.ask(i, offsetFetchRequest(4, group, topic, partition))
 	if err != nil {
 		return 0, err
 	}
@@ -642,6 +647,8 @@ func (g *killGame) askPatiently(victim int, while string) (wait func()) {
 // everyClientGoesOn checks that every client gets something done within 5 seconds. while
 // is what is wrong at the moment.
 func (g *killGame) everyClientGoesOn(promise, while string) {
+	g.isCalm.Store(true)
+	defer g.isCalm.Store(false)
 	began := time.Now()
 	// A client may be waiting for something that was nearly done before. So it only
 	// counts when it has got two things done.
@@ -751,6 +758,7 @@ func (g *killGame) compare() {
 		}
 	}
 	g.checkJobs(ends)
+	g.checkTeam()
 	for i := range g.brokers {
 		contents, _ := os.ReadFile(g.logFile(i))
 		lines := string(contents)

@@ -24,10 +24,9 @@ var reportFile = flag.String("report", "", "the file that TestBrokersThatAreKill
 
 // promise is something that clients can rely on, whatever happens to the brokers.
 type promise struct {
-	name      string // for the tables
-	text      string
-	while     []string // what can be wrong when it is checked; if there is no list, it can be anything
-	elsewhere string   // if the game does not check it: which other tests there are
+	name  string // for the tables
+	text  string
+	while []string // what can be wrong when it is checked; if there is no list, it can be anything
 }
 
 var promises = []promise{
@@ -41,12 +40,11 @@ var promises = []promise{
 	{name: "done is done", text: "When a consumer of a share group was told that its message is done, nobody in that group gets the message again."},
 	{name: "nobody forgotten", text: "A share group hands out every message until a consumer is done with it, or it was out five times. It is never handed out a sixth time."},
 	{name: "too late", text: "When a consumer has lost the lock of a message, it has no say in what becomes of it."},
+	{name: "one owner", text: "In a consumer group, a partition belongs to one member at a time. A member has it until it gives it back, or hears that something has changed, or cannot reach the group for as long as its session timeout. After that it cannot note any more how far the group has got. And whenever the partitions are shared out, that has a higher number than before."},
 	{name: "goes on", while: []string{nothing}, text: "When nothing is wrong any more, every client can go on within 5 seconds."},
 	{name: "without one", while: outOfOrder, text: "Two of three brokers are enough. When one of them is killed, stands still, is cut off, or its disk hangs, every client can go on within 5 seconds, while that one is still out of order."},
 	{name: "hangs up", while: outOfOrder[4:], text: "A broker that is cut off, or whose disk hangs, does not keep anybody waiting. Whoever asks it for something gets an answer within 5 seconds, or it hangs up, so that they look for another broker."},
 	{name: "same copies", while: []string{nothing}, text: "When nothing is wrong any more, every broker has all messages within 10 seconds, and they are the same everywhere. That goes for one that was away or has lost its disk, too."},
-
-	{name: "one owner", text: "In a consumer group, a partition belongs to one member at a time.", elsewhere: "with one broker, and with three real clients"},
 }
 
 // Some promises are about what happens when one broker is out of order, and nothing else is
@@ -107,6 +105,10 @@ var situations = []string{
 	"a message was given up on after five times",
 	"a consumer was too late, and nobody listened to it any more",
 	"a consumer was gone, with messages in its hands",
+	"the partitions of a consumer group were shared out, and a member has got its own ones",
+	"another broker began to lead, and a member of a consumer group kept its partitions",
+	"a member left its group, or was gone without a word",
+	"a member was too late, and had lost its partitions",
 }
 
 // notHere is what this game cannot test.
@@ -398,14 +400,10 @@ Everything ran on one computer with %d processor cores (%s, %s).
 		say("\n")
 	}
 	say("%s", tableHead("", "What the broker promises", "How often it was checked"))
-	var inTheGame, notInTheGame []string
+	var names []string
 	while := make(map[string][]string) // for every promise, what can be wrong when it is checked
 	for _, p := range promises {
-		if p.elsewhere != "" {
-			notInTheGame = append(notInTheGame, fmt.Sprintf("**%s:** nobody has checked this while brokers break down at random. It is tested %s.", p.name, p.elsewhere))
-		} else {
-			inTheGame = append(inTheGame, p.name)
-		}
+		names = append(names, p.name)
 		while[p.name] = p.while
 		say("%s", tableRow("**"+p.name+"**", p.text, howOften(checked[p.name])))
 	}
@@ -428,7 +426,7 @@ were wrong at once, a check counts for all of them. The last four promises can o
 when nothing is wrong, or only one thing.
 
 `)
-	cells, missing := r.table(slices.Concat(harms, badWeather, []string{nothing}), inTheGame, r.checksWhile(), func(row, column string) string {
+	cells, missing := r.table(slices.Concat(harms, badWeather, []string{nothing}), names, r.checksWhile(), func(row, column string) string {
 		if list := while[column]; list != nil && !slices.Contains(list, row) {
 			return ""
 		}
@@ -459,14 +457,11 @@ done to a broker (on the left) in what weather (at the top).
 	}
 
 	// What was not tested.
-	say("\n## What was not tested\n\nThese promises are not part of this test yet:\n\n")
-	for _, line := range notInTheGame {
-		say("- %s\n", line)
-	}
+	say("\n## What was not tested\n\n")
 	if len(missing) == 0 {
-		say("\nEverything else in the tables above came up at least once.\n")
+		say("Everything in the tables above came up at least once.\n")
 	} else {
-		say("\nThis is part of the test, but it did not come up this time:\n\n")
+		say("This is part of the test, but it did not come up this time:\n\n")
 		for _, line := range missing {
 			say("- %s\n", line)
 		}

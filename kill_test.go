@@ -277,7 +277,8 @@ func playKillGame(t *testing.T, r *report, howLong time.Duration) {
 	for i := range g.addresses {
 		g.start(i)
 	}
-	g.createOrders()
+	g.orders = g.createTopic("orders", killPartitions)
+	g.createTopic(teamTopic, teamPartitions)
 
 	stop, stopWeather := make(chan struct{}), make(chan struct{})
 	g.startClients(stop)
@@ -344,8 +345,10 @@ type killGame struct {
 	sent      [][]sentMessage // for every producer, what it was told
 	committed atomic.Int64    // how far the group has got, as far as its consumer was told
 	jobs      jobList         // what the consumers of the share group know, see kill_shares_test.go
+	team      team            // what the members of the consumer group know, see kill_groups_test.go
 
-	weatherIsBad sync.Mutex // locked while it is
+	weatherIsBad sync.Mutex  // locked while it is
+	isCalm       atomic.Bool // the members of the consumer group behave well now
 
 	mu      sync.Mutex
 	seen    map[place][]byte      // the batches that somebody has read; a place is a partition and an offset here
@@ -624,7 +627,7 @@ func (g *killGame) doHarm() {
 	case dice < 7:
 		defer g.report.trouble(g.who(victim) + " is frozen")()
 		g.brokers[victim].Process.Signal(syscall.SIGSTOP)
-		time.Sleep(rand.N(1200 * time.Millisecond))
+		time.Sleep(rand.N(2 * time.Second))
 		g.brokers[victim].Process.Signal(syscall.SIGCONT)
 
 	case dice < 9:
