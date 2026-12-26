@@ -114,6 +114,7 @@ type shareStore struct {
 	journal *journal
 
 	mu         sync.Mutex
+	term       int64 // the term that the partitions are from, see journal.addIn
 	sessions   map[sessionKey]*shareSession
 	partitions map[sharedPartitionKey]*sharedPartition
 
@@ -332,7 +333,7 @@ func (st *shareStore) acknowledge(group, member string, at topicPartition, acks 
 	if errorCode != errorNone {
 		return nil, errorCode
 	}
-	return st.journal.add(shareChange(keyFor(group, at), p)), errorNone
+	return st.journal.addIn(st.term, shareChange(keyFor(group, at), p)), errorNone
 }
 
 // handedOut is what a member was handed from one partition.
@@ -385,7 +386,7 @@ func (st *shareStore) handOut(group, member string, partitions []topicPartition,
 			last = min(last, covered)
 			if last >= first {
 				ranges := p.lock(member, first, last, now.Add(st.lockTime))
-				change := st.journal.add(shareChange(keyFor(group, at), p))
+				change := st.journal.addIn(st.term, shareChange(keyFor(group, at), p))
 				pieces = append(pieces, handedOut{at, start, end, ranges, change})
 				maxRecords -= int(last - first + 1)
 				maxBytes -= int(end - start)

@@ -412,7 +412,7 @@ func TestALeaderThatHasGivenUp(t *testing.T) {
 	h.round(from(2, 2, appendAnswer{fits: true, has: 3}).and(input{changes: []*pendingChange{x}}),
 		"to 2 in term 2: after change 3, and 3 count: x2",
 		"carries out a",
-		"takes over",
+		"takes over in term 2",
 		"sync",
 	)
 	if term, _ := h.leads(); term != 0 {

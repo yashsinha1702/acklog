@@ -97,9 +97,9 @@ type journal struct {
 	// the broker could not do it, for example because the disk is full.
 	carryOut func(change []byte) (outcome, error)
 
-	// takeOver is called when this broker begins to lead. By then it has
-	// carried out every change from the leaders before it.
-	takeOver func() error
+	// takeOver is called when this broker begins to lead, with the term in which
+	// it does. By then it has carried out every change from the leaders before it.
+	takeOver func(term int64) error
 
 	// takeCheckpoint notes how everything stands after the change with the
 	// given number and term. It is called between two changes, so it has to be
@@ -153,6 +153,7 @@ type journal struct {
 // pendingChange is a change on its way through the journal.
 type pendingChange struct {
 	change []byte
+	onlyIn int64 // the term in which the change has to get into the journal, or anyTerm
 	number int64 // where it is in the journal, once it is there
 	term   int64
 
@@ -194,7 +195,7 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 		files:           files,
 		vote:            vote,
 		send:            func(message) {},
-		takeOver:        func() error { return nil },
+		takeOver:        func(int64) error { return nil },
 		tickTime:        tickTime,
 		maxChange:       maxRequestSize + maxOtherFields,
 		wake:            make(chan struct{}, 1),
@@ -215,6 +216,9 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 
 // ---- what comes in ----
 
+// anyTerm is the term for a change that is right whoever leads.
+const anyTerm = -1
+
 // add puts a change in line for the journal, and returns at once. The caller
 // then calls wait, to find out what came of it.
 //
@@ -222,7 +226,15 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 // So if changes have to stay in order, it is enough to hold a lock while
 // adding them.
 func (j *journal) add(change []byte) *pendingChange {
-	p := &pendingChange{change: change, finished: make(chan struct{})}
+	return j.addIn(anyTerm, change)
+}
+
+// addIn is like add, for a change that comes from what the leader has in its memory,
+// like who is in a group. The change is only taken in the given term, the one that
+// this memory is from. If another broker has led since then, all of that is out of
+// date, even if this one leads again by now.
+func (j *journal) addIn(term int64, change []byte) *pendingChange {
+	p := &pendingChange{change: change, onlyIn: term, finished: make(chan struct{})}
 	if len(change) > j.maxChange {
 		p.finish(outcome{}, errChangeTooLong)
 		return p
@@ -335,6 +347,10 @@ func (j *journal) round(messages []message, changes []*pendingChange, ticked boo
 		j.raft.tick()
 	}
 	for _, p := range changes {
+		if p.onlyIn != anyTerm && p.onlyIn != j.raft.term {
+			p.finish(outcome{}, errNotLeader)
+			continue
+		}
 		number, ok := j.raft.add(p.change)
 		if !ok {
 			p.finish(outcome{}, errNotLeader)
@@ -444,7 +460,7 @@ func (j *journal) carryOutEntry(e entry) error {
 	} else if j.raft.role == leading && e.term == j.raft.term && e.term != j.leading {
 		// This is the empty change that this broker began with as the leader. So
 		// everything from the leaders before it has been carried out by now.
-		if err = j.takeOver(); err == nil {
+		if err = j.takeOver(e.term); err == nil {
 			j.setLeading(e.term)
 		}
 	}

@@ -167,8 +167,8 @@ func (st *storage) carryOut(change []byte) (outcome, error) {
 
 // takeOver is called when this broker begins to lead. Until then another one
 // has talked to the clients, and all that this one has is what the journal says.
-func (st *storage) takeOver() error {
-	return st.shares.takeOver(st.topics)
+func (st *storage) takeOver(term int64) error {
+	return st.shares.takeOver(term, st.topics)
 }
 
 // close finishes what is still to be stored, and closes the files.

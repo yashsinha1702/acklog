@@ -637,6 +637,34 @@ func TestAnOldLeaderTellsNothingOld(t *testing.T) {
 	}
 }
 
+// A broker leads, then somebody else does for a moment, and then it does again. Then it
+// may not store anything that comes from what it remembers from the first time, like
+// which messages somebody has.
+func TestWhatALeaderRemembersFromAnotherTerm(t *testing.T) {
+	captureLog(t)
+	server, orders := serverWithOrders(t, 1, 1, 1)
+	ask := func(consumer string, epoch int32) testShareFetch {
+		f := shareFetchFor("jobs", consumer, epoch, of(orders, 0))
+		f.maxRecords = 1
+		return f
+	}
+	expectLocked(t, shareFetch(t, server, 1, ask("ana", 0)), orders, 0, lockedRange{first: 0, last: 0, deliveries: 1})
+
+	server.shares.term--
+	if code := shareAcknowledge(t, server, "jobs", "ana", 1, of(orders, 0, one(0, 0, ackAccept))).errorOf(t, orders, 0); code != errorNotLeader {
+		t.Errorf("Ana is done with her message: error %d, want %d", code, errorNotLeader)
+	}
+	if p := shareFetch(t, server, 2, ask("bo", 0)).partition(orders, 0); p == nil || p.errorCode != errorNotLeader || len(p.ranges) > 0 {
+		t.Errorf("Bo wants a message, and gets %+v, want error %d", p, errorNotLeader)
+	}
+
+	// Nothing of that is stored.
+	server = restarted(t, server)
+	orders, _ = server.topics.get("orders")
+	everything := shareFetchFor("jobs", "ana", 0, of(orders, 0))
+	expectLocked(t, shareFetch(t, server, 1, everything), orders, 0, lockedRange{first: 0, last: 0, deliveries: 2}, lockedRange{first: 1, last: 2, deliveries: 1})
+}
+
 // ---- passing a request on ----
 
 // passOnTo makes a broker whose leader is a pretended one: a function that is

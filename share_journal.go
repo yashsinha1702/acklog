@@ -135,7 +135,7 @@ func (st *shareStore) readStored(topics *topicStore) (map[sharedPartitionKey]*sh
 //
 // If this broker has led before, it still has what it knew back then. That is
 // out of date, and so are the share sessions from that time.
-func (st *shareStore) takeOver(topics *topicStore) error {
+func (st *shareStore) takeOver(term int64, topics *topicStore) error {
 	partitions, err := st.readStored(topics)
 	if err != nil {
 		return err
@@ -148,6 +148,7 @@ func (st *shareStore) takeOver(topics *topicStore) error {
 		// unlockExpired all of these locks ran out long ago.
 		p.unlockExpired(st.now())
 	}
+	st.term = term
 	st.partitions = partitions
 	st.sessions = make(map[sessionKey]*shareSession)
 	return nil

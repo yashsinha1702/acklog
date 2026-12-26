@@ -72,8 +72,8 @@ func (h *journalByHand) start(dir string) {
 		h.note("carries out %s", change)
 		return outcome{}, nil
 	}
-	h.takeOver = func() error {
-		h.note("takes over")
+	h.takeOver = func(term int64) error {
+		h.note("takes over in term %d", term)
 		return nil
 	}
 	h.takeCheckpoint = func(number, term int64) func() error {
@@ -148,7 +148,7 @@ func (in input) and(other input) input {
 
 // from clients comes a change like this.
 func changeOf(word string) *pendingChange {
-	return &pendingChange{change: []byte(word), finished: make(chan struct{})}
+	return &pendingChange{change: []byte(word), onlyIn: anyTerm, finished: make(chan struct{})}
 }
 
 // round lets the broker do a round, and checks what it does.
@@ -264,7 +264,7 @@ func TestRoundsOfALeader(t *testing.T) {
 		t.Errorf("before its first change counts, a new leader says %v, want %q", err, errNotLeader)
 	}
 	h.round(from(2, 1, appendAnswer{fits: true, has: 1}),
-		"takes over")
+		"takes over in term 1")
 	if err := h.ready(); err != nil {
 		t.Errorf("then it says %v, and it leads", err)
 	}
@@ -279,6 +279,41 @@ func TestRoundsOfALeader(t *testing.T) {
 		"carries out a")
 	expectOutcome(t, a, nil)
 
+}
+
+// What comes from the memory of a leader is only taken in its own term. When another
+// broker has led for a moment, that memory is out of date, and it does not get any
+// better when this one leads again.
+func TestAChangeForOneTerm(t *testing.T) {
+	h := newJournalByHand(t)
+	h.lead()
+	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over in term 1")
+	changeFor := func(term int64, word string) *pendingChange {
+		p := changeOf(word)
+		p.onlyIn = term
+		return p
+	}
+	a := changeFor(1, "a")
+	h.round(input{changes: []*pendingChange{a}},
+		"to 2 in term 1: after change 1, and 1 count: a1",
+		"sync")
+	h.round(from(2, 1, appendAnswer{fits: true, has: 2}), "carries out a")
+	expectOutcome(t, a, nil)
+
+	// Broker 3 leads for a moment, and then this one again.
+	h.round(from(3, 2, appendRequest{after: 2, afterTerm: 1, committed: 2}),
+		"writes down term 2 and vote -1",
+		"to 3 in term 2: fits: true, I have 2")
+	h.lead()
+	h.round(from(2, 3, appendAnswer{fits: true, has: 3}), "takes over in term 3")
+	b, c, d := changeFor(1, "b"), changeFor(3, "c"), changeOf("d")
+	h.round(input{changes: []*pendingChange{b, c, d}},
+		"to 2 in term 3: after change 3, and 3 count: c3 d3",
+		"sync")
+	expectOutcome(t, b, errNotLeader)
+	h.round(from(2, 3, appendAnswer{fits: true, has: 5}), "carries out c", "carries out d")
+	expectOutcome(t, c, nil)
+	expectOutcome(t, d, nil)
 }
 
 // However long the last round took, a broker counts one tick for it. Only a leader
@@ -312,7 +347,7 @@ func TestHowTimePasses(t *testing.T) {
 func TestNobodyWaitsForTheNextSync(t *testing.T) {
 	h := newJournalByHand(t)
 	h.lead()
-	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
+	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over in term 1")
 	a, b := changeOf("a"), changeOf("b")
 	h.round(input{changes: []*pendingChange{a}},
 		"to 2 in term 1: after change 1, and 1 count: a1",
@@ -331,7 +366,7 @@ func TestNobodyWaitsForTheNextSync(t *testing.T) {
 func TestAnotherChangeInTheSamePlace(t *testing.T) {
 	h := newJournalByHand(t)
 	h.lead()
-	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
+	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over in term 1")
 	x, y := changeOf("x"), changeOf("y")
 	h.round(input{changes: []*pendingChange{x}},
 		"to 2 in term 1: after change 1, and 1 count: x1",
@@ -401,7 +436,7 @@ func TestWhichBrokersAreUp(t *testing.T) {
 		}
 	}
 	atTakeOver := []int32{}
-	h.takeOver = func() error {
+	h.takeOver = func(int64) error {
 		atTakeOver, _ = h.brokers()
 		return nil
 	}
@@ -430,7 +465,7 @@ func TestWhichBrokersKeepUp(t *testing.T) {
 	lines := captureLog(t)
 	h := newJournalByHand(t)
 	h.lead()
-	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
+	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over in term 1")
 	h.round(input{changes: []*pendingChange{changeOf("a")}},
 		"to 2 in term 1: after change 1, and 1 count: a1",
 		"sync")
@@ -468,7 +503,7 @@ func TestTakingOverOnlyOnce(t *testing.T) {
 	captureLog(t)
 	h := newJournalByHand(t)
 	h.lead()
-	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over")
+	h.round(from(2, 1, appendAnswer{fits: true, has: 1}), "takes over in term 1")
 	h.round(from(3, 1, appendAnswer{fits: true, has: 1, newcomer: 7}),
 		"to 2 in term 1: after change 1, and 1 count: -1",
 		"to 3 in term 1: after change 1, and 1 count: -1",
@@ -497,7 +532,7 @@ func TestTakingOverComesLast(t *testing.T) {
 	h.round(from(2, 3, appendAnswer{fits: true, has: 5}),
 		"carries out a",
 		"carries out b",
-		"takes over")
+		"takes over in term 3")
 	if err := h.ready(); err != nil {
 		t.Errorf("the new leader says %v", err)
 	}
