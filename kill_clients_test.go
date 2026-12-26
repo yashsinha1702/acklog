@@ -766,6 +766,9 @@ func (g *killGame) compare() {
 		if strings.Contains(lines, "panic") || strings.Contains(lines, "cannot store anything") {
 			g.report.wentWrong("broker %d has given up", i+1)
 		}
+		if _, race, found := strings.Cut(lines, "DATA RACE"); found { // go test -race looks for that
+			g.report.wentWrong("broker %d has a data race: %s", i+1, race[:min(3000, len(race))])
+		}
 		g.report.count("a broker noticed that its disk hangs", strings.Count(lines, "the disk has not answered"))
 		begun, finished := strings.Count(lines, copyHasBegun), strings.Count(lines, copyIsComplete)
 		g.report.count("a broker got a copy of everything", finished)
