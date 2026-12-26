@@ -11,6 +11,7 @@ package main
 // being measured is the disk the code is on.
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"log"
@@ -220,6 +221,69 @@ func BenchmarkProduceNowAndThen(b *testing.B) {
 	slices.Sort(waits)
 	b.ReportMetric(float64(waits[len(waits)/2].Microseconds())/1000, "ms-for-half")
 	b.ReportMetric(float64(waits[len(waits)*99/100].Microseconds())/1000, "ms-for-99%")
+}
+
+// BenchmarkHeartbeats measures how fast three brokers answer consumers that say "I am
+// still here". Before the leader does that, it makes sure that it still leads. Every
+// consumer has its own connection and sends one heartbeat after another. (They all use
+// the name of the same member. That makes no difference to the broker.)
+func BenchmarkHeartbeats(b *testing.B) {
+	for _, syncTakes := range []time.Duration{0, 2 * time.Millisecond} {
+		for _, consumers := range []int{1, 8, 64} {
+			b.Run(fmt.Sprintf("slowDisk=%t/consumers=%d", syncTakes > 0, consumers), func(b *testing.B) {
+				benchmarkHeartbeats(b, consumers, syncTakes)
+			})
+		}
+	}
+}
+
+func benchmarkHeartbeats(b *testing.B, consumers int, syncTakes time.Duration) {
+	if syncTakes > 0 {
+		syncFile = func(*os.File) error {
+			time.Sleep(syncTakes)
+			return nil
+		}
+		defer func() { syncFile = (*os.File).Sync }()
+	}
+	server := benchCluster(b, 1, 0)
+	member, err := server.groups.join(joinRequest{group: "billing", sessionTimeout: time.Minute, protocolType: "consumer", protocols: []memberProtocol{{name: "range"}}})
+	if err != nil || member.errorCode != errorNone {
+		b.Fatalf("joining the group: error code %d (%v)", member.errorCode, err)
+	}
+	if _, errorCode, err := server.groups.sync("billing", member.memberID, member.generation, nil); err != nil || errorCode != errorNone {
+		b.Fatalf("sharing out the partitions: error code %d (%v)", errorCode, err)
+	}
+	request := heartbeatRequest(2, member.generation, member.memberID)
+
+	// The consumers share out b.N heartbeats between them.
+	remaining := int64(b.N)
+	var failed atomic.Bool
+	var done sync.WaitGroup
+	b.ResetTimer()
+	for range consumers {
+		conn, err := net.Dial("tcp", server.Addr())
+		if err != nil {
+			b.Fatalf("connecting: %v", err)
+		}
+		defer conn.Close()
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			for atomic.AddInt64(&remaining, -1) >= 0 {
+				writeFrame(conn, request)
+				if response, err := readFrame(conn); err != nil || !bytes.HasSuffix(response, []byte{0, 0}) { // the error code
+					failed.Store(true)
+					return
+				}
+			}
+		}()
+	}
+	done.Wait()
+	b.StopTimer()
+	if failed.Load() {
+		b.Fatalf("a heartbeat was not answered, or the member is not in the group any more")
+	}
+	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "heartbeats/s")
 }
 
 func benchmarkProduce(b *testing.B, s sending) {

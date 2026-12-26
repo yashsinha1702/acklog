@@ -66,10 +66,15 @@ import (
 // something that is not true any more.
 //
 // Mostly that does not matter either. A client that reads messages gets fewer of them for a
-// moment, but no wrong ones. Two answers are different, though: how far a group has got, and
-// where a partition ends. If a consumer takes over from another one and gets an old answer,
-// it does some of the work again. So before the leader answers one of these, it makes sure
-// that it still leads (see stillLeads).
+// moment, but no wrong ones. Some answers are different, though:
+//
+//   - How far a group has got, and where a partition ends. If a consumer takes over from
+//     another one and gets an old answer, it does some of the work again.
+//   - Whether a member of a consumer group still has its partitions, and which ones. The next
+//     leader may have given them to somebody else by now.
+//
+// So before the leader answers one of these, it makes sure that it still leads (see
+// stillLeads).
 
 // leaderTicks is how long a client's request waits for a leader, in ticks. Most
 // elections are over after 10 to 20.

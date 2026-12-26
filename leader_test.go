@@ -560,7 +560,8 @@ func TestWhoeverWaitsHearsThatTheLeaderIsGone(t *testing.T) {
 // A broker that stands still for a moment does not know that the others have chosen
 // another leader. It still thinks that it leads, and it remembers how things were. But
 // nobody may hear that from it. And a share group may not get messages from it: the next
-// leader hands out the same ones.
+// leader hands out the same ones. It cannot say either that the members of a consumer group
+// still have their partitions: the next leader may have given them to somebody else.
 func TestAnOldLeaderTellsNothingOld(t *testing.T) {
 	captureLog(t)
 	c, old := startedCluster(t, 3)
@@ -571,11 +572,13 @@ func TestAnOldLeaderTellsNothingOld(t *testing.T) {
 		if got := produceOne(t, c.server(leader), 7, produceRequest(7, -1, "orders", 0, makeBatch("a message"))); got.errorCode != errorNone {
 			t.Fatalf("broker %d does not take a message: error %d", leader, got.errorCode)
 		}
-		if code := commitOne(t, c.server(leader), offsetCommitRequest(4, "billing", -1, "", "orders", 0, place, "")); code != errorNone {
+		if code := commitOne(t, c.server(leader), offsetCommitRequest(4, "readers", -1, "", "orders", 0, place, "")); code != errorNone {
 			t.Fatalf("broker %d does not note how far the group has got: error %d", leader, code)
 		}
 	}
 	getOn(old, 1)
+	member := decodeJoinGroup(t, c.ask(old, joinGroupRequest(3, ""))).memberID // of the group "billing"
+	c.ask(old, syncGroupRequest(2, 1, member, memberAssignment{member, []byte("everything")}))
 	c.waitForCopies(old)
 
 	// From now on this broker gets nothing done. The one that watches the disk would
@@ -599,9 +602,11 @@ func TestAnOldLeaderTellsNothingOld(t *testing.T) {
 
 	// It is asked, and has to find out first how things are.
 	questions := map[string][]byte{
-		"how far the group has got":     offsetFetchRequest(4, "billing", "orders", 0),
-		"where the partition ends":      listOffsetsRequest(3, "orders", 0, latestOffset),
-		"for messages of a share group": shareFetchFor("jobs", "ana", 0, of(orders, 0)).bytes(),
+		"how far the group has got":                 offsetFetchRequest(4, "readers", "orders", 0),
+		"where the partition ends":                  listOffsetsRequest(3, "orders", 0, latestOffset),
+		"for messages of a share group":             shareFetchFor("jobs", "ana", 0, of(orders, 0)).bytes(),
+		"whether a member still has its partitions": heartbeatRequest(2, 1, member),
+		"which partitions that member has":          syncGroupRequest(2, 1, member),
 	}
 	type answer struct {
 		to       string

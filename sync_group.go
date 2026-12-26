@@ -25,6 +25,9 @@ func (s *Server) handleSyncGroup(header requestHeader, r *reader) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
+	if !s.stillLeads() { // see heartbeat.go
+		assignment, errorCode = nil, errorNotCoordinator
+	}
 
 	w := newResponse(header)
 	w.int32(0) // throttle time

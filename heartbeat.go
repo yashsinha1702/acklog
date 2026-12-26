@@ -16,8 +16,16 @@ func (s *Server) handleHeartbeat(header requestHeader, r *reader) ([]byte, error
 		return nil, r.err
 	}
 
+	// A member that hears "all is as it was" goes on with its partitions. So this has to
+	// come from the broker that leads. The next leader may have given them to somebody
+	// else already.
+	errorCode := s.groups.heartbeat(group, memberID, generation)
+	if !s.stillLeads() {
+		errorCode = errorNotCoordinator
+	}
+
 	w := newResponse(header)
 	w.int32(0) // throttle time
-	w.int16(s.groups.heartbeat(group, memberID, generation))
+	w.int16(errorCode)
 	return w.buf, nil
 }
