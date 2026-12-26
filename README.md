@@ -154,8 +154,8 @@ Where it behaves differently from Kafka:
   runs of `groups_kafka_python.py`): it joins twice in quick succession and
   stops waiting for the second answer, which the broker did send. With the
   default it joins once, and 30 of 30 runs passed.
-- Committed offsets are kept for good. Kafka forgets them a week after the
-  last member of a group has gone.
+- Committed offsets are kept for good, and so is the name of every consumer
+  group. Kafka forgets both a week after the last member of a group has gone.
 - Any session timeout up to 30 minutes is accepted. Kafka refuses one under
   6 seconds unless it is set up otherwise.
 - A producer that numbers its batches must start at sequence number 0 in
@@ -191,9 +191,9 @@ Where it behaves differently from Kafka:
   Kafka spreads the partitions over the members, so that each one is read by
   as few members as it takes to give every member something. A message then
   waits for the members of its own partition, even while others are free.
-- The members of a group are forgotten in a restart, and when another broker
-  begins to lead. They are told "unknown member" and join again. Kafka keeps
-  its groups. For a share group that it does not have, it answers "no such
+- The members of a share group are forgotten in a restart, and when another
+  broker begins to lead. They are told "unknown member" and join again. Kafka
+  keeps them. For a share group that it does not have, it answers "no such
   group". Clients give up for good on that answer, so it is not used here.
 - A group's name is taken by one kind of group only while it has members of
   that kind. In Kafka it stays taken until the group is deleted.
@@ -241,8 +241,9 @@ Where it behaves differently from Kafka:
 ## How messages are stored
 
 Everything that the broker stores goes into one list first: batches of
-messages, new topics, the offsets that consumer groups commit, and what share
-groups do with their messages. That list is the **journal**.
+messages, new topics, who is in a consumer group, the offsets that it
+commits, and what share groups do with their messages. That list is the
+**journal**.
 
 ```
 a batch for orders 0 ----+
@@ -302,13 +303,13 @@ more, and the broker says so.
 A list that only grows would fill the disk one day. So when the journal has
 become long (64 MB, or whatever `-journal-size` says), the broker makes a
 **checkpoint**. It writes down how everything stands after the last change so
-far: the topics, the committed offsets, what the share groups have done, and
-how long the file of each partition is. The changes up to there are not needed
-any more. The journal goes on in a new file, and once the disk has the
-checkpoint and all the messages it speaks for, the old file is deleted. If there
-are other brokers, the last old file stays, for one that is a little behind.
-Clients do not wait for any of that. A checkpoint is also what a broker is sent
-that is far behind ("How a broker catches up").
+far: the topics, who is in the consumer groups, the committed offsets, what the
+share groups have done, and how long the file of each partition is. The changes
+up to there are not needed any more. The journal goes on in a new file, and once
+the disk has the checkpoint and all the messages it speaks for, the old file is
+deleted. If there are other brokers, the last old file stays, for one that is a
+little behind. Clients do not wait for any of that. A checkpoint is also what a
+broker is sent that is far behind ("How a broker catches up").
 
 ### Starting again
 
@@ -492,16 +493,56 @@ waits 3 seconds (`-group-delay`), because the consumers of one program
 usually start together. Without the wait the first one would be given every
 partition and would have to hand most of them back a moment later.
 
-The list of members is kept in memory only. After a restart of the broker
-the consumers find that it has forgotten them, and they join again by
-themselves. It is the same when another broker begins to lead. The committed
-offsets go through the journal like messages do: a commit is confirmed when the
-disk has it, and it is there after a restart, and with the next leader.
+The committed offsets go through the journal like messages do: a commit is
+confirmed when the disk has it, and it is there after a restart, and with the
+next leader.
 
 A message can be read twice. If a consumer reads it and loses the partition
 before it has committed, the next owner reads it again. Kafka's consumer
 groups work the same way; reading each message once, with an acknowledgement
 for every single message, is what share groups are for.
+
+### When the broker is gone for a moment
+
+Who is in a group and who has which partitions goes through the journal, too.
+So after a restart the members go on with the partitions that they have. It
+is the same when another broker begins to lead.
+
+At first I had kept the members in memory only, and they had to join again.
+With one broker that only takes time. With several it is a mistake, and the
+test that kills brokers found it within seconds. A consumer goes on with its
+work for a while when it does not hear from the broker. But the next leader
+knew nobody, and gave all partitions to whoever came first. Then two
+consumers do the same work, and neither of them knows. In five minutes with
+about 220 new leaders that came up 63 times.
+
+```
+before:  A works on 0 and 1  ------------------------------------->
+         the leader dies --> the next one knows nobody --> B joins: "yours: 0, 1, 2, 3"
+
+now:     A works on 0 and 1  ------------------------------------->
+         the leader dies --> the next one reads "A has 0 and 1, B has 2 and 3" --> they go on
+```
+
+These are the rules now:
+
+- **A member hears which partitions are its own when that is written down.**
+  With several brokers, most of them have to have that on their disks. So
+  every leader that comes after this one knows it.
+- **The next leader gives every member a full session timeout.** It does not
+  know when somebody was heard of last. So a member that is gone is noticed a
+  little later than usual.
+- **Only a broker that still leads can say "all is as it was".** A member
+  that hears that after a heartbeat goes on with its partitions. An old
+  leader that does not know yet that it is over would say so too, when the
+  next one has given them to somebody else already. So it makes sure first
+  (see "How clients find the leader").
+- **What a member commits is in the journal in front of the next rebalance.**
+  Otherwise it could undo what the next owner of the partition has committed
+  already.
+
+Kafka keeps its groups in much the same way. The third rule is stricter here:
+Kafka answers a heartbeat without asking the other brokers.
 
 ## How share groups work
 
@@ -787,11 +828,12 @@ other brokers, it finds out within a second or two that it is alone, stops leadi
 and hangs up on its clients. To them it looks as if it had died. It does the same if
 its disk hangs (see "When the disk hangs").
 
-The next leader knows everything that is stored: topics, messages, committed
-offsets, what share groups have done, and which batches a producer has sent. So
-a batch that is sent again to the new leader is still stored only once. What it
-does not know is who the members of the groups are. They are told so, and join
-again.
+The next leader knows everything that is stored: topics, messages, who is in a
+consumer group, committed offsets, what share groups have done, and which
+batches a producer has sent. So a batch that is sent again to the new leader is
+still stored only once, and a consumer group goes on as if nothing had happened.
+What it does not know is who the members of the share groups are. They are told
+so, and join again.
 
 Four things about this I only found out by trying it with real clients:
 
@@ -820,13 +862,16 @@ Four things about this I only found out by trying it with real clients:
 A fifth thing came out later, when clients of my own worked with the brokers while these
 broke down. A leader that is cut off, or whose program stands still for a moment, does not
 know right away that it is over. What it wants to store does not count, so that does no
-harm. But two other things did:
+harm. But three other things did:
 
 - **It told clients old things**: how far a group had got, and where a partition ended. A
   consumer that takes over from another one would then do some of the work again. So the
   leader makes sure that it still leads before it answers one of these two questions. It
   puts an empty change into its journal, and waits until most of the brokers have it. That
   takes 0.4 ms instead of 0.1, and a consumer only asks when it starts.
+- **It told the members of a consumer group that all is as it was.** The next leader may
+  have given their partitions to somebody else by then. So it makes sure before it answers a
+  heartbeat, too.
 - **It handed out messages of a share group**, and the next leader handed out the same ones.
   So two consumers had a message, and both were told that it was the first time, for
   example. Now a consumer gets its messages only when most of the brokers have it in their
@@ -845,26 +890,27 @@ hang. This is how long the clients had to wait, in two runs of each:
 
 | | Producer | Consumer group | Share group |
 |---|---|---|---|
-| librdkafka 2.16.0: killed 12 times | 0.9 to 1.6 s | 3.1 to 4.7 s | 1.0 to 1.8 s |
-| cut off 8 times | 1.2 to 2.2 s | 3.2 to 5.4 s | 1.2 to 2.5 s |
-| does not hear the others, but they hear it, 6 times | 1.8 to 2.7 s | 3.0 to 5.6 s | 1.8 to 3.1 s |
-| its disk hangs, 10 times | 1.1 to 2.2 s | 4.6 to 5.4 s | 1.1 to 2.3 s |
-| kafka-python 3.0.13: killed 10 times | 1.0 to 1.7 s | 3.1 s | |
-| cut off 6 times | 1.1 to 1.7 s | 3.0 to 3.1 s | |
-| its disk hangs, 8 times | 1.1 to 1.8 s | 3.0 to 3.1 s | |
-| kafkajs 2.2.4: killed 10 times | 1.2 to 2.2 s | 2.4 to 3.9 s | |
-| cut off 6 times | 1.3 to 2.0 s | 2.2 to 3.8 s | |
-| its disk hangs, 8 times | 1.3 to 2.2 s | 2.7 to 3.7 s | |
+| librdkafka 2.16.0: killed 12 times | 1.0 to 2.5 s | 1.0 to 2.5 s | 1.0 to 2.5 s |
+| cut off 8 times | 1.0 to 2.1 s | 1.0 to 2.1 s | 1.2 to 1.7 s |
+| does not hear the others, but they hear it, 6 times | 2.1 to 2.6 s | 1.9 to 2.6 s | 2.2 to 2.6 s |
+| its disk hangs, 10 times | 1.1 to 2.2 s | 1.0 to 2.2 s | 1.0 to 2.7 s |
+| kafka-python 3.0.13: killed 10 times | 1.1 to 1.7 s | 1.1 to 1.7 s | |
+| cut off 6 times | 1.1 to 1.6 s | 1.1 to 1.6 s | |
+| its disk hangs, 8 times | 1.2 to 1.8 s | 1.1 to 1.8 s | |
+| kafkajs 2.2.4: killed 10 times | 1.2 to 2.0 s | 1.6 to 2.7 s | |
+| cut off 6 times | 1.3 to 2.1 s | 1.8 to 3.1 s | |
+| its disk hangs, 8 times | 1.3 to 1.9 s | 1.7 to 2.4 s | |
 
 Every message that a client was told is stored was there in the end, once and in
-order. The consumer groups read all of them, some more than once. No message
-that a share group had finished came again, and none was handed out twice with
-the same count.
+order. No message that a share group had finished came again, and none was
+handed out twice with the same count. The consumer groups read all messages.
+With librdkafka and kafka-python their members kept their partitions every time,
+and read nothing twice. A kafkajs consumer joins its group again whenever a
+partition has a new leader. That is how it is made. So there the partitions were
+shared out anew, and 237 of 75,645 messages were read more than once.
 
-Consumer groups wait longest. The next leader does not know their members, and
-gives them 3 seconds to join again. Sometimes librdkafka also takes 2 seconds
-until it does: it tries with its old name first, and waits before it asks for a
-new one.
+Consumer groups used to wait for 3 to 5 seconds. The next leader did not know
+their members, and gave them 3 seconds to join again.
 
 In two cases it takes longer, and both are up to the client:
 
@@ -1025,8 +1071,6 @@ What is not there yet, and what to look out for:
   there were a few new leaders, and pauses of up to 9 seconds. Nothing gets lost then.
 - **A copy is sent as fast as it goes.** If the network between the brokers is slow, it
   can get in the way of what the clients send.
-- **Consumer groups pause for longer than everyone else.** The next leader does
-  not know their members, and gives them 3 seconds to join again.
 - **The number of brokers is fixed.** Every folder remembers whose it is, and
   how many brokers there are. So the folder of a single broker cannot become
   one of three.
@@ -1347,6 +1391,12 @@ at a time, half were confirmed within 0.9 ms, and usually it is 0.7 ms. But one 
 hundred took 13 ms or longer, and the slowest one 0.09 seconds. That is also because all
 three brokers share one disk here, and the copy is written to that one.
 
+And a heartbeat? With several brokers the leader makes sure that it still leads before it
+answers one (see "When the broker is gone for a moment"). That takes 0.4 ms instead of 0.01,
+and 2.5 ms if each disk takes 2 ms. If many consumers send one at the same time, they share
+the wait: with 64 of them the three brokers answer 26,000 heartbeats a second, or 8,000 with
+such disks. A consumer sends one every 3 seconds.
+
 **Reading.** One consumer that asks for 1 MB at a time gets 7,000,000 to 7,900,000
 messages a second, more than 800 MB a second. The journal has no part in reading.
 
@@ -1598,6 +1648,7 @@ it.
 | `find_coordinator.go` | the `FindCoordinator` request: which broker looks after a group |
 | `join_group.go`, `sync_group.go`, `heartbeat.go`, `leave_group.go` | the four requests a consumer sends as a member of a group |
 | `groups.go` | the rules of consumer groups: who is a member, when to rebalance, who leads |
+| `groups_journal.go` | what goes into the journal about consumer groups, and how a group goes on after a restart or with another leader |
 | `share_group_heartbeat.go` | the `ShareGroupHeartbeat` request: the one request a consumer sends as a member of a share group |
 | `share_groups.go` | the rules of share groups: who is a member, which partitions a member gets, epochs |
 | `share_fetch.go` | the `ShareFetch` request: handing messages to a member of a share group, taking in what the member says about earlier ones, or waiting |
