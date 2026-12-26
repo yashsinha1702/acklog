@@ -104,6 +104,7 @@ func TestOffsetCommitBytes(t *testing.T) {
 
 func TestOffsetCommitRefusesWhatItCannotStore(t *testing.T) {
 	server, _, _ := serverWithMessages(t)
+	before := len(changesIn(t, server.storage.dir))
 
 	cases := []struct {
 		what    string
@@ -122,8 +123,8 @@ func TestOffsetCommitRefusesWhatItCannotStore(t *testing.T) {
 			t.Errorf("%s: got error code %d, want %d", c.what, got, c.want)
 		}
 	}
-	if _, found := server.offsets.get("billing", "orders", 0); found {
-		t.Errorf("a refused commit was stored")
+	if changes := changesIn(t, server.storage.dir); len(changes) != before {
+		t.Errorf("the journal has %d changes because of commits that were refused", len(changes)-before)
 	}
 }
 

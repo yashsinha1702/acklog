@@ -9,6 +9,12 @@ import (
 
 // ---- helpers ----
 
+// commit stores offsets for a group, and waits until that is done.
+func (s *offsetStore) commit(group string, commits []offsetCommit) error {
+	_, err := s.add(anyTerm, group, commits).wait()
+	return err
+}
+
 // commitOffset stores one offset for a partition of the topic "orders".
 func commitOffset(t testing.TB, store *offsetStore, group string, partition int32, offset int64) {
 	t.Helper()
@@ -135,9 +141,6 @@ func TestACommitWaitsForTheDisk(t *testing.T) {
 	}
 	if syncs != 2 {
 		t.Errorf("a commit of three partitions led to %d syncs, want 1", syncs-1)
-	}
-	if err := store.commit("billing", nil); err != nil || syncs != 2 {
-		t.Errorf("a commit of nothing: %v, and %d syncs, want none", err, syncs-2)
 	}
 }
 

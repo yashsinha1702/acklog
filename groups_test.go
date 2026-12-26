@@ -59,7 +59,7 @@ func (tg *testGroups) leadsAgain(term int64) {
 
 // tryCommit returns whether a member may commit offsets, as an error code.
 func (tg *testGroups) tryCommit(group, memberID string, generation int32) int16 {
-	return tg.mayCommit(group, memberID, generation)
+	return tg.commit(group, memberID, generation, func(int64) {})
 }
 
 // advance moves the clock forward and lets the store act on the new time.

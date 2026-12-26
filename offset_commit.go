@@ -42,23 +42,13 @@ func (s *Server) handleOffsetCommit(header requestHeader, r *reader) ([]byte, er
 		return nil, r.err
 	}
 
-	// First the question for the whole request: may this member commit for
-	// this group at all? A member that missed a rebalance may not, because
-	// its partitions may belong to someone else by now.
-	groupError := errorInvalidGroupID
-	if group != "" {
-		groupError = s.groups.mayCommit(group, memberID, generation)
-	}
-
-	// Then each partition on its own.
+	// First we look at each partition on its own.
 	var accepted []offsetCommit
 	for i := range topics {
 		t, topicExists := s.topics.get(topics[i].name)
 		for j := range topics[i].partitions {
 			p := &topics[i].partitions[j]
 			switch {
-			case groupError != errorNone:
-				p.errorCode = groupError
 			case !topicExists || p.partition < 0 || int(p.partition) >= len(t.partitions):
 				p.errorCode = errorUnknownTopicOrPartition
 			case len(p.metadata) > maxOffsetMetadataSize:
@@ -69,15 +59,30 @@ func (s *Server) handleOffsetCommit(header requestHeader, r *reader) ([]byte, er
 		}
 	}
 
-	if err := s.offsets.commit(group, accepted); err != nil {
-		if err != errNotLeader {
-			log.Printf("storing offsets for group %q: %v", group, err)
+	// Then comes the question for the whole request: may this member commit for
+	// this group at all? A member that missed a rebalance may not, because its
+	// partitions may belong to someone else by now.
+	var change *pendingChange
+	errorForAll := errorInvalidGroupID
+	if group != "" {
+		errorForAll = s.groups.commit(group, memberID, generation, func(term int64) {
+			if len(accepted) > 0 {
+				change = s.offsets.add(term, group, accepted)
+			}
+		})
+	}
+	if change != nil {
+		if _, err := change.wait(); err != nil {
+			if err != errNotLeader {
+				log.Printf("storing offsets for group %q: %v", group, err)
+			}
+			errorForAll = notStored(err, errorNotCoordinator)
 		}
+	}
+	if errorForAll != errorNone {
 		for i := range topics {
 			for j := range topics[i].partitions {
-				if p := &topics[i].partitions[j]; p.errorCode == errorNone {
-					p.errorCode = notStored(err, errorNotCoordinator)
-				}
+				topics[i].partitions[j].errorCode = errorForAll
 			}
 		}
 	}

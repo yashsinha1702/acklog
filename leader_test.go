@@ -669,6 +669,9 @@ func TestWhatALeaderRemembersFromAnotherTerm(t *testing.T) {
 
 	server.groups.term--
 	server.shares.term--
+	if code := commitOne(t, server, offsetCommitRequest(4, "billing", 1, member, "orders", 0, 1, "")); code != errorNotCoordinator {
+		t.Errorf("the member notes its place: error %d, want %d", code, errorNotCoordinator)
+	}
 	if code := shareAcknowledge(t, server, "jobs", "ana", 1, of(orders, 0, one(0, 0, ackAccept))).errorOf(t, orders, 0); code != errorNotLeader {
 		t.Errorf("Ana is done with her message: error %d, want %d", code, errorNotLeader)
 	}
@@ -685,6 +688,9 @@ func TestWhatALeaderRemembersFromAnotherTerm(t *testing.T) {
 	server = restarted(t, server)
 	if code := decodeErrorCode(t, do(heartbeatRequest(2, 1, member))); code != errorNone {
 		t.Errorf("the member is not in the group any more: error %d", code)
+	}
+	if got, found := server.offsets.get("billing", "orders", 0); found {
+		t.Errorf("the group has got to %d, want that nobody has noted that", got.offset)
 	}
 	orders, _ = server.topics.get("orders")
 	everything := shareFetchFor("jobs", "ana", 0, of(orders, 0))

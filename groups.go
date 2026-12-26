@@ -698,12 +698,26 @@ func (s *groupStore) leave(groupName, memberID string) int16 {
 
 // ---- committing offsets ----
 
-// mayCommit says whether offsets may be committed for a group right now. It
-// returns a Kafka error code.
-func (s *groupStore) mayCommit(groupName, memberID string, generation int32) int16 {
+// commit lets a member note how far the group has got, if it may do that right
+// now. It returns a Kafka error code. If there is no error, it has called add,
+// which puts the offsets into the journal. The term is for journal.addIn.
+//
+// Nothing about the group can change in the meantime. So in the journal, the
+// offsets are in front of the next time that the partitions are shared out, and
+// whoever gets the member's partitions then goes on from there. If the offsets came
+// a moment later, they could undo what the next member has noted already.
+func (s *groupStore) commit(groupName, memberID string, generation int32, add func(term int64)) (errorCode int16) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if errorCode = s.mayCommit(groupName, memberID, generation); errorCode == errorNone {
+		add(s.term)
+	}
+	return errorCode
+}
 
+// mayCommit says whether offsets may be committed for a group right now. It
+// returns a Kafka error code. The caller holds the mutex.
+func (s *groupStore) mayCommit(groupName, memberID string, generation int32) int16 {
 	if inCharge, _ := s.isInCharge(); !inCharge {
 		return errorNotCoordinator
 	}

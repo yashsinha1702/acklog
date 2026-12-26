@@ -3,10 +3,14 @@ package main
 import (
 	"bytes"
 	"errors"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -251,6 +255,58 @@ func TestSharesThatCannotBeStored(t *testing.T) {
 	finish <- errors.New("the disk is broken")
 	if got := tg.syncAnswer(share); got.errorCode != errorKafkaStorage {
 		t.Errorf("the disk is broken: %+v, want error code %d", got, errorKafkaStorage)
+	}
+}
+
+// ---- committing ----
+
+// What a member commits has to be in the journal in front of the next rebalance. Or it
+// could undo what the next owner of the partition has committed already. So here a member
+// commits again and again, and leaves in the middle of that. Nothing may come after it.
+func TestACommitIsInFrontOfTheNextRebalance(t *testing.T) {
+	tg := newTestGroups(t)
+	mustCreate(t, tg.storage.topics, "orders", 1)
+	offset := []offsetCommit{{topic: "orders", committedOffset: committedOffset{offset: 1}}}
+	for range 200 {
+		id := tg.getID()
+		generation := tg.answerTo(tg.joinLater(joinRequestFor(id))).generation
+		tg.syncAnswer(tg.syncLater(id, generation, memberAssignment{id, []byte("everything")}))
+		var added atomic.Int64
+		commit := func(term int64) {
+			tg.storage.offsets.add(term, "billing", offset)
+			added.Add(1)
+		}
+		var done sync.WaitGroup
+		for range 3 {
+			done.Add(1)
+			go func() {
+				defer done.Done()
+				for i := 0; i < 300 && tg.commit("billing", id, generation, commit) == errorNone; i++ {
+				}
+			}()
+		}
+		for enough := rand.Int64N(50); added.Load() < enough; {
+			runtime.Gosched()
+		}
+		tg.leave("billing", id)
+		done.Wait()
+	}
+
+	settle(t, tg.storage)
+	members, commits, late := 0, 0, 0
+	for _, change := range changesIn(t, tg.storage.dir) {
+		switch fields := (&reader{buf: change}); fields.int8() {
+		case changeGroup:
+			members = len(readGroup(fields.string(), fields).members)
+		case changeOffsets:
+			commits++
+			if members == 0 {
+				late++
+			}
+		}
+	}
+	if late > 0 || commits < 200 {
+		t.Errorf("there are %d commits in the journal, and %d of them come after the member has left", commits, late)
 	}
 }
 

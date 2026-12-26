@@ -61,17 +61,13 @@ func newOffsetStore(j *journal) *offsetStore {
 	return &offsetStore{journal: j, groups: make(map[string]groupOffsets)}
 }
 
-// commit stores offsets for a group. When it returns without an error they
-// are in the journal, and with syncWrites on the disk has confirmed them.
-func (s *offsetStore) commit(group string, commits []offsetCommit) error {
-	if len(commits) == 0 {
-		return nil
-	}
+// add puts the offsets of a group in line for the journal. They are stored when
+// wait returns without an error. The term is for journal.addIn.
+func (s *offsetStore) add(term int64, group string, commits []offsetCommit) *pendingChange {
 	var change writer
 	change.int8(changeOffsets)
 	writeCommits(&change, group, commits)
-	_, err := s.journal.add(change.buf).wait()
-	return err
+	return s.journal.addIn(term, change.buf)
 }
 
 // carryOut takes in the offsets of a commit.
