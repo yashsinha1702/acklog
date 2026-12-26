@@ -16,7 +16,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 
-from kafka import KafkaAdminClient, KafkaConsumer, KafkaProducer, TopicPartition
+from kafka import ConsumerRebalanceListener, KafkaAdminClient, KafkaConsumer, KafkaProducer, TopicPartition
 from kafka.admin import NewTopic
 
 from three_brokers import Brokers
@@ -53,9 +53,21 @@ def produce():
     producer.close()
 
 
+class SharedOut(ConsumerRebalanceListener):
+    """Counts how often somebody in the consumer group was given partitions."""
+    times = 0
+
+    def on_partitions_assigned(self, assigned):
+        SharedOut.times += 1
+
+    def on_partitions_revoked(self, revoked):
+        pass
+
+
 def consume():
-    consumer = KafkaConsumer("messages", bootstrap_servers=brokers.addresses, group_id="readers",
+    consumer = KafkaConsumer(bootstrap_servers=brokers.addresses, group_id="readers",
                              auto_offset_reset="earliest", auto_commit_interval_ms=500)
+    consumer.subscribe(["messages"], listener=SharedOut())
     while reading.is_set():
         for messages in consumer.poll(100).values():
             for message in messages:
@@ -85,6 +97,7 @@ try:
     for thread in threads:
         thread.start()
     time.sleep(6)
+    SharedOut.times = 0  # by now everybody has got some, and from now on they should keep them
     for when, how_often, harm, repair in [("the leader is killed", KILLS, brokers.kill, brokers.start),
                                           ("the leader is cut off", CUTS, brokers.cut, brokers.mend),
                                           ("the disk of the leader hangs", HANGS, brokers.hang, brokers.mend)]:
@@ -110,6 +123,7 @@ try:
     deadline = time.time() + 60
     while time.time() < deadline and len(read) < len(stored):
         time.sleep(0.1)
+    joined_again = SharedOut.times  # they are about to leave, so the partitions are shared out anew
     reading.clear()
     for thread in threads:
         thread.join()
@@ -126,7 +140,8 @@ try:
     check(found == [[n for n in sorted(stored) if n % 4 == p] for p in range(4)] and not problems,
           f"after {KILLS} kills, {CUTS} cuts and {HANGS} hanging disks all {len(stored)} messages are stored, each once and in order {dict(problems) or ''}")
     again = sum(len(times) > 1 for times in read.values())
-    check(set(read) == set(stored), f"the consumer group has read all of them, and {again} more than once")
+    check(set(read) == set(stored) and not joined_again,
+          f"the consumer group has read all of them, {again} more than once, and its members had to share out the partitions anew {joined_again} times")
     logged = brokers.logged()
     others = [line for line in logged if "the disk has" not in line]
     check(sum("has not answered" in line for line in logged) >= HANGS and not others,

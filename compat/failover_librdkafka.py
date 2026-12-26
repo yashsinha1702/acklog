@@ -57,6 +57,7 @@ class Clients:
         self.lock = threading.Lock()
         self.stored = {}                    # message -> when the producer heard that it is stored
         self.read = defaultdict(list)       # message -> when somebody in the consumer group has read it
+        self.shared_out = 0                 # how often somebody in the consumer group was given partitions
         self.taken = defaultdict(list)      # message -> when somebody in the share group was handed it
         self.finished = set()               # the broker said that it has taken in the acknowledgement
         self.unsure = set()                 # it was gone before it could say
@@ -70,6 +71,8 @@ class Clients:
         self.consumers = [threading.Thread(target=self.guard, args=(what,)) for what in [self.consume] * 2 + [self.share] * 3]
         for thread in [self.producer, *self.consumers]:
             thread.start()
+        time.sleep(6)
+        self.shared_out = 0  # by now everybody has got some, and from now on they should keep them
 
     def guard(self, what):
         try:
@@ -97,7 +100,11 @@ class Clients:
 
     def consume(self):
         consumer = Consumer(settings(**{"group.id": f"{self.topic}-readers", "auto.offset.reset": "earliest", "auto.commit.interval.ms": 500}))
-        consumer.subscribe([self.topic])
+
+        def shared_out(*_):
+            self.shared_out += 1
+
+        consumer.subscribe([self.topic], on_assign=shared_out)
         while self.reading.is_set():
             message = consumer.poll(0.1)
             if message is None:
@@ -159,6 +166,7 @@ class Clients:
                     break
             time.sleep(0.1)
         time.sleep(3)  # in case something comes that should not
+        self.joined_again = self.shared_out  # they are about to leave, so the partitions are shared out anew
         self.reading.clear()
         for thread in self.consumers:
             thread.join()
@@ -170,7 +178,6 @@ def again_and_again(topic, when, how_often, harm, repair, seconds, limit):
     the limit, and that nothing is missing in the end."""
     admin.create_topics([NewTopic(topic, num_partitions=4, replication_factor=3)])[topic].result(timeout=10)
     clients = Clients(topic)
-    time.sleep(6)
     pauses = []
     for _ in range(how_often):
         leader = brokers.leader()
@@ -245,7 +252,8 @@ def expect_everything(clients, what):
     check(not wrong and not clients.problems,
           f"{what}: all {len(stored)} messages are stored, each once and in order {wrong} {dict(clients.problems) or ''}")
     again = sum(len(times) > 1 for times in clients.read.values())
-    check(set(clients.read) == set(stored), f"the consumer group has read all of them, and {again} more than once")
+    check(set(clients.read) == set(stored) and not clients.joined_again,
+          f"the consumer group has read all of them, {again} more than once, and its members had to share out the partitions anew {clients.joined_again} times")
     # An acknowledgement can be stored although the consumer never hears about it.
     # Then the message does not come again, and that is right.
     again = sum(len(times) > 1 for times in clients.taken.values())
@@ -290,7 +298,6 @@ try:
     # Nothing can be stored then, and nobody is told that it is.
     admin.create_topics([NewTopic("alone", num_partitions=4, replication_factor=3)])["alone"].result(timeout=10)
     clients = Clients("alone")
-    time.sleep(5)
     leader = brokers.leader()
     brokers.kill(leader)
     brokers.kill(leader % 3 + 1)
@@ -305,7 +312,6 @@ try:
     # ---- the leader does not notice that it is not the leader any more ----
     admin.create_topics([NewTopic("frozen", num_partitions=4, replication_factor=3)])["frozen"].result(timeout=10)
     clients = Clients("frozen")
-    time.sleep(5)
     for _ in range(3):
         brokers.freeze(brokers.leader())
         time.sleep(3)
@@ -333,7 +339,6 @@ try:
     admin.create_topics([NewTopic("disks", num_partitions=4, replication_factor=3)])["disks"].result(timeout=10)
     admin.create_topics([NewTopic("ballast", num_partitions=1, replication_factor=3)])["ballast"].result(timeout=10)
     clients = Clients("disks")
-    time.sleep(5)
     getting, needing = [], []
     for i in range(DISKS):
         send_a_lot("ballast")

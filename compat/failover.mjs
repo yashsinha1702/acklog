@@ -61,6 +61,7 @@ check(String(cluster.controller) === leader && cluster.brokers.length === 3 && p
 const stored = new Map() // message -> when the producer heard that it is stored
 const read = new Map() // message -> when somebody in the group has read it
 let restarts = 0
+let joins = 0 // how often a consumer has joined the group
 const producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1 })
 await producer.connect()
 const consumers = await Promise.all([1, 2].map(async () => {
@@ -70,6 +71,7 @@ const consumers = await Promise.all([1, 2].map(async () => {
   await consumer.connect()
   await consumer.subscribe({ topic: 'messages', fromBeginning: true })
   consumer.on(consumer.events.CRASH, () => restarts++)
+  consumer.on(consumer.events.GROUP_JOIN, () => joins++)
   await consumer.run({
     eachMessage: async ({ message }) => {
       const number = Number(message.value.toString())
@@ -106,6 +108,7 @@ function longestPause(times, since) {
 // group. So whatever happens is put right after 5 seconds, and then the consumer
 // is told that it is with the wrong broker.
 await pause(6000)
+joins = 0 // by now both are in the group
 for (const [when, howOften, harm, repair] of [['the leader is killed', KILLS, 'kill', 'start'],
   ['the leader is cut off', CUTS, 'cut', 'mend'], ['the disk of the leader hangs', HANGS, 'hang', 'mend']]) {
   if (!howOften) {
@@ -130,6 +133,7 @@ for (const [when, howOften, harm, repair] of [['the leader is killed', KILLS, 'k
 sending = false
 await producing
 for (let i = 0; i < 600 && read.size < stored.size; i++) await pause(100)
+const joinedAgain = joins // they are about to leave
 await Promise.all(consumers.map((consumer) => consumer.disconnect()))
 
 // Read the topic from the beginning, with a group that nobody has used yet.
@@ -146,7 +150,7 @@ const numbers = [...stored.keys()].sort((a, b) => a - b)
 check(found.every((messages, p) => String(messages) === String(numbers.filter((n) => n % 4 === p))),
   `after ${KILLS} kills, ${CUTS} cuts and ${HANGS} hanging disks all ${stored.size} messages are stored, each once and in order (the producer gave up ${gaveUp} times, and was asked again)`)
 const again = [...read.values()].filter((times) => times.length > 1).length
-check(numbers.every((n) => read.has(n)), `the consumer group has read all of them, and ${again} more than once (its consumers restarted themselves ${restarts} times)`)
+check(numbers.every((n) => read.has(n)), `the consumer group has read all of them, ${again} more than once, and its consumers joined again ${joinedAgain} times and restarted themselves ${restarts} times`)
 
 await producer.disconnect()
 await admin.disconnect()
