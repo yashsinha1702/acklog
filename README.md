@@ -223,12 +223,13 @@ Where it behaves differently from Kafka:
   are Kafka's settings out of the box. `-lock-time` changes the first one,
   for the whole broker; the other two are fixed. Kafka can set all three for
   each group.
-- That a message was handed out is written down right away, though the consumer
-  is not kept waiting for it. So a time that was cut short by a crash of the
-  broker counts too, unless the crash comes in that very moment. Kafka writes
-  the count when the message comes back, and does not count such a time. The
-  other side of it: a message that is out for the fifth time when the broker
-  goes down is given up on.
+- A consumer gets a message only when it is written down that the message is
+  out, and for which time. With several brokers, most of them have to have that
+  on their disks. So every time has a number of its own, also if the broker
+  crashes, or if another one takes over. Kafka writes the count when the message
+  comes back, and does not count a time that was cut short by a crash. The other
+  side of it: a message that is out for the fifth time when the broker goes down
+  is given up on.
 - `ShareFetch` answers as soon as it has one message to hand out. The least
   number of bytes that the consumer names only decides between "wait for
   something" and "answer at once".
@@ -589,6 +590,11 @@ For a share group, every message of a partition is in one of three states:
   tried before. When a message comes back from its fifth time, the broker
   gives up on it: it marks it done and writes a line in its log. Otherwise a
   message that makes its consumers crash would go round for ever.
+- **Every time has a number of its own.** Whatever breaks, no two consumers
+  are told that they have a message for the second time, for example. A
+  program can make use of that. If it writes its results somewhere, it can
+  write the number, too, and never let a lower one replace a higher one. Then
+  a consumer that was too slow cannot spoil the work of the next one.
 - **A consumer that crashes does not hold its messages for 30 seconds.** The
   first `ShareFetch` of a member opens a share session, which remembers the
   member's partitions and belongs to the connection it was opened on. When
@@ -670,10 +676,12 @@ know how things stand, only the last one about a partition counts.
 
 | When | What is written | Does the consumer wait for the disk? |
 |---|---|---|
-| messages are handed out | that they are locked, and how many times each of them has been handed out | no |
+| messages are handed out | that they are locked, and how many times each of them has been handed out | yes, before it gets them |
 | a member says what became of its messages | that they are done, or free again | yes, before it gets its answer |
 | a lock runs out, or a member goes away | nothing | |
 
+- **Mostly it is one wait for both.** A member says what became of its
+  messages, and asks for more with the same request.
 - **What a consumer was told is done stays done.** The broker answers only
   when the disk has it, so not even a power cut brings the message back
   (unless the broker runs with `-fsync=false`). Members that finish messages
@@ -683,10 +691,8 @@ know how things stand, only the last one about a partition counts.
   back, by the same rules as when a consumer disconnects. That is why
   nothing has to be written when a lock ends.
 - **A message that was handed out before does not look like a new one.** Its
-  count goes on where it was. Only the very last counts can be missing, if
-  the broker is killed at that moment or if the power is cut soon after,
-  because nobody waits for the disk there. Such a message then comes with a
-  count that is too low.
+  count goes on where it was. That is why a member has to wait until the disk
+  knows that its messages are out.
 - **No message goes round for ever.** One that is out every time the broker
   goes down is given up on after the fifth time, like any other.
 - **If the journal cannot be written, share groups stop.** Consumers are told
@@ -808,15 +814,25 @@ Four things about this I only found out by trying it with real clients:
   number anew, and some messages are stored twice. With slow disks that happened in 3 of
   195 cuts. Since the old leader hangs up, it has not happened in 780 more.
 
-A fifth thing came out later, when clients of my own asked the brokers the same questions
-over and over while these broke down. A leader that is cut off, or whose program stands
-still for a moment, does not know right away that it is over. What it wants to store does
-not count, so that does no harm. But it also told clients old things: how far a group had
-got, and where a partition ended. A consumer that takes over from another one would then do
-some of the work again. So the leader makes sure that it still leads before it answers one
-of these two questions. It puts an empty change into its journal, and waits until most of
-the brokers have it. That takes 0.4 ms instead of 0.1, and a consumer only asks when it
-starts.
+A fifth thing came out later, when clients of my own worked with the brokers while these
+broke down. A leader that is cut off, or whose program stands still for a moment, does not
+know right away that it is over. What it wants to store does not count, so that does no
+harm. But two other things did:
+
+- **It told clients old things**: how far a group had got, and where a partition ended. A
+  consumer that takes over from another one would then do some of the work again. So the
+  leader makes sure that it still leads before it answers one of these two questions. It
+  puts an empty change into its journal, and waits until most of the brokers have it. That
+  takes 0.4 ms instead of 0.1, and a consumer only asks when it starts.
+- **It handed out messages of a share group**, and the next leader handed out the same ones.
+  So two consumers had a message, and both were told that it was the first time, for
+  example. Now a consumer gets its messages only when most of the brokers have it in their
+  journals that they are out. That never happens at an old leader.
+
+One thing stays as it is, here as in Kafka: when another broker begins to lead, all locks
+end. The new leader hands out the messages again, and the consumer that had them hears of
+that a moment later. It can be busy with them until then. But when it says that it is done,
+nobody listens to it any more.
 
 `compat/failover_librdkafka.py`, `failover_kafka_python.py` and `failover.mjs`
 check all of this with the three clients. Each starts three brokers of its own.
@@ -826,20 +842,21 @@ hang. This is how long the clients had to wait, in two runs of each:
 
 | | Producer | Consumer group | Share group |
 |---|---|---|---|
-| librdkafka 2.16.0: killed 12 times | 0.9 to 1.5 s | 3.1 to 4.5 s | 1.0 to 1.5 s |
-| cut off 8 times | 1.1 to 2.1 s | 3.2 to 5.6 s | 1.1 to 2.3 s |
-| does not hear the others, but they hear it, 6 times | 1.8 to 2.8 s | 3.1 to 5.2 s | 1.7 to 2.5 s |
-| its disk hangs, 10 times | 1.2 to 1.8 s | 2.8 to 5.5 s | 1.1 to 2.0 s |
-| kafka-python 3.0.13: killed 10 times | 1.0 to 1.4 s | 3.1 s | |
-| cut off 6 times | 1.1 to 1.8 s | 3.0 to 4.9 s | |
-| its disk hangs, 8 times | 1.2 to 1.6 s | 3.1 to 4.6 s | |
-| kafkajs 2.2.4: killed 10 times | 1.3 to 1.9 s | 2.0 to 3.8 s | |
-| cut off 6 times | 1.4 to 2.2 s | 1.9 to 2.9 s | |
-| its disk hangs, 8 times | 1.4 to 1.9 s | 2.9 to 3.8 s | |
+| librdkafka 2.16.0: killed 12 times | 0.9 to 1.6 s | 3.1 to 4.7 s | 1.0 to 1.8 s |
+| cut off 8 times | 1.2 to 2.2 s | 3.2 to 5.4 s | 1.2 to 2.5 s |
+| does not hear the others, but they hear it, 6 times | 1.8 to 2.7 s | 3.0 to 5.6 s | 1.8 to 3.1 s |
+| its disk hangs, 10 times | 1.1 to 2.2 s | 4.6 to 5.4 s | 1.1 to 2.3 s |
+| kafka-python 3.0.13: killed 10 times | 1.0 to 1.7 s | 3.1 s | |
+| cut off 6 times | 1.1 to 1.7 s | 3.0 to 3.1 s | |
+| its disk hangs, 8 times | 1.1 to 1.8 s | 3.0 to 3.1 s | |
+| kafkajs 2.2.4: killed 10 times | 1.2 to 2.2 s | 2.4 to 3.9 s | |
+| cut off 6 times | 1.3 to 2.0 s | 2.2 to 3.8 s | |
+| its disk hangs, 8 times | 1.3 to 2.2 s | 2.7 to 3.7 s | |
 
 Every message that a client was told is stored was there in the end, once and in
 order. The consumer groups read all of them, some more than once. No message
-that a share group had finished came again.
+that a share group had finished came again, and none was handed out twice with
+the same count.
 
 Consumer groups wait longest. The next leader does not know their members, and
 gives them 3 seconds to join again. Sometimes librdkafka also takes 2 seconds
@@ -1348,6 +1365,17 @@ confirm 500 writes a second at best, and 64 consumers finish 13,000 messages
 on it. The first row shows a limit of a different kind: without the wait, 64
 consumers get no more done than 8. The state of all share groups is behind a
 single lock, and they queue up for it.
+
+These numbers are from 25 Dec. A day later I changed something: a consumer gets
+a message only when it is written down that it has it (see "After a restart").
+The machine was slower on that day, so I measured both versions in turns. With
+up to 8 consumers there is no difference, and there is none with the disk that
+takes 2 ms, or with the real client below. With 64 consumers and a fast disk it
+is 14 % less. Mostly a consumer waits only once, for what it has said and for
+its next messages. But now and then the two end up in different rounds of the
+journal, and then it waits twice. There is one more price: if three brokers have
+nothing to do, and a message comes, a consumer that waits for it has it after
+0.9 ms. Before that it was 0.65 ms.
 
 **Share groups with a real client.** `compat/bench_share_librdkafka.py` lets
 one librdkafka share consumer work through 200,000 messages of 100 bytes, and
