@@ -70,27 +70,41 @@ func (g *killGame) startClients(stop chan struct{}) {
 // errNobodyThere is what ask returns if it could not even send the request.
 var errNobodyThere = errors.New("the broker cannot be reached")
 
-// ask sends one request to a broker, and returns what comes back.
-func (c *client) ask(i int, request []byte) (r *reader, err error) {
-	defer func() {
-		if err != nil {
-			c.failed[i] = time.Now()
-		}
-	}()
-	conn, err := net.DialTimeout("tcp", c.g.addresses[i], time.Second)
+// ask sends one request to a broker, on a connection of its own, and returns what comes
+// back.
+func (c *client) ask(i int, request []byte) (*reader, error) {
+	conn, err := c.connect(i)
 	if err != nil {
-		return nil, errNobodyThere
+		return nil, err
 	}
 	defer conn.Close()
+	return c.askOn(conn, i, request)
+}
+
+func (c *client) connect(i int) (net.Conn, error) {
+	conn, err := net.DialTimeout("tcp", c.g.addresses[i], time.Second)
+	if err != nil {
+		c.failed[i] = time.Now()
+		return nil, errNobodyThere
+	}
+	return conn, nil
+}
+
+// askOn does the same as ask, on a connection to broker i that is there already.
+func (c *client) askOn(conn net.Conn, i int, request []byte) (*reader, error) {
 	patience := c.patience
 	if patience == 0 {
 		patience = 50*time.Millisecond + rand.N(2*time.Second)
 	}
 	conn.SetDeadline(time.Now().Add(patience))
-	if err := writeFrame(conn, request); err != nil {
-		return nil, err
+	err := writeFrame(conn, request)
+	var response []byte
+	if err == nil {
+		response, err = readFrame(conn)
 	}
-	response, err := readFrame(conn)
+	if err != nil {
+		c.failed[i] = time.Now()
+	}
 	return &reader{buf: response}, err
 }
 
@@ -280,16 +294,21 @@ func (c *client) fetch(i int, partition int32, offset int64) (batches []storedBa
 	if r.err != nil || code != errorNone {
 		return nil, 0, fmt.Errorf("error %d (%v)", code, r.err)
 	}
+	batches, err = splitBatches(contents)
+	return batches, end, err
+}
+
+func splitBatches(contents []byte) (batches []storedBatch, err error) {
 	for len(contents) > 0 {
 		size := batchLengthCountsFrom + int(int32(binary.BigEndian.Uint32(contents[8:])))
 		info, err := checkBatch(contents[:size])
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		batches = append(batches, storedBatch{contents[:size], info.baseOffset})
 		contents = contents[size:]
 	}
-	return batches, end, nil
+	return batches, nil
 }
 
 // compareWithOthers remembers what somebody has read, and returns what is different
@@ -611,7 +630,7 @@ func (g *killGame) everyClientGoesOn(promise, while string) {
 	}
 	for i, c := range g.clients {
 		problem := ""
-		for c.done.Load() < before[i]+2 {
+		for c.done.Load() < before[i]+2 && !g.t.Failed() {
 			if time.Since(began) > 5*time.Second {
 				problem = fmt.Sprintf("%s could not go on for 5 seconds. What was wrong: %s", c.name, while)
 				break
@@ -730,15 +749,17 @@ func (g *killGame) checkMessage(partition int32, m sentMessage, found []storedBa
 		return b.offset == m.offset && bytes.Equal(b.batch[batchLengthCountsFrom:], m.batch[batchLengthCountsFrom:])
 	})
 	what := fmt.Sprintf("the message that was stored at offset %d of partition %d", m.offset, partition)
-	problem := func(isFine bool, what string) string {
-		if isFine {
-			return ""
-		}
-		return what
-	}
-	g.report.check("stored", m.began, m.told, problem(isThere && m.offset > last, what+" is not there, or it is in front of an older one"))
+	g.report.check("stored", m.began, m.told, unless(isThere && m.offset > last, what+" is not there, or it is in front of an older one"))
 	if m.times > 1 {
 		g.report.count("a message was sent more than once", 1)
-		g.report.check("once", m.began, m.told, problem(len(found) <= 1, fmt.Sprintf("%s is there %d times", what, len(found))))
+		g.report.check("once", m.began, m.told, unless(len(found) <= 1, fmt.Sprintf("%s is there %d times", what, len(found))))
 	}
+}
+
+// unless returns a problem, or nothing if all is well.
+func unless(isFine bool, problem string) string {
+	if isFine {
+		return ""
+	}
+	return problem
 }
