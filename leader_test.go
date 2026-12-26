@@ -828,10 +828,14 @@ func TestABrokerWithoutADiskStops(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the broker goes on")
 	}
-	if conn, err := net.DialTimeout("tcp", c.addresses[old-1], time.Second); err == nil {
-		conn.Close()
-		t.Errorf("the broker still takes connections")
-	}
+	// (Serve runs twice here. The port is closed when both of them are over.)
+	eventually(t, "the broker takes no connections any more", func() bool {
+		conn, err := net.DialTimeout("tcp", c.addresses[old-1], time.Second)
+		if err == nil {
+			conn.Close()
+		}
+		return err != nil
+	})
 	leader := c.waitForLeader(old)
 	if got := decodeMetadata(t, 6, c.ask(leader, metadataRequest(6, nil))); got.controller != leader {
 		t.Errorf("the next leader is broker %d, and it says that broker %d leads", leader, got.controller)
