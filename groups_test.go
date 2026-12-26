@@ -16,24 +16,50 @@ type testGroups struct {
 	*groupStore
 	t       *testing.T
 	clock   time.Time
-	journal *journal // it says whether the broker leads, and does nothing else
+	storage *storage
+	members int // how many have got an ID so far
 }
 
 func newTestGroups(t *testing.T) *testGroups {
-	tg := &testGroups{t: t, clock: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC), journal: newJournal(nil, &voteFile{})}
-	tg.journal.setLeading(1)
-	closing := make(chan struct{})
-	t.Cleanup(func() { close(closing) }) // ends the requests that are still waiting when the test is over
-	// Consumer groups do not look up topics, so the store is given none.
-	noTopics := func(string) (*topic, bool) { return nil, false }
-	tg.groupStore = newGroupStore(closing, noTopics, tg.journal.leads)
-	tg.groupStore.now = func() time.Time { return tg.clock }
-	members := 0
-	tg.groupStore.newMemberID = func(string) string {
-		members++
-		return fmt.Sprintf("member-%d", members)
-	}
+	tg := &testGroups{t: t, clock: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	tg.open(openTestStorage(t, t.TempDir(), false))
 	return tg
+}
+
+// open takes the groups from a storage.
+func (tg *testGroups) open(st *storage) {
+	closing := make(chan struct{})
+	tg.t.Cleanup(func() { close(closing) }) // ends the requests that are still waiting when the test is over
+	tg.storage, tg.groupStore = st, st.groups
+	tg.closing = closing
+	tg.now = func() time.Time { return tg.clock }
+	tg.newMemberID = func(string) string {
+		tg.members++
+		return fmt.Sprintf("member-%d", tg.members)
+	}
+	if err := tg.takeOver(tg.term); err != nil { // once more, now with the clock of the test
+		tg.t.Fatal(err)
+	}
+}
+
+// restart stops the broker and starts it again.
+func (tg *testGroups) restart() {
+	tg.t.Helper()
+	tg.open(restartedStorage(tg.t, tg.storage))
+}
+
+// leadsAgain lets the broker lead again, after another one has led.
+func (tg *testGroups) leadsAgain(term int64) {
+	tg.t.Helper()
+	if err := tg.takeOver(tg.term); err != nil {
+		tg.t.Fatal(err)
+	}
+	tg.journal.setLeading(term)
+}
+
+// tryCommit returns whether a member may commit offsets, as an error code.
+func (tg *testGroups) tryCommit(group, memberID string, generation int32) int16 {
+	return tg.mayCommit(group, memberID, generation)
 }
 
 // advance moves the clock forward and lets the store act on the new time.
@@ -656,6 +682,20 @@ func (tg *testGroups) getIDAndJoinLater() string {
 
 // ---- time ----
 
+// Whoever fetches its share is alive. That counts from then on, and not from the
+// moment when the leader sent the shares.
+func TestFetchingAShareCountsAsAHeartbeat(t *testing.T) {
+	tg := newTestGroups(t)
+	ids := tg.stableGroup(2)
+	tg.advance(8 * time.Second)
+	tg.syncAnswer(tg.syncLater(ids[1], 1))
+	tg.heartbeat("billing", ids[0], 1)
+	tg.advance(8 * time.Second)
+	tg.expectGroup(groupStable, 1, 2)
+	tg.advance(3 * time.Second) // 11 seconds after both of them were heard of last
+	tg.expectGroup(groupEmpty, 2, 0)
+}
+
 // A member that goes quiet for longer than its session timeout (10 seconds
 // here) is taken out, and the others rebalance.
 func TestAMemberWhoseHeartbeatsStopIsRemoved(t *testing.T) {
@@ -681,7 +721,7 @@ func TestACommitCountsAsAHeartbeat(t *testing.T) {
 	id := tg.stableGroup(1)[0]
 
 	tg.advance(6 * time.Second)
-	if code := tg.mayCommit("billing", id, 1); code != errorNone {
+	if code := tg.tryCommit("billing", id, 1); code != errorNone {
 		t.Fatalf("the commit got error code %d", code)
 	}
 	tg.advance(6 * time.Second)
@@ -828,10 +868,10 @@ func TestWhoMayCommitOffsets(t *testing.T) {
 
 	// A program that never joins can still store offsets under a group name.
 	// It sends generation -1 and no member ID.
-	if code := tg.mayCommit("reports", "", -1); code != errorNone {
+	if code := tg.tryCommit("reports", "", -1); code != errorNone {
 		t.Errorf("a commit without membership for an unused group got error code %d", code)
 	}
-	if code := tg.mayCommit("reports", "member-1", 3); code != errorIllegalGeneration {
+	if code := tg.tryCommit("reports", "member-1", 3); code != errorIllegalGeneration {
 		t.Errorf("a member's commit for a group that does not exist got error code %d, want %d", code, errorIllegalGeneration)
 	}
 
@@ -842,7 +882,7 @@ func TestWhoMayCommitOffsets(t *testing.T) {
 	tg.answerTo(first)
 
 	// The members have joined but do not have their shares yet.
-	if code := tg.mayCommit("billing", ids[0], 1); code != errorRebalanceInProgress {
+	if code := tg.tryCommit("billing", ids[0], 1); code != errorRebalanceInProgress {
 		t.Errorf("a commit before the shares are out got error code %d, want %d", code, errorRebalanceInProgress)
 	}
 	tg.syncEveryone(ids, 1)
@@ -859,7 +899,7 @@ func TestWhoMayCommitOffsets(t *testing.T) {
 		{"a program without membership, while members use the group", "", -1, errorUnknownMemberID},
 	}
 	for _, c := range cases {
-		if code := tg.mayCommit("billing", c.memberID, c.generation); code != c.want {
+		if code := tg.tryCommit("billing", c.memberID, c.generation); code != c.want {
 			t.Errorf("%s: got error code %d, want %d", c.what, code, c.want)
 		}
 	}
@@ -867,7 +907,7 @@ func TestWhoMayCommitOffsets(t *testing.T) {
 	// While a rebalance is gathering the members, a member may still commit
 	// what it has read so far. That is how it avoids reading it twice.
 	tg.getIDAndJoinLater()
-	if code := tg.mayCommit("billing", ids[1], 1); code != errorNone {
+	if code := tg.tryCommit("billing", ids[1], 1); code != errorNone {
 		t.Errorf("a commit while the group is joining got error code %d", code)
 	}
 }
@@ -892,12 +932,12 @@ func TestClosingTheServerEndsTheWaiting(t *testing.T) {
 // ---- several brokers ----
 
 // Only the leader looks after groups. A broker that does not lead any more says
-// so to everyone. When it leads again, it does not know the members from the
-// first time: they have been with another broker in between.
+// so to everyone. When it leads again, it goes by what the journal says by then.
+// Here nothing has happened in between, so the members can go on.
 func TestGroupsAreWithTheLeader(t *testing.T) {
 	tg := newTestGroups(t)
 	ids := tg.stableGroup(2)
-	tg.getID() // and somebody has only got an ID
+	newcomer := tg.getID() // somebody has only got an ID, and that is not in the journal
 
 	tg.journal.setLeading(0)
 	for what, code := range map[string]int16{
@@ -906,8 +946,8 @@ func TestGroupsAreWithTheLeader(t *testing.T) {
 		"SyncGroup":                 tg.syncAnswer(tg.syncLater(ids[1], 1)).errorCode,
 		"Heartbeat":                 tg.heartbeat("billing", ids[0], 1),
 		"LeaveGroup":                tg.leave("billing", ids[1]),
-		"a commit of a member":      tg.mayCommit("billing", ids[0], 1),
-		"a commit of a stranger":    tg.mayCommit("shipping", "", -1),
+		"a commit of a member":      tg.tryCommit("billing", ids[0], 1),
+		"a commit of a stranger":    tg.tryCommit("shipping", "", -1),
 	} {
 		if code != errorNotCoordinator {
 			t.Errorf("%s on a broker that does not lead: error code %d, want %d", what, code, errorNotCoordinator)
@@ -915,17 +955,16 @@ func TestGroupsAreWithTheLeader(t *testing.T) {
 	}
 	tg.advance(time.Hour)
 
-	tg.journal.setLeading(5)
-	tg.expectGroup(groupEmpty, 0, 0)
-	if code := tg.heartbeat("billing", ids[0], 1); code != errorUnknownMemberID {
-		t.Errorf("a member from the first time sends a heartbeat: error code %d, want %d", code, errorUnknownMemberID)
+	tg.leadsAgain(5)
+	tg.expectGroup(groupStable, 1, 2)
+	if code := tg.heartbeat("billing", ids[0], 1); code != errorNone {
+		t.Errorf("a member from the first time sends a heartbeat: error code %d", code)
 	}
-	if code := tg.mayCommit("billing", ids[0], 1); code != errorIllegalGeneration {
-		t.Errorf("a member from the first time commits: error code %d, want %d", code, errorIllegalGeneration)
+	if code := tg.tryCommit("billing", ids[1], 1); code != errorNone {
+		t.Errorf("a member from the first time commits: error code %d", code)
 	}
-	id := tg.getID()
-	if answer := tg.answerTo(tg.joinLater(joinRequestFor(id))); answer.errorCode != errorNone || answer.generation != 1 || len(answer.members) != 1 {
-		t.Errorf("the first new member got %+v, want generation 1 with nobody else in it", answer)
+	if answer := tg.answerTo(tg.joinLater(joinRequestFor(newcomer))); answer.errorCode != errorUnknownMemberID {
+		t.Errorf("the one that only had an ID joins: error code %d, want %d", answer.errorCode, errorUnknownMemberID)
 	}
 }
 

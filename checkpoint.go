@@ -39,6 +39,7 @@ import (
 //	...    the topics, and how long the file of each partition is (topics.go)
 //	...    the committed offsets (offsets.go)
 //	...    what the share groups have done (share_journal.go)
+//	...    who is in the consumer groups (groups_journal.go)
 
 const checkpointFileName = "~checkpoint"
 
@@ -68,6 +69,7 @@ func (st *storage) noteEverything(number, term int64) entry {
 	st.topics.writeTo(&fields)
 	st.offsets.writeTo(&fields)
 	st.shares.writeTo(&fields)
+	st.groups.writeTo(&fields)
 	return entry{number: number, term: term, change: fields.buf}
 }
 
@@ -96,6 +98,7 @@ func (st *storage) loadCheckpoint() (last entry, err error) {
 	}
 	st.offsets.readFrom(fields)
 	st.shares.readFrom(fields)
+	st.groups.readFrom(fields)
 	if fields.err != nil {
 		return entry{}, fmt.Errorf("%s: %w", path, fields.err)
 	}

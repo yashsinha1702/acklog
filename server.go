@@ -27,15 +27,15 @@ type Server struct {
 	// and from then on uses the addresses in that list.
 	addresses []brokerAddress
 
-	// What is stored on the disk, and four short names for what is in it.
+	// What is stored on the disk, and five short names for what is in it.
 	storage     *storage
 	topics      *topicStore
 	offsets     *offsetStore
 	shares      *shareStore
+	groups      *groupStore
 	producerIDs *producerIDs
 
-	groups  *groupStore // which consumers are in each group; this is only in memory
-	cluster *cluster    // the brokers that keep the same journal
+	cluster *cluster // the brokers that keep the same journal
 
 	// A consumer that has read everything waits for more. Producers announce
 	// new messages here, and the waiting consumers look again.
@@ -68,6 +68,7 @@ func newServer(st *storage, all *cluster) *Server {
 		l.receive = st.journal.receive
 	}
 	closing := make(chan struct{})
+	st.groups.closing = closing
 	return &Server{
 		addresses:     all.addresses,
 		storage:       st,
@@ -75,7 +76,7 @@ func newServer(st *storage, all *cluster) *Server {
 		offsets:       st.offsets,
 		shares:        st.shares,
 		producerIDs:   st.producerIDs,
-		groups:        newGroupStore(closing, st.topics.get, st.journal.leads),
+		groups:        st.groups,
 		cluster:       all,
 		newMessages:   newSignal(),
 		maxFetchWait:  time.Minute,

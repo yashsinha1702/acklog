@@ -141,9 +141,9 @@ func mustCreate(t testing.TB, store *topicStore, name string, partitions int) {
 }
 
 // contentsOf describes everything that is stored, as text: every topic with
-// its messages, every committed offset, what the share groups have done and
-// the count of producer IDs. Two storages with the same text have the same
-// contents.
+// its messages, every committed offset, what the share groups have done, who is
+// in every consumer group, and the count of producer IDs. Two storages with the
+// same text have the same contents.
 func contentsOf(t testing.TB, st *storage) string {
 	t.Helper()
 	var lines []string
@@ -170,6 +170,9 @@ func contentsOf(t testing.TB, st *storage) string {
 	}
 	for key, state := range st.shares.stored {
 		say("share group %q: topic %s partition %d: %x", key.group, topicID(key.topic), key.index, state)
+	}
+	for name, state := range st.groups.stored {
+		say("who is in group %q: %x", name, state)
 	}
 	say("producer IDs: %d", st.producerIDs.reserved)
 	slices.Sort(lines) // the maps come in any order
@@ -199,16 +202,33 @@ func fillStorage(t testing.TB, st *storage) {
 	} else if _, err := change.wait(); err != nil {
 		t.Fatalf("acknowledging: %v", err)
 	}
+	if err := storeGroup(st, "billing", 1, "ana", "bo"); err != nil {
+		t.Fatalf("storing who is in a group: %v", err)
+	}
 	if _, err := st.producerIDs.take(); err != nil {
 		t.Fatalf("taking a producer ID: %v", err)
 	}
+}
+
+// storeGroup puts into the journal who is in a group.
+func storeGroup(st *storage, name string, generation int32, members ...string) error {
+	g := newGroup(name)
+	g.generation, g.protocolType, g.protocol, g.leader = generation, "consumer", "range", members[0]
+	for _, id := range members {
+		m := g.add(id)
+		m.sessionTimeout, m.rebalanceTimeout = 10*time.Second, 30*time.Second
+		m.protocols = []memberProtocol{{"range", []byte(id + " wants orders")}}
+		m.assignment = []byte("the share of " + id)
+	}
+	_, err := st.journal.add(groupChange(g)).wait()
+	return err
 }
 
 // ---- the files, byte by byte ----
 
 // A later version of the broker has to read what this one writes. So the bytes
 // of a change may not change. (The one of share groups is in
-// share_journal_test.go.)
+// share_journal_test.go, and the one of consumer groups in groups_journal_test.go.)
 func TestTheBytesOfEveryKindOfChange(t *testing.T) {
 	st := openTestStorage(t, t.TempDir(), false)
 	mustCreate(t, st.topics, "hi", 3)
@@ -266,7 +286,12 @@ func TestTheBytesOfACheckpoint(t *testing.T) {
 	if _, err := st.producerIDs.take(); err != nil {
 		t.Fatal(err)
 	}
-	checkpointNow(t, st) // this adds a change of its own, number 7
+	g := newGroup("g")
+	g.generation = 9
+	if _, err := st.journal.add(groupChange(g)).wait(); err != nil {
+		t.Fatal(err)
+	}
+	checkpointNow(t, st) // this adds a change of its own, number 8
 
 	id := hi.id[:]
 	fields := slices.Concat([]byte{
@@ -289,8 +314,14 @@ func TestTheBytesOfACheckpoint(t *testing.T) {
 		0, 0, 0, 0, 0, 0, 0, 0, // it starts at offset 0
 		0, 0, 0, 1, // one run
 		1, 0, 1, 0, 0, 0, 1, // locked, handed out once, one message
+		0, 0, 0, 1, // one consumer group
+		0, 1, 'g',
+		0, 0, 0, 14, // 14 bytes about it:
+		0, 0, 0, 9, // it is in generation 9
+		0, 0, 0, 0, 0, 0, // it is used for nothing, has no protocol and no leader
+		0, 0, 0, 0, // and nobody is in it
 	})
-	want := bytesOf([]entry{{number: 7, term: 1, change: fields}})
+	want := bytesOf([]entry{{number: 8, term: 1, change: fields}})
 	got, err := os.ReadFile(filepath.Join(st.dir, "~checkpoint"))
 	if err != nil {
 		t.Fatal(err)
@@ -361,17 +392,19 @@ func TestNobodyKeepsAPieceOfAChange(t *testing.T) {
 			message[i] = '?'
 		}
 	}
-	if len(kinds) != int(changeProducerIDs) {
-		t.Errorf("there are %d kinds of changes in this test, want all %d", len(kinds), changeProducerIDs)
+	if len(kinds) != int(changeGroup) {
+		t.Errorf("there are %d kinds of changes in this test, want all %d", len(kinds), changeGroup)
 	}
 	expectTheSame("the changes")
 
 	var checkpoint writer
 	st.offsets.writeTo(&checkpoint)
 	st.shares.writeTo(&checkpoint)
+	st.groups.writeTo(&checkpoint)
 	fields := &reader{buf: checkpoint.buf}
 	other.offsets.readFrom(fields)
 	other.shares.readFrom(fields)
+	other.groups.readFrom(fields)
 	if fields.err != nil || len(fields.buf) > 0 {
 		t.Fatalf("reading the checkpoint: error %v, and %d bytes are left", fields.err, len(fields.buf))
 	}
@@ -532,6 +565,41 @@ func TestTheBrokerDoesNotStartWithADamagedCheckpoint(t *testing.T) {
 	}
 }
 
+// A broker that follows another one does not need what is stored about the groups, until it
+// leads one day. That would be a bad moment to find out that it cannot read it. So it looks
+// at that right away.
+func TestAFollowerDoesNotStartWithAGroupThatItCannotRead(t *testing.T) {
+	for what, damage := range map[string]func(st *storage){
+		"nothing":             func(*storage) {},
+		`share group "jobs"`:  func(st *storage) { st.shares.stored[sharedPartitionKey{group: "jobs"}] = []byte{1, 2, 3} },
+		`the group "billing"`: func(st *storage) { st.groups.stored["billing"] = []byte{1, 2, 3} },
+	} {
+		oneOfThree, err := newCluster(1, []string{"a:1", "b:2", "c:3"}, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := openStorage(t.TempDir(), false, oneOfThree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		damage(st)
+		if err := st.storeCheckpoint(st.noteEverything(0, 0)); err != nil {
+			t.Fatal(err)
+		}
+		st.close()
+
+		switch again, err := openStorage(st.dir, false, oneOfThree); {
+		case err == nil:
+			again.close()
+			if what != "nothing" {
+				t.Errorf("%s cannot be read, and the broker starts", what)
+			}
+		case !strings.Contains(err.Error(), what):
+			t.Errorf("%s cannot be read, and the broker says: %v", what, err)
+		}
+	}
+}
+
 // What a broker leaves behind that is killed while it writes a checkpoint is
 // not a checkpoint.
 func TestAnUnfinishedCheckpointIsNotUsed(t *testing.T) {
@@ -620,7 +688,7 @@ func TestTheBrokerDoesNotStartWithAChangeItCannotRead(t *testing.T) {
 		if again, err := openStorage(st.dir, false, alone()); err == nil {
 			again.close()
 			t.Errorf("the broker started with a change %s", what)
-		} else if !strings.Contains(err.Error(), journal) && !strings.Contains(err.Error(), "share group \"jobs\"") {
+		} else if text := err.Error(); !strings.Contains(text, journal) && !strings.Contains(text, `share group "jobs"`) && !strings.Contains(text, `the group "billing"`) {
 			t.Errorf("a change %s: the error %q does not say where it is", what, err)
 		}
 	}
@@ -1046,6 +1114,12 @@ func (g *crashGame) doSomething() {
 			}
 		}
 
+	case dice < 98:
+		g.totals["rebalance"]++
+		if err := storeGroup(st, "billing", int32(g.totals["rebalance"]), fmt.Sprint("member ", g.random.Intn(3)), "another member"); err != nil {
+			t.Errorf("storing who is in a group: %v", err)
+		}
+
 	default:
 		g.totals["producer ID"]++
 		if _, err := st.producerIDs.take(); err != nil {
@@ -1200,7 +1274,7 @@ func (g *crashGame) damagePartitions(dir string) {
 // the checkpoint in a data folder speaks for it.
 func sizesInCheckpoint(dir string) (map[string]int64, error) {
 	st := &storage{dir: dir}
-	st.topics, st.offsets, st.shares, st.producerIDs = newTopicStore(dir, nil), newOffsetStore(nil), newShareStore(nil), &producerIDs{}
+	st.topics, st.offsets, st.shares, st.groups, st.producerIDs = newTopicStore(dir, nil), newOffsetStore(nil), newShareStore(nil), newGroupStore(nil, nil), &producerIDs{}
 	if _, err := st.loadCheckpoint(); err != nil {
 		return nil, err
 	}

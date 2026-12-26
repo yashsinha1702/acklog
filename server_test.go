@@ -306,7 +306,8 @@ func FuzzHandleRequest(f *testing.F) {
 		// A request to join a group can be held back until the group's other
 		// members have joined too. Here nobody else is going to, so every
 		// request gets groups of its own, where there is nobody to wait for.
-		server.groups = newGroupStore(server.closing, server.topics.get, server.storage.journal.leads)
+		clear(server.groups.groups)
+		clear(server.groups.shareGroups)
 
 		// And every request finds the same share session: one that has just
 		// been opened, with 5 messages handed out.

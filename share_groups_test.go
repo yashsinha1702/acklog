@@ -540,10 +540,10 @@ func TestAGroupIsAShareGroupOrAConsumerGroup(t *testing.T) {
 	// A program that only stores offsets under a group's name, without
 	// joining, is turned away from a share group too. (A generation of -1 is
 	// how such a program is told apart.)
-	if errorCode := sg.mayCommit("workers", "", -1); errorCode != errorGroupIDNotFound {
+	if errorCode := sg.tryCommit("workers", "", -1); errorCode != errorGroupIDNotFound {
 		t.Errorf("storing offsets under the name of a share group gave error code %d, want %d", errorCode, errorGroupIDNotFound)
 	}
-	if errorCode := sg.mayCommit("nobody-uses-this-name", "", -1); errorCode != errorNone {
+	if errorCode := sg.tryCommit("nobody-uses-this-name", "", -1); errorCode != errorNone {
 		t.Errorf("storing offsets under an unused name gave error code %d, want none", errorCode)
 	}
 
@@ -586,7 +586,7 @@ func TestShareGroupsAreWithTheLeader(t *testing.T) {
 	expectRefusal(t, "a new member", sg.joinShare("bo", "orders"), errorNotCoordinator)
 	expectRefusal(t, "a member that leaves", sg.leaveShare("ana"), errorNotCoordinator)
 
-	sg.journal.setLeading(5)
+	sg.leadsAgain(5)
 	expectRefusal(t, "a member from the first time", sg.beat("ana", 1), errorUnknownMemberID)
 	if members := sg.members(); members != 0 {
 		t.Errorf("the broker leads again, and the group has %d members, want none", members)

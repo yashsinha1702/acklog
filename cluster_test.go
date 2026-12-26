@@ -974,6 +974,44 @@ func TestAConsumerThatWaitsAtAnOldLeader(t *testing.T) {
 	}
 }
 
+// ---- consumer groups ----
+
+// The members of a consumer group go on with the next leader. They are still in the group,
+// and each of them has the partitions that it had. A newcomer has to wait for them.
+func TestAConsumerGroupAndTheNextLeader(t *testing.T) {
+	captureLog(t)
+	c, first := startedCluster(t, 3)
+	member := decodeJoinGroup(t, c.ask(first, joinGroupRequest(3, ""))).memberID
+	share, code := decodeSyncGroup(t, c.ask(first, syncGroupRequest(2, 1, member, memberAssignment{member, []byte("everything")})))
+	if code != errorNone || string(share) != "everything" {
+		t.Fatalf("the member has got %q (error code %d)", share, code)
+	}
+
+	c.cutOff(first)
+	second := c.waitForLeader(first)
+	if code := decodeErrorCode(t, c.ask(second, heartbeatRequest(2, 1, member))); code != errorNone {
+		t.Errorf("the next leader does not know the member: error code %d", code)
+	}
+	if share, code := decodeSyncGroup(t, c.ask(second, syncGroupRequest(2, 1, member))); code != errorNone || string(share) != "everything" {
+		t.Errorf("with the next leader the member has %q (error code %d)", share, code)
+	}
+
+	newcomer := make(chan joinAnswer, 1)
+	go func() { newcomer <- decodeJoinGroup(t, c.ask(second, joinGroupRequest(3, ""))) }()
+	eventually(t, "the member hears that somebody else wants to join", func() bool {
+		return decodeErrorCode(t, c.ask(second, heartbeatRequest(2, 1, member))) == errorRebalanceInProgress
+	})
+	if len(newcomer) > 0 {
+		t.Errorf("the newcomer did not have to wait")
+	}
+	if answer := decodeJoinGroup(t, c.ask(second, joinGroupRequest(3, member))); answer.generation != 2 || answer.leader != member || len(answer.members) != 2 {
+		t.Errorf("the member joins again and hears %+v", answer)
+	}
+	if answer := <-newcomer; answer.generation != 2 || answer.leader != member {
+		t.Errorf("the newcomer hears %+v", answer)
+	}
+}
+
 // ---- checkpoints ----
 
 // Every broker makes its own checkpoints. A broker that was away for a little

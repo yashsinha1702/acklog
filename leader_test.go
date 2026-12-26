@@ -638,11 +638,28 @@ func TestAnOldLeaderTellsNothingOld(t *testing.T) {
 }
 
 // A broker leads, then somebody else does for a moment, and then it does again. Then it
-// may not store anything that comes from what it remembers from the first time, like
-// which messages somebody has.
+// may not store anything that comes from what it remembers from the first time: who is in
+// a group, and which messages somebody has.
 func TestWhatALeaderRemembersFromAnotherTerm(t *testing.T) {
 	captureLog(t)
 	server, orders := serverWithOrders(t, 1, 1, 1)
+	do := func(request []byte) []byte {
+		t.Helper()
+		response, err := server.handleRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	share := func(memberID string, generation int32) int16 {
+		t.Helper()
+		_, code := decodeSyncGroup(t, do(syncGroupRequest(2, generation, memberID, memberAssignment{memberID, []byte("everything")})))
+		return code
+	}
+	member := decodeJoinGroup(t, do(joinGroupRequest(3, ""))).memberID // of the group "billing"
+	if code := share(member, 1); code != errorNone {
+		t.Fatalf("the member did not get its partitions: error %d", code)
+	}
 	ask := func(consumer string, epoch int32) testShareFetch {
 		f := shareFetchFor("jobs", consumer, epoch, of(orders, 0))
 		f.maxRecords = 1
@@ -650,6 +667,7 @@ func TestWhatALeaderRemembersFromAnotherTerm(t *testing.T) {
 	}
 	expectLocked(t, shareFetch(t, server, 1, ask("ana", 0)), orders, 0, lockedRange{first: 0, last: 0, deliveries: 1})
 
+	server.groups.term--
 	server.shares.term--
 	if code := shareAcknowledge(t, server, "jobs", "ana", 1, of(orders, 0, one(0, 0, ackAccept))).errorOf(t, orders, 0); code != errorNotLeader {
 		t.Errorf("Ana is done with her message: error %d, want %d", code, errorNotLeader)
@@ -657,9 +675,17 @@ func TestWhatALeaderRemembersFromAnotherTerm(t *testing.T) {
 	if p := shareFetch(t, server, 2, ask("bo", 0)).partition(orders, 0); p == nil || p.errorCode != errorNotLeader || len(p.ranges) > 0 {
 		t.Errorf("Bo wants a message, and gets %+v, want error %d", p, errorNotLeader)
 	}
+	do(joinGroupRequest(3, member)) // it is the leader of its group, so everything is shared out anew
+	if code := share(member, 2); code != errorNotCoordinator {
+		t.Errorf("the partitions are shared out: error %d, want %d", code, errorNotCoordinator)
+	}
+	do(leaveGroupRequest(2, member)) // now nobody is in the group
 
 	// Nothing of that is stored.
 	server = restarted(t, server)
+	if code := decodeErrorCode(t, do(heartbeatRequest(2, 1, member))); code != errorNone {
+		t.Errorf("the member is not in the group any more: error %d", code)
+	}
 	orders, _ = server.topics.get("orders")
 	everything := shareFetchFor("jobs", "ana", 0, of(orders, 0))
 	expectLocked(t, shareFetch(t, server, 1, everything), orders, 0, lockedRange{first: 0, last: 0, deliveries: 2}, lockedRange{first: 1, last: 2, deliveries: 1})

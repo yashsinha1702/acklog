@@ -6,12 +6,12 @@ import (
 )
 
 // storage is everything that the broker keeps on its disk: the topics with
-// their messages, the committed offsets, what share groups have done, and the
-// count of producer IDs. It is all kept in memory too, except for the
-// messages.
+// their messages, the committed offsets, what share groups have done, who is in
+// a consumer group, and the count of producer IDs. It is all kept in memory too,
+// except for the messages.
 //
-// Reading is simple: whoever wants to know something asks topics, offsets or
-// shares. Changing something goes through the journal (journal.go), which
+// Reading is simple: whoever wants to know something asks topics, offsets,
+// shares or groups. Changing something goes through the journal (journal.go), which
 // calls carryOut when the disk has the change.
 type storage struct {
 	dir     string
@@ -20,6 +20,7 @@ type storage struct {
 	topics      *topicStore
 	offsets     *offsetStore // how far each consumer group has read
 	shares      *shareStore  // which messages each share group has handed out
+	groups      *groupStore  // who is in each group, and who has which partitions
 	producerIDs *producerIDs // the IDs for producers that number their batches
 }
 
@@ -31,6 +32,7 @@ const (
 	changeOffsets     int8 = 3 // a consumer group commits offsets (offsets.go)
 	changeShare       int8 = 4 // a share group did something with the messages of a partition (share_journal.go)
 	changeProducerIDs int8 = 5 // more producer IDs are reserved (producer_ids.go)
+	changeGroup       int8 = 6 // a consumer group has shared out its partitions, or nobody is in it any more (groups_journal.go)
 )
 
 // openStorage opens the data folder, and brings everything back to where it
@@ -51,12 +53,14 @@ func openStorage(dir string, syncWrites bool, all *cluster) (*storage, error) {
 	}
 	j := newJournal(files, newVoteFile(dir, all.id, all.size()))
 	j.send, j.tickTime, j.maxChange = all.send, all.tickTime, all.maxBatch()+maxOtherFields
+	topics := newTopicStore(dir, j)
 	st := &storage{
 		dir:         dir,
 		journal:     j,
-		topics:      newTopicStore(dir, j),
+		topics:      topics,
 		offsets:     newOffsetStore(j),
 		shares:      newShareStore(j),
+		groups:      newGroupStore(j, topics.get),
 		producerIDs: &producerIDs{journal: j},
 	}
 	j.carryOut = st.carryOut
@@ -94,6 +98,9 @@ func (st *storage) load(others []int32) error {
 	}
 	if _, err := st.shares.readStored(st.topics); err != nil {
 		return err // this is only to see whether it works
+	}
+	if _, err := st.groups.readStored(); err != nil {
+		return err // and so is this
 	}
 	if err := st.topics.cutOff(); err != nil {
 		return err
@@ -154,6 +161,8 @@ func (st *storage) carryOut(change []byte) (outcome, error) {
 		st.offsets.carryOut(fields)
 	case changeShare:
 		st.shares.carryOut(fields)
+	case changeGroup:
+		st.groups.carryOut(fields)
 	case changeProducerIDs:
 		result = st.producerIDs.carryOut()
 	default:
@@ -168,7 +177,10 @@ func (st *storage) carryOut(change []byte) (outcome, error) {
 // takeOver is called when this broker begins to lead. Until then another one
 // has talked to the clients, and all that this one has is what the journal says.
 func (st *storage) takeOver(term int64) error {
-	return st.shares.takeOver(term, st.topics)
+	if err := st.shares.takeOver(term, st.topics); err != nil {
+		return err
+	}
+	return st.groups.takeOver(term)
 }
 
 // close finishes what is still to be stored, and closes the files.

@@ -376,6 +376,7 @@ func (st *storage) switchTo(checkpoint entry, c *incomingCopy) (used bool, err e
 	readTopicNotes(fields)
 	st.offsets.readFrom(fields)
 	st.shares.readFrom(fields)
+	st.groups.readFrom(fields)
 	if fields.err != nil {
 		return false, j.fail(fields.err)
 	}

@@ -29,14 +29,14 @@ import (
 //     refused, and the consumer joins again. This is what stops two consumers
 //     from both believing a partition is theirs.
 //
-// This is Kafka's "classic" group protocol. The list of members is kept in
-// memory only. After a restart the consumers find that the broker has
-// forgotten them, and they join again. What they had read is not forgotten:
-// committed offsets are stored on disk, see offsets.go.
+// This is Kafka's "classic" group protocol. Who is in a group and who has which
+// partitions is also in the journal (groups_journal.go), and so is how far the
+// group has read (offsets.go). So after a restart the members go on where they
+// were.
 //
 // With several brokers, the one that leads looks after all groups. When
-// another one begins to lead, that is like a restart: it knows nobody, and the
-// consumers join again there.
+// another one begins to lead, that is like a restart: it knows from the journal
+// who the members are, and they go on there.
 
 // A group is in one of four states. The names in brackets are Kafka's.
 type groupState int
@@ -54,11 +54,9 @@ const maxSessionTimeout = 30 * time.Minute
 // groupStore keeps the groups: the consumer groups, which this file is about,
 // and the share groups (see share_groups.go).
 type groupStore struct {
+	journal *journal
 	closing <-chan struct{}  // closed when the server stops, to end any waiting
 	now     func() time.Time // the clock; tests replace it
-
-	// leads tells in which term this broker leads, see journal.leads.
-	leads func() (term int64, changed <-chan struct{})
 
 	// How long a group that was empty waits for more consumers before its
 	// first rebalance is decided. See startRebalance.
@@ -74,12 +72,17 @@ type groupStore struct {
 	// One mutex guards every group. What happens under it is quick: all the
 	// waiting is done with the mutex released.
 	mu          sync.Mutex
-	term        int64 // the term that the groups below are from, see isInCharge
+	term        int64 // the term that the groups are from, see journal.addIn
 	groups      map[string]*group
 	shareGroups map[string]*shareGroup // only the share groups that have members
+
+	// What the journal says about every consumer group. Only the journal's
+	// goroutine uses this.
+	stored map[string][]byte
 }
 
 type group struct {
+	name       string
 	state      groupState
 	generation int32
 	members    map[string]*member
@@ -88,6 +91,7 @@ type group struct {
 	protocolType string // what the members use the group for; consumers say "consumer"
 	protocol     string // the way of sharing out partitions that the members have in common
 	leader       string // the member that shares out the partitions
+	sharedOut    bool   // it has done so for this generation, but the journal may not have it yet
 
 	// Member IDs that the broker has handed out and that have not been used
 	// to join yet, each with the time until which it is kept.
@@ -134,16 +138,20 @@ type memberProtocol struct {
 	metadata []byte
 }
 
-func newGroupStore(closing <-chan struct{}, findTopic func(name string) (*topic, bool), leads func() (int64, <-chan struct{})) *groupStore {
+func newGroupStore(j *journal, findTopic func(name string) (*topic, bool)) *groupStore {
 	return &groupStore{
-		closing:     closing,
+		journal:     j,
 		now:         time.Now,
-		leads:       leads,
 		newMemberID: randomMemberID,
 		findTopic:   findTopic,
 		groups:      make(map[string]*group),
 		shareGroups: make(map[string]*shareGroup),
+		stored:      make(map[string][]byte),
 	}
+}
+
+func newGroup(name string) *group {
+	return &group{name: name, members: make(map[string]*member), promised: make(map[string]time.Time), changed: newSignal()}
 }
 
 // randomMemberID makes a member ID the way Kafka does: the client's own name,
@@ -159,19 +167,8 @@ func randomMemberID(clientID string) string {
 
 // isInCharge says whether this broker looks after the groups now, which is what
 // the leader does. The channel is closed as soon as it does not any more.
-//
-// If this broker has led before, others may have looked after the groups in
-// the meantime. What it still knows from back then is out of date, and is
-// forgotten.
-//
-// The caller holds the mutex.
 func (s *groupStore) isInCharge() (inCharge bool, over <-chan struct{}) {
-	term, over := s.leads()
-	if term != s.term {
-		s.term = term
-		s.groups = make(map[string]*group)
-		s.shareGroups = make(map[string]*shareGroup)
-	}
+	term, over := s.journal.leads()
 	return term != 0, over
 }
 
@@ -253,11 +250,11 @@ func (s *groupStore) join(req joinRequest) (joinAnswer, error) {
 	if g == nil {
 		if req.memberID != "" {
 			// The consumer thinks it is a member of a group we do not have.
-			// The broker was probably restarted. The error makes the consumer
-			// forget its ID and join from scratch.
+			// Maybe it was just joining when the broker was restarted. The
+			// error makes the consumer forget its ID and join from scratch.
 			return refuse(errorUnknownMemberID)
 		}
-		g = &group{members: make(map[string]*member), promised: make(map[string]time.Time), changed: newSignal()}
+		g = newGroup(req.group)
 		s.groups[req.group] = g
 	}
 	if !g.canTake(req) {
@@ -514,8 +511,10 @@ func (s *groupStore) finishJoining(g *group) {
 	}
 
 	g.generation++
+	g.sharedOut = false
 	if len(g.members) == 0 {
 		g.state = groupEmpty
+		s.journal.addIn(s.term, groupChange(g)) // nobody has to wait for that
 		g.changed.announce()
 		return
 	}
@@ -575,7 +574,8 @@ type memberAssignment struct {
 }
 
 // sync handles a SyncGroup request: the member asks for its share. The leader
-// brings everyone's shares with it. The others wait until the leader has.
+// brings everyone's shares with it. The others wait until the leader has, and
+// until the journal has the shares.
 func (s *groupStore) sync(groupName, memberID string, generation int32, assignments []memberAssignment) ([]byte, int16, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -589,22 +589,15 @@ func (s *groupStore) sync(groupName, memberID string, generation int32, assignme
 		return nil, errorRebalanceInProgress, nil
 	}
 	m.synced = true
-
-	if g.state == groupSyncing && memberID == g.leader {
-		for _, a := range assignments {
-			if other := g.members[a.memberID]; other != nil {
-				other.assignment = a.assignment
-			}
-		}
-		g.state = groupStable
-		for _, other := range g.members {
-			other.heartbeatDue = s.now().Add(other.sessionTimeout)
-		}
-		g.changed.announce() // the members that are waiting can have their shares now
-	}
-
+	m.heartbeatDue = s.now().Add(m.sessionTimeout) // this shows that the member is alive, like a heartbeat
 	m.waiting++
 	defer func() { m.waiting-- }()
+
+	if g.state == groupSyncing && memberID == g.leader && !g.sharedOut {
+		if err := s.shareOut(g, assignments); err != nil {
+			return nil, notStored(err, errorNotCoordinator), nil
+		}
+	}
 	for {
 		changed := g.changed.wait()
 		switch {
@@ -759,7 +752,7 @@ func (s *groupStore) tick() {
 	defer s.mu.Unlock()
 
 	if inCharge, _ := s.isInCharge(); !inCharge {
-		return // and there are no groups
+		return // the groups are another broker's business now
 	}
 	now := s.now()
 	for _, g := range s.groups {

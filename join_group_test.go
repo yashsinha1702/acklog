@@ -302,16 +302,15 @@ func TestAQuietMemberIsRemovedOverTCP(t *testing.T) {
 	}
 }
 
-// The list of members is kept in memory, the committed offsets on disk. After
-// a restart the consumers have to join again, and they carry on from where
-// they had committed.
-func TestARestartForgetsTheMembersAndKeepsTheOffsets(t *testing.T) {
+// After a restart the consumers go on as if nothing had happened: they are still
+// members, they have their shares, and what they have committed is there.
+func TestAfterARestartTheMembersGoOn(t *testing.T) {
 	dataDir := t.TempDir()
 	server := startServerIn(t, dataDir)
 	server.topics.create("orders", 1, false)
 	conn := connect(t, server.Addr())
 	joined := becomeMember(t, conn)
-	send(t, conn, syncGroupRequest(2, 1, joined.memberID))
+	send(t, conn, syncGroupRequest(2, 1, joined.memberID, memberAssignment{joined.memberID, []byte("everything")}))
 	receive(t, conn)
 	send(t, conn, offsetCommitRequest(4, "billing", 1, joined.memberID, "orders", 0, 7, ""))
 	if code := decodeOffsetCommit(t, receive(t, conn)); code != errorNone {
@@ -321,11 +320,12 @@ func TestARestartForgetsTheMembersAndKeepsTheOffsets(t *testing.T) {
 
 	conn = connect(t, startServerIn(t, dataDir).Addr())
 	send(t, conn, heartbeatRequest(2, 1, joined.memberID))
-	if code := decodeErrorCode(t, receive(t, conn)); code != errorUnknownMemberID {
-		t.Errorf("a heartbeat after the restart got error code %d, want %d", code, errorUnknownMemberID)
+	if code := decodeErrorCode(t, receive(t, conn)); code != errorNone {
+		t.Errorf("a heartbeat after the restart got error code %d", code)
 	}
-	if answer := decodeJoinGroup(t, sendJoin(t, conn, joined.memberID)); answer.errorCode != errorUnknownMemberID {
-		t.Errorf("joining with the old member ID got error code %d, want %d", answer.errorCode, errorUnknownMemberID)
+	send(t, conn, syncGroupRequest(2, 1, joined.memberID))
+	if share, code := decodeSyncGroup(t, receive(t, conn)); code != errorNone || string(share) != "everything" {
+		t.Errorf("after the restart the member's share is %q (error code %d)", share, code)
 	}
 	send(t, conn, offsetFetchRequest(4, "billing", "orders", 0))
 	if offsets := decodeOffsetFetch(t, receive(t, conn)); len(offsets) != 1 || offsets[0].offset != 7 {
