@@ -2,7 +2,7 @@ package main
 
 // This is the list for TestBrokenBrokers: what can be wrong with a broker, what comes of
 // it, and which promises to the clients it breaks (they are in report_test.go). I worked out
-// the promises by thinking about it, and not from what the test says. For three mistakes the
+// the promises by thinking about it, and not from what the test says. For four mistakes the
 // report then named a promise that was not in the list, and it was right: I had overlooked
 // something. A comment says so there.
 //
@@ -211,13 +211,13 @@ var mistakes = []mistake{
 	{
 		what:   "a broker that does not lead asks its journal whether it does",
 		harm:   "If its disk hangs, the answer never comes, and somebody is waiting for it.",
-		breaks: []string{"hangs up"},
+		breaks: []string{"hangs up", "without one"},
 		lines:  []wrongLine{{"leader.go", `if !s.leads() || len(s.cluster.links) == 0 {`, `if len(s.cluster.links) == 0 {`}},
 	},
 	{
 		what:   "a broker that finds no leader never hangs up",
 		harm:   "Its clients wait with it, and do not ask another broker.",
-		breaks: []string{"hangs up"},
+		breaks: []string{"hangs up", "without one"},
 		lines: []wrongLine{
 			{"leader.go", `timeIsUp := time.After(s.maxLeaderWait)`, `timeIsUp := time.After(time.Hour)`},
 			{"leader.go", `if s.storage.journal.hasJustLed(s.maxLeaderWait) {`, `if false && s.storage.journal.hasJustLed(s.maxLeaderWait) {`},
@@ -434,8 +434,10 @@ var mistakes = []mistake{
 		lines:  []wrongLine{{"groups_journal.go", `s.groups = groups`, `if len(s.groups) == 0 { s.groups = groups }`}},
 	},
 	{
-		what:  "a member that fetches its partitions is not taken for alive",
-		harm:  "If others are slow, it can be out for no reason. That only takes time.",
-		lines: []wrongLine{{"groups.go", `m.heartbeatDue = s.now().Add(m.sessionTimeout) // this shows that the member is alive, like a heartbeat`, ``}},
+		// At first I thought that this breaks no promise at all.
+		what:   "a member that fetches its partitions is not taken for alive",
+		harm:   "If it comes late to fetch them, its time is up soon after that. Then somebody else gets them, and it still relies on them.",
+		breaks: []string{"one owner"},
+		lines:  []wrongLine{{"groups.go", `m.heartbeatDue = s.now().Add(m.sessionTimeout) // this shows that the member is alive, like a heartbeat`, ``}},
 	},
 }

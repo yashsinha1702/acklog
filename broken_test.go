@@ -157,7 +157,7 @@ func storm(t *testing.T, dir string) (p problem, noticed bool) {
 		return problem{string(found[1]), string(found[2]), string(found[3])}, true
 	}
 	t.Logf("there is no report about this:\n%s", output[max(0, len(output)-3000):])
-	return problem{text: "the test did not get to the end"}, true
+	return problem{text: "nothing, because the test did not get to the end", after: "?"}, true
 }
 
 // firstProblem finds the first problem in a report. Mostly it begins with a promise.
@@ -227,7 +227,7 @@ go test -run TestBrokenBrokers -v -timeout 0 . -broken %s -broken-report BROKEN.
 This one is from %s, version %s. Everything ran on one computer with %d processor cores.
 
 - **Does the test notice?** There are %d mistakes. The test noticed %d of them every time, %d now
-  and then, and %d never.
+  and then, and %d never. (Some things it only looks at in the end. Then it takes the whole %s.)
 - **Does the report say what is wrong?** For every mistake the list says beforehand which
   promises it can break. For %d of them that is almost every promise, because the brokers do
   not agree any more about what is stored. For the others it is one or a few. The test noticed
@@ -238,7 +238,7 @@ This one is from %s, version %s. Everything ran on one computer with %d processo
   times.
 
 `, tries, shortTime(*brokenTime), "```", shortTime(*brokenTime), "```", time.Now().Format("2 Jan 2006"), strings.TrimSpace(string(version)), runtime.NumCPU(),
-		len(broken), howOften["every time"], howOften["now and then"], howOften["never"], all, runs, right, small, len(fine.noticed), tries)
+		len(broken), howOften["every time"], howOften["now and then"], howOften["never"], shortTime(*brokenTime), all, runs, right, small, len(fine.noticed), tries)
 
 	say("%s", tableHead("", "What is wrong with the broker", "Noticed", "After", "The promise in the report", "A small test that notices it"))
 	for i, f := range broken {
@@ -260,9 +260,9 @@ This one is from %s, version %s. Everything ran on one computer with %d processo
 		for _, l := range f.lines {
 			say("%s:\n%s%s", l.file, marked("-", l.right), marked("+", l.wrong))
 		}
-		say("```\n")
-		if len(f.noticed) > 0 {
-			say("\nThe report: %s\n", f.noticed[0])
+		say("```\n\n")
+		for _, p := range f.noticed {
+			say("- after %s seconds the report says: %s\n", p.after, p)
 		}
 	}
 	return text.String()
@@ -280,10 +280,7 @@ func (f finding) howOften() string {
 
 // canBreak says in words which promises a mistake can break.
 func (m mistake) canBreak() string {
-	switch len(m.breaks) {
-	case 0:
-		return "It breaks no promise."
-	case len(anything):
+	if len(m.breaks) == len(anything) {
 		return "It can break almost every promise."
 	}
 	return "It can break: **" + strings.Join(m.breaks, "**, **") + "**."
@@ -330,6 +327,9 @@ func TestBrokenBrokersFitTheCode(t *testing.T) {
 			if n := strings.Count(code[l.file], l.right); n != 1 || l.right == l.wrong {
 				t.Errorf("%s: this is %d times in %s, want once: %s", m.what, n, l.file, l.right)
 			}
+		}
+		if len(m.breaks) == 0 {
+			t.Errorf("%s: which promise does that break?", m.what)
 		}
 		for _, name := range m.breaks {
 			if !known[name] {
