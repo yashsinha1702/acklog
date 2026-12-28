@@ -675,19 +675,24 @@ func (g *killGame) doHarm() {
 		g.start(victim)
 
 	case dice < 12:
-		// If the one with the new disk votes now, although it does not have everything, then
-		// the third one can lead. And maybe that one does not have everything either. So nobody
-		// may lead until the old leader is back.
+		// The third broker has stood still for a moment, so it does not have everything. If the
+		// one with the new disk votes now, although it does not have everything either, then the
+		// third one can lead. But nobody may lead until the old leader is back.
 		if g.hasNewcomer() {
 			return
 		}
 		defer g.report.trouble("a broker loses its disk, and the leader is killed")()
 		leader := g.theLeader()
 		other = g.anybodyBut(leader)
+		third := g.brokers[3-leader-other].Process // they are 0, 1 and 2
+		third.Signal(syscall.SIGSTOP)
+		time.Sleep(rand.N(50 * time.Millisecond))
 		g.kill(other)
-		g.kill(leader)
 		g.loseDisk(other)
 		g.start(other)
+		time.Sleep(rand.N(200 * time.Millisecond)) // maybe the leader sends it something by then
+		g.kill(leader)
+		third.Signal(syscall.SIGCONT)
 		time.Sleep(rand.N(time.Second)) // an election takes less than half of that here
 		g.start(leader)
 

@@ -52,8 +52,16 @@ var mistakes = []mistake{
 			`r.newcomer != r.savedNewcomer`}},
 	},
 	{
-		what:   "a broker with a new disk votes before it has everything again",
+		what:   "a broker votes although it has just lost its disk",
 		harm:   "It has lost what it had promised to keep. With its vote somebody can win who does not have that either.",
+		breaks: anything,
+		lines: []wrongLine{{"raft.go",
+			"if r.newcomer {\n\t\treturn false // maybe its vote is gone already",
+			"if false && r.newcomer {\n\t\treturn false // maybe its vote is gone already"}},
+	},
+	{
+		what:   "a broker with a new disk votes before it has everything again",
+		harm:   "It waits until a leader has heard of it, but not until it has got what it had promised to keep.",
 		breaks: anything,
 		lines: []wrongLine{{"raft.go",
 			`if r.newcomer && request.newcomer == disk && min(r.committed, r.savedEntries) >= request.enough {`,
