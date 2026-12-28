@@ -579,20 +579,24 @@ func (g *killGame) rest() {
 // more. The clients may not have stopped. So a broker has to have what the leader has
 // now, and maybe it has more.
 func (g *killGame) sameCopies(began time.Time) {
+	soon := func(isFine func() bool, problem string) {
+		for !isFine() {
+			if time.Since(began) > 10*time.Second {
+				g.report.checkAlone("same copies", nothing, "nothing was wrong for 10 seconds, and "+problem)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		g.report.checkAlone("same copies", nothing, "")
+	}
 	for partition := range killPartitions {
 		leader := g.contentsOf(g.theLeader(), partition)
 		for i := range g.brokers {
-			problem := ""
-			for !bytes.HasPrefix(g.contentsOf(i, partition), leader) || g.hasNewcomer() {
-				if time.Since(began) > 10*time.Second {
-					problem = fmt.Sprintf("nothing was wrong for 10 seconds, and broker %d did not have the same as broker %d in partition %d", i+1, g.theLeader()+1, partition)
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			g.report.checkAlone("same copies", nothing, problem)
+			soon(func() bool { return bytes.HasPrefix(g.contentsOf(i, partition), leader) },
+				fmt.Sprintf("broker %d did not have the same as broker %d in partition %d", i+1, g.theLeader()+1, partition))
 		}
 	}
+	soon(func() bool { return !g.hasNewcomer() }, "a broker that had lost its disk did not vote again")
 }
 
 // withoutOne puts one broker out of order, right after a rest. Nothing else is wrong.
