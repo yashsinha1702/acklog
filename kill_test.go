@@ -632,7 +632,7 @@ func (g *killGame) doHarm() {
 	}
 	other := g.anybodyBut(victim)
 
-	switch dice := rand.IntN(14); {
+	switch dice := rand.IntN(15); {
 	case dice < 3:
 		defer g.report.trouble(g.who(victim) + " is killed")()
 		g.kill(victim)
@@ -673,6 +673,23 @@ func (g *killGame) doHarm() {
 		g.loseDisk(victim)
 		pause()
 		g.start(victim)
+
+	case dice < 12:
+		// If the one with the new disk votes now, although it does not have everything, then
+		// the third one can lead. And maybe that one does not have everything either. So nobody
+		// may lead until the old leader is back.
+		if g.hasNewcomer() {
+			return
+		}
+		defer g.report.trouble("a broker loses its disk, and the leader is killed")()
+		leader := g.theLeader()
+		other = g.anybodyBut(leader)
+		g.kill(other)
+		g.kill(leader)
+		g.loseDisk(other)
+		g.start(other)
+		time.Sleep(rand.N(time.Second)) // an election takes less than half of that here
+		g.start(leader)
 
 	default:
 		// If a broker said that it has something before its disk had it, this is when that

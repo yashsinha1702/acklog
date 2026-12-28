@@ -77,6 +77,7 @@ var harms = []string{
 	"all brokers lose their power",
 	"the leader loses its disk",
 	"another broker loses its disk",
+	"a broker loses its disk, and the leader is killed",
 }
 
 // And this is the weather that they have to live with meanwhile.
