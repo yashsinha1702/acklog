@@ -19,10 +19,11 @@ import (
 // partition, one step after another. Whoever gets the partition next goes on from there.
 //
 // The members behave like all kinds of real ones. Mostly a member works, and tells the group
-// that it is still there. But it can also leave, or be gone without a word. An answer can get
-// lost, and something that a member has sent can arrive much later. And now and then one is
-// busy with something else for so long that the group takes it for dead. Then it goes on as if
-// nothing had happened, with the broker that it knows. Maybe that is not the leader any more.
+// that it is still there. Some do that all the time, and some only just in time. But a member
+// can also leave, or be gone without a word. An answer can get lost, and something that a
+// member has sent can arrive much later. And now and then one is busy with something else for
+// so long that the group takes it for dead. Then it goes on as if nothing had happened, with
+// the broker that it knows. Maybe that is not the leader any more.
 //
 // What they write down is who has got every partition last, and for how long that member can
 // rely on it. So it shows whether the broker keeps its promise: one owner (see report_test.go).
@@ -217,6 +218,8 @@ func (c *client) takesStep(m *membership) error {
 		return c.saysThatItIsThere(m) // it is high time for that
 	case dice < 25:
 		return c.comesTooLate(m)
+	case dice < 30:
+		return c.hasLongJobs(m)
 	default:
 		time.Sleep(rand.N(30 * time.Millisecond))
 	}
@@ -247,6 +250,19 @@ func (c *client) saysThatItIsThere(m *membership) error {
 	if m.toldBy != m.broker {
 		m.toldBy = m.broker
 		c.g.report.count("another broker began to lead, and a member of a consumer group kept its partitions", 1)
+	}
+	return nil
+}
+
+// hasLongJobs is a member that works on something for a while, says that it is there, and works
+// on the next thing. It is quiet for as long as it may, but not longer. So all that time it can
+// rely on its partitions.
+func (c *client) hasLongJobs(m *membership) error {
+	for range 5 {
+		time.Sleep(rand.N(teamSession))
+		if err := c.saysThatItIsThere(m); err != nil || m.partitions == nil {
+			return err
+		}
 	}
 	return nil
 }
