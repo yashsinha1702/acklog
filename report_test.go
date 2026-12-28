@@ -106,6 +106,7 @@ var situations = []string{
 	"a message was given up on after five times",
 	"a consumer was too late, and nobody listened to it any more",
 	"a consumer was gone, with messages in its hands",
+	"a share group was done with everything, and asked again",
 	"the partitions of a consumer group were shared out, and a member has got its own ones",
 	"another broker began to lead, and a member of a consumer group kept its partitions",
 	"a member left its group, or was gone without a word",

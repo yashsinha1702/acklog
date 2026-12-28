@@ -61,15 +61,16 @@ func (g *killGame) startClients(stop chan struct{}) {
 	start("the one that asks how things are", func(c *client) { c.askAgainAndAgain(stop) })
 
 	// The share group has to finish all messages. So it goes on until there are no new ones
-	// any more, and until the last of them is done.
+	// any more, and until the last of them is done. The other one has nothing to do.
 	noMore := make(chan struct{})
 	go func() {
 		producers.Wait()
 		close(noMore)
 	}()
 	for i := range 4 {
-		start(fmt.Sprintf("share consumer %d", i), func(c *client) { c.takeJobs(noMore) })
+		start(fmt.Sprintf("share consumer %d", i), func(c *client) { c.takeJobs(g.jobs, noMore) })
 	}
+	start("the one that looks for old jobs", func(c *client) { c.looksForOldJobs(stop) })
 	for i := range 4 {
 		start(fmt.Sprintf("member %d", i), func(c *client) { c.beAMember(stop) })
 	}
@@ -644,7 +645,7 @@ func (g *killGame) askPatiently(victim int, while string) (wait func()) {
 		"where a partition ends":          listOffsetsRequest(3, "orders", 0, latestOffset),
 		"how far a group has got":         offsetFetchRequest(4, "patient", "orders", 0),
 		"to note how far a group has got": offsetCommitRequest(4, "patient", -1, "", "orders", 0, 1, ""),
-		"for messages of a share group":   shareFetchFor("patient", "patient", 0, g.about(nil)...).bytes(),
+		"for messages of a share group":   shareFetchFor("patient", "patient", 0, g.jobs.about(nil)...).bytes(),
 	} {
 		asking.Add(1)
 		go func() {

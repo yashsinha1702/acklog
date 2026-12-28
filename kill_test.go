@@ -281,7 +281,8 @@ func playKillGame(t *testing.T, r *report, howLong time.Duration) {
 	for i := range g.addresses {
 		g.start(i)
 	}
-	g.orders = g.createTopic("orders", killPartitions)
+	g.jobs = g.newJobList("workers", "orders", killPartitions)
+	g.oldJobs = g.newJobList("early-birds", "old-orders", 1)
 	g.createTopic(teamTopic, teamPartitions)
 
 	stop, stopWeather := make(chan struct{}), make(chan struct{})
@@ -343,14 +344,14 @@ type killGame struct {
 	logFrom   []int64      // and where its log begins from then on
 	leader    atomic.Int32 // the broker that leads, as far as the clients know, counted from 0
 	changes   int          // how often another broker began to lead
-	orders    topicID      // the topic that the messages go to
 
 	// What the clients know, see kill_clients_test.go.
 	clients   []*client
 	working   sync.WaitGroup
 	sent      [][]sentMessage // for every producer, what it was told
 	committed atomic.Int64    // how far the group has got, as far as its consumer was told
-	jobs      jobList         // what the consumers of the share group know, see kill_shares_test.go
+	jobs      *jobList        // what the consumers of the share group know, see kill_shares_test.go
+	oldJobs   *jobList        // the same for the group that has nothing to do any more
 	team      team            // what the members of the consumer group know, see kill_groups_test.go
 
 	weatherIsBad sync.Mutex  // locked while it is
@@ -367,7 +368,6 @@ const killPartitions = 2
 
 func newKillGame(t *testing.T, r *report, brokers int) *killGame {
 	g := &killGame{t: t, report: r, dir: t.TempDir(), seen: make(map[place][]byte)}
-	g.jobs.jobs = make(map[jobPlace]*job)
 	for len(g.addresses) < brokers {
 		if address := freeAddress(t); !slices.Contains(g.addresses, address) {
 			g.addresses = append(g.addresses, address)
