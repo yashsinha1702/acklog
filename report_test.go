@@ -41,6 +41,7 @@ var promises = []promise{
 	{name: "nobody forgotten", text: "A share group hands out every message until a consumer is done with it, or it was out five times. It is never handed out a sixth time."},
 	{name: "too late", text: "When a consumer has lost the lock of a message, it has no say in what becomes of it."},
 	{name: "one owner", text: "In a consumer group, a partition belongs to one member at a time. A member has it until it gives it back, or hears that something has changed, or cannot reach the group for as long as its session timeout. After that it cannot note any more how far the group has got. And whenever the partitions are shared out, that has a higher number than before."},
+	{name: "stays up", while: slices.Concat(harms, badWeather), text: "A broker does not stop by itself. After a crash or a power cut it starts again, with what its disk has."},
 	{name: "goes on", while: []string{nothing}, text: "When nothing is wrong any more, every client can go on within 5 seconds."},
 	{name: "without one", while: outOfOrder, text: "Two of three brokers are enough. When one of them is killed, stands still, is cut off, or its disk hangs, every client can go on within 5 seconds, while that one is still out of order."},
 	{name: "hangs up", while: outOfOrder[4:], text: "A broker that is cut off, or whose disk hangs, does not keep anybody waiting. Whoever asks it for something gets an answer within 5 seconds, or it hangs up, so that they look for another broker."},

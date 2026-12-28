@@ -554,6 +554,9 @@ func (g *killGame) rest() {
 	g.weatherIsBad.Lock() // so it stays fine until the rest is over
 	defer g.weatherIsBad.Unlock()
 	began := time.Now()
+	for i := range g.brokers {
+		g.staysUp(i)
+	}
 	g.everyClientGoesOn("goes on", nothing)
 	g.sameCopies(began)
 }
@@ -763,9 +766,6 @@ func (g *killGame) compare() {
 		contents, _ := os.ReadFile(g.logFile(i))
 		lines := string(contents)
 		g.changes = max(g.changes, strings.Count(lines, " leads (term"))
-		if strings.Contains(lines, "panic") || strings.Contains(lines, "cannot store anything") {
-			g.report.wentWrong("broker %d has given up", i+1)
-		}
 		if _, race, found := strings.Cut(lines, "DATA RACE"); found { // go test -race looks for that
 			g.report.wentWrong("broker %d has a data race: %s", i+1, race[:min(3000, len(race))])
 		}

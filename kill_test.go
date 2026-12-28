@@ -126,22 +126,26 @@ func beABroker(settings string) {
 	}
 	server, err := Listen(s.Addresses[s.ID-1], s.Dir, true, 0, all)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("%s: %v", brokerHasStopped, err)
 	}
 	server.storage.journal.setSize(s.JournalSize)
 	server.shares.lockTime = s.LockTime
 	log.Print(brokerHasStarted)
-	log.Fatal(server.Serve())
+	log.Fatalf("%s: %v", brokerHasStopped, server.Serve())
 }
 
 // The game goes by these lines in the logs.
 const (
 	brokerHasStarted = "the broker has started"
+	brokerHasStopped = "the broker has stopped by itself"
 	copyHasBegun     = "gets a copy from broker"
 	copyIsComplete   = "the copy was complete"
 	diskWasEmpty     = "has an empty folder"
 	brokerVotes      = "votes from now on"
 )
+
+// lastWords are what a broker says when it gives up.
+var lastWords = []string{brokerHasStopped, "cannot store anything", "panic: ", "fatal error: "}
 
 // roughConn is a connection to another broker, on which the weather is felt. And
 // even when that is fine, not much comes back at once. So a copy takes a while, and
@@ -335,6 +339,8 @@ type killGame struct {
 	dir       string
 	addresses []string
 	brokers   []*exec.Cmd  // nil while it is not running
+	started   []time.Time  // when it was started for the last time
+	logFrom   []int64      // and where its log begins from then on
 	leader    atomic.Int32 // the broker that leads, as far as the clients know, counted from 0
 	changes   int          // how often another broker began to lead
 	orders    topicID      // the topic that the messages go to
@@ -368,6 +374,8 @@ func newKillGame(t *testing.T, r *report, brokers int) *killGame {
 		}
 	}
 	g.brokers = make([]*exec.Cmd, brokers)
+	g.started = make([]time.Time, brokers)
+	g.logFrom = make([]int64, brokers)
 	g.stdins = make([]io.WriteCloser, brokers)
 	g.weather = make([]weather, brokers)
 	return g
@@ -392,6 +400,8 @@ func (g *killGame) start(i int) {
 		g.t.Fatal(err)
 	}
 	defer lines.Close()
+	g.started[i] = time.Now()
+	g.logFrom[i], _ = lines.Seek(0, io.SeekEnd)
 	broker := exec.Command(os.Args[0])
 	broker.Env = append(os.Environ(), brokerVariable+"="+string(settings))
 	broker.Stdout, broker.Stderr = lines, lines
@@ -417,11 +427,26 @@ func (g *killGame) kill(i int) {
 	g.brokers[i].Process.Kill()
 	g.brokers[i].Wait()
 	g.brokers[i] = nil
+	g.staysUp(i)
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.stdins[i].Close()
 	g.stdins[i] = nil
+}
+
+// staysUp checks that a broker has not given up since it was started. If it has, its log
+// says why.
+func (g *killGame) staysUp(i int) {
+	lines, _ := os.ReadFile(g.logFile(i))
+	problem := ""
+	for line := range strings.Lines(string(lines[g.logFrom[i]:])) {
+		if slices.ContainsFunc(lastWords, func(words string) bool { return strings.Contains(line, words) }) {
+			problem = fmt.Sprintf("broker %d has given up: %s", i+1, strings.TrimSpace(line))
+			break
+		}
+	}
+	g.report.check("stays up", g.started[i], time.Now(), problem)
 }
 
 // ---- the weather ----
@@ -737,7 +762,7 @@ func (g *killGame) noteCheckpoint(i int) {
 	paths, _ := filepath.Glob(filepath.Join(g.dataDir(i), "*", "*.log"))
 	sizes, err := sizesInCheckpoint(g.dataDir(i))
 	if err != nil {
-		g.report.wentWrong("broker %d cannot read its own checkpoint any more: %v", i+1, err)
+		g.report.check("stays up", time.Now(), time.Now(), fmt.Sprintf("broker %d cannot read its own checkpoint any more: %v", i+1, err))
 		g.t.FailNow()
 	}
 	var notes []byte
