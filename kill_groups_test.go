@@ -342,6 +342,8 @@ func (c *client) isRefused(m *membership, code int16) error {
 		}
 	case errorRebalanceInProgress:
 		c.givesUp(m)
+	case errorUnknownTopicOrPartition:
+		return c.topicIsGone()
 	default:
 		c.g.report.wentWrong("%s got an error that it did not expect: %d", c.name, code)
 	}

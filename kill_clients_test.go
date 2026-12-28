@@ -165,6 +165,8 @@ func (c *client) askUntilDone(whom func() int, request []byte, answer func(*read
 				return times, nil
 			case code == errorNotLeader || code == errorNotController || code == errorNotCoordinator || code == errorCoordinatorLoadInProgress:
 				c.g.report.count("a client was told that this broker does not lead", 1)
+			case code == errorUnknownTopicOrPartition:
+				return times, c.topicIsGone()
 			case code != errorKafkaStorage:
 				return times, fmt.Errorf("broker %d answered with error %d", i+1, code)
 			}
@@ -559,6 +561,14 @@ func (c *client) askForEnd(i int, partition int32) (int64, error) {
 	}
 	r.int64() // the time of the message
 	return r.int64(), r.err
+}
+
+// topicIsGone is called when a broker says that it does not know a topic. All the topics that
+// clients ask for have been there before.
+func (c *client) topicIsGone() error {
+	problem := fmt.Sprintf("broker %d does not know a topic any more", c.asked+1)
+	c.g.report.check("topics", time.Now(), time.Now(), problem)
+	return errors.New(problem)
 }
 
 // ---- moments without surprises ----
