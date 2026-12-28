@@ -350,6 +350,7 @@ func (g *killGame) checkJobs(ends [killPartitions]int64) {
 		}
 	}
 
+	fifth := 0 // how many of these are in the list for the fifth time
 	g.jobs.mu.Lock()
 	defer g.jobs.mu.Unlock()
 	for partition, end := range ends {
@@ -369,7 +370,16 @@ func (g *killGame) checkJobs(ends [killPartitions]int64) {
 			if j.finished == 0 && givenUp[at] {
 				g.report.count("a message was given up on after five times", 1)
 			}
+			if givenUp[at] && last.number == maxDeliveries {
+				fifth++
+			}
 		}
+	}
+
+	// Now and then a consumer is handed a message and never hears of it, because the answer
+	// gets lost. Then that time is not in the list. But mostly it is.
+	if len(givenUp) >= 10 && fifth < len(givenUp)/2 {
+		g.report.check("nobody forgotten", time.Now(), time.Now(), fmt.Sprintf("the broker gave up on %d messages after five times, it says, and only %d of them were handed out for the fifth time", len(givenUp), fifth))
 	}
 }
 
