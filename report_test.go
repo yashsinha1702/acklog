@@ -31,7 +31,7 @@ type promise struct {
 
 var promises = []promise{
 	{name: "stored", text: "A message that a client was told is stored is there in the end, in the place that the client was told, and behind the older messages of the same producer."},
-	{name: "once", while: slices.Concat(harms, badWeather), text: "A producer that numbers its messages can send one again when it gets no answer. It is stored once."},
+	{name: "once", while: slices.Concat(harms, badWeather), text: "A producer that numbers its messages can send one again when it gets no answer. It is stored once, and the broker does not lose count."},
 	{name: "same for all", text: "What a client has read in some place is still there in the end. Nobody has seen anything else there, whichever broker they asked."},
 	{name: "topics", text: "A topic that a client was told is created stays, and keeps its ID."},
 	{name: "producer IDs", text: "No two producers get the same ID."},

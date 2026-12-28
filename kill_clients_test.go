@@ -27,6 +27,7 @@ type client struct {
 	patience time.Duration // how long it waits for an answer; if it is 0, that is different every time
 	done     atomic.Int64  // how many things it has got done
 	failed   []time.Time   // when each broker has let this client down for the last time
+	asked    int           // the broker that it has asked last
 }
 
 func (g *killGame) newClient(name string) *client {
@@ -111,6 +112,7 @@ func (c *client) connect(i int) (net.Conn, error) {
 
 // askOn does the same as ask, on a connection to broker i that is there already.
 func (c *client) askOn(conn net.Conn, i int, request []byte) (*reader, error) {
+	c.asked = i
 	patience := c.patience
 	if patience == 0 {
 		patience = 50*time.Millisecond + rand.N(2*time.Second)
@@ -252,7 +254,7 @@ func (c *client) send(producer int, stop chan struct{}) {
 			code := r.int16()
 			m.offset = r.int64()
 			if code == errorOutOfOrderSequenceNumber {
-				g.report.check("stored", m.began, time.Now(), fmt.Sprintf("a broker does not know message %d of client %d, and the client was told that it is stored", i-1, producer))
+				g.isOneShort(c.asked, producer, m.began)
 			}
 			return code
 		})
@@ -267,6 +269,18 @@ func (c *client) send(producer int, stop chan struct{}) {
 		g.mu.Unlock()
 		c.done.Add(1)
 	}
+}
+
+// isOneShort is called when broker i says that a producer has left out a message. It has not.
+// So either the last one that was stored is gone. Or it is there, and the broker has
+// forgotten whose it is.
+func (g *killGame) isOneShort(i, producer int, began time.Time) {
+	last := len(g.sent[producer]) - 1
+	promise, problem := "stored", "message %d of client %d is gone, and the client was told that it is stored"
+	if last >= 0 && bytes.Contains(g.contentsOf(i, producer%killPartitions), g.sent[producer][last].batch[batchLengthCountsFrom:]) {
+		promise, problem = "once", "message %d of client %d is stored, but the broker does not know that any more, and does not take the next one"
+	}
+	g.report.check(promise, began, time.Now(), fmt.Sprintf(problem, last, producer))
 }
 
 // read reads at any place, all the time. Mostly it asks the broker that leads, but not
