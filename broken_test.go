@@ -249,7 +249,7 @@ This one is from %s, version %s. Everything ran on one computer with %d processo
 				named = append(named, name)
 			}
 		}
-		link := strings.ReplaceAll(strings.ReplaceAll(f.what, ",", ""), " ", "-") // this is how GitHub makes them
+		link := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(f.what, ",", ""), " ", "-")) // this is how GitHub makes them
 		say("%s", tableRow(fmt.Sprint(i+1), fmt.Sprintf("[%s](#%d-%s)", f.what, i+1, link), fmt.Sprintf("%d of %d times", len(f.noticed), tries),
 			unless(len(after) == 0, strings.Join(after, ", ")+" s"), strings.Join(named, ", "), f.smallTest))
 	}
