@@ -89,6 +89,7 @@ func (s *Server) metrics() []byte {
 	s.addTopics(p)
 	if state.leads {
 		s.addConsumerGroups(p)
+		s.addShareGroups(p)
 	}
 	p.addProgram(s.started)
 	return p.text
@@ -352,6 +353,17 @@ func (s *groupStore) numbers() (list []groupNumbers) {
 	return list
 }
 
+// shareNumbers does the same for the share groups. They have no generation.
+func (s *groupStore) shareNumbers() (list []groupNumbers) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name, g := range s.shareGroups {
+		list = append(list, groupNumbers{name: name, members: len(g.members)})
+	}
+	slices.SortFunc(list, func(a, b groupNumbers) int { return cmp.Compare(a.name, b.name) })
+	return list
+}
+
 // groupNames returns every group that has committed offsets, sorted by name.
 func (s *offsetStore) groupNames() (names []string) {
 	s.mu.Lock()
@@ -388,6 +400,92 @@ var resultNames = [...]string{
 	ackReject:          "rejected",
 	resultTimeUp:       "time_up",
 	resultConsumerGone: "consumer_gone",
+}
+
+// shareNumbers is what the page says about a partition of a share group.
+type shareNumbers struct {
+	labels        []string
+	lag, inFlight int64
+	deliveryCounts
+}
+
+// numbers returns what there is to say about every partition of every share group.
+//
+// The members of a share group take messages from all partitions of their topics. So if a
+// group has begun with one of them, the others are its work, too. The store does not know
+// of a partition as long as nobody has asked for its messages since this broker leads.
+func (st *shareStore) numbers(topics *topicStore) (list []shareNumbers) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	seen := make(map[sharedPartitionKey]bool) // partition 0 stands for the whole topic here
+	for key := range st.partitions {
+		key.index = 0
+		t, found := topics.getByID(key.topic)
+		if !found || seen[key] {
+			continue
+		}
+		seen[key] = true
+		for i := range t.partitions {
+			key.index = int32(i)
+			list = append(list, st.numbersOf(key, t))
+		}
+	}
+	slices.SortFunc(list, func(a, b shareNumbers) int { return slices.Compare(a.labels, b.labels) })
+	return list
+}
+
+// numbersOf returns what there is to say about one of them.
+func (st *shareStore) numbersOf(key sharedPartitionKey, t *topic) shareNumbers {
+	p := st.partitions[key]
+	if p == nil {
+		p = &sharedPartition{} // nobody has had a message from it yet
+	}
+	n := shareNumbers{deliveryCounts: p.counts}
+	n.labels = []string{"group", key.group, "topic", t.name, "partition", fmt.Sprint(key.index)}
+	n.lag = t.partitions[key.index].end() - p.start
+	now := st.now()
+	for _, m := range p.messages {
+		switch {
+		case m.state == messageDone:
+			n.lag--
+		case m.state == messageLocked && now.Before(m.lockedUntil):
+			n.inFlight++
+		case m.state == messageLocked:
+			n.results[resultTimeUp]++ // nobody has looked at it since then, see unlockExpired
+		}
+	}
+	return n
+}
+
+func (s *Server) addShareGroups(p *page) {
+	p.about("acklog_share_members", "gauge", "How many members a share group has.")
+	for _, g := range s.groups.shareNumbers() {
+		p.add(float64(g.members), "group", g.name)
+	}
+
+	list := s.shares.numbers(s.topics)
+	p.about("acklog_share_lag", "gauge", "How many messages of a partition a share group has not finished yet.")
+	for _, n := range list {
+		p.add(float64(n.lag), n.labels...)
+	}
+	p.about("acklog_share_in_flight", "gauge", "How many of these a consumer has right now.")
+	for _, n := range list {
+		p.add(float64(n.inFlight), n.labels...)
+	}
+	p.about("acklog_share_deliveries_total", "counter", "How many times a message was handed out to a share group.")
+	for _, n := range list {
+		p.add(float64(n.deliveries), n.labels...)
+	}
+	p.about("acklog_share_results_total", "counter", "What became of the messages that were handed out. After accepted, rejected and gap a message is done. After the others it is handed out again.")
+	for _, n := range list {
+		for i, name := range resultNames {
+			p.add(float64(n.results[i]), append(slices.Clone(n.labels), "result", name)...)
+		}
+	}
+	p.about("acklog_share_given_up_total", "counter", "How many messages were handed out five times and never finished. Nobody gets them any more.")
+	for _, n := range list {
+		p.add(float64(n.givenUp), n.labels...)
+	}
 }
 
 // ---- the program ----

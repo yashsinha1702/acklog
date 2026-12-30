@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -23,6 +25,8 @@ var (
 	typeLine  = regexp.MustCompile(`^# TYPE ([a-z_]+) (gauge|counter|histogram)$`)
 	valueLine = regexp.MustCompile(`^(([a-z_]+)(?:\{[a-z]+="(?:[^"\\\n]|\\["\\n])*"(?:,[a-z]+="(?:[^"\\\n]|\\["\\n])*")*\})?) (-?[0-9.]+)$`)
 	limitPart = regexp.MustCompile(`,?le="([^"]*)"\}$`)
+
+	onlyGoesUp = regexp.MustCompile(`_(total|bucket|count|sum)(\{|$)`)
 )
 
 // readMetrics takes a page apart. It returns the value for every line, by what comes in
@@ -294,7 +298,8 @@ func TestMetricsOfABroker(t *testing.T) {
 		`acklog_group_lag{group="billing",topic="orders",partition="1"}`: missing,
 		`acklog_group_lag{group="mails",topic="orders",partition="1"}`:   0,
 		`acklog_group_members{group="billing"}`:                          missing, // it has only noted how far it is
-		`acklog_changes_total`:                                           9,       // the one with the topic that settle asks for is one, too
+		`acklog_share_lag{group="billing",topic="orders",partition="0"}`: missing,
+		`acklog_changes_total`:                                           9, // the one with the topic that settle asks for is one, too
 		`acklog_journal_bytes`:                                           float64(server.storage.journal.files.size),
 	})
 	if syncs := got["acklog_disk_sync_seconds_count"]; syncs < 6 || syncs > 9 {
@@ -319,10 +324,214 @@ func TestMembersOnThePage(t *testing.T) {
 	server := startServerIn(t, t.TempDir())
 	conn := connect(t, server.Addr())
 	becomeMember(t, conn)
-	expectMetrics(t, "with a consumer group", metricsOf(t, server), map[string]float64{
+	for _, name := range []string{"ana", "bo"} {
+		send(t, conn, shareHeartbeatRequest("mails", name, 0, true, "orders"))
+		receive(t, conn)
+	}
+	expectMetrics(t, "with a consumer group and a share group", metricsOf(t, server), map[string]float64{
 		`acklog_group_members{group="billing"}`:    1,
 		`acklog_group_generation{group="billing"}`: 1,
+		`acklog_group_members{group="mails"}`:      missing,
+		`acklog_share_members{group="mails"}`:      2,
+		`acklog_share_members{group="billing"}`:    missing,
 	})
+}
+
+// ---- a share group ----
+
+func TestMetricsOfAShareGroup(t *testing.T) {
+	captureLog(t)
+	ts := newTestShares(t)
+	at := ts.partition("orders", 1)
+	ts.fill(at, 10)
+	ts.fill(ts.partition("orders", 2), 3, 1) // nobody ever asks for these messages
+	page := func() map[string]float64 {
+		return metricsOf(t, newServer(ts.storage, stillClock()))
+	}
+	// expect looks at everything that the page says about partition 1. The rest is 0.
+	expect := func(when string, lag, inFlight, deliveries, givenUp float64, results map[string]float64) {
+		t.Helper()
+		labels := `{group="mails",topic="orders",partition="1"}`
+		want := map[string]float64{
+			"acklog_share_lag" + labels:              lag,
+			"acklog_share_in_flight" + labels:        inFlight,
+			"acklog_share_deliveries_total" + labels: deliveries,
+			"acklog_share_given_up_total" + labels:   givenUp,
+
+			// A member of a group gets all partitions of its topics. So these are its work, too.
+			`acklog_share_lag{group="mails",topic="orders",partition="0"}`: 0,
+			`acklog_share_lag{group="mails",topic="orders",partition="2"}`: 4,
+		}
+		sum := inFlight
+		for _, name := range resultNames {
+			want[`acklog_share_results_total{group="mails",topic="orders",partition="1",result="`+name+`"}`] = results[name]
+			sum += results[name]
+		}
+		if sum != deliveries {
+			t.Errorf("%s: this test wants %v deliveries, and %v results together with those in flight", when, deliveries, sum)
+		}
+		expectMetrics(t, when, page(), want)
+	}
+
+	ts.open(1, "mails", "ana", at)
+	ts.handOut("mails", "ana", []topicPartition{at}, 6, 1<<20)
+	expect("after the first hand-out", 10, 6, 6, 0, nil)
+
+	// Messages 0 to 3 get the four results that a consumer can give. Messages 4 and 5 stay out.
+	ts.acknowledge("mails", "ana", at, []acknowledgement{{first: 0, last: 3, types: []int8{ackAccept, ackRelease, ackReject, ackGap}}})
+	said := map[string]float64{"accepted": 1, "released": 1, "rejected": 1, "gap": 1}
+	expect("after ana has said something", 7, 2, 6, 0, said)
+
+	// What is refused does not count, not even the part of it that was right.
+	if code := ts.acknowledge("mails", "ana", at, []acknowledgement{one(4, 4, ackAccept), one(9, 9, ackAccept)}); code != errorInvalidRecordState {
+		t.Errorf("ana says something about a message that she does not have: error %d", code)
+	}
+	expect("after something that was refused", 7, 2, 6, 0, said)
+
+	// The time is up for messages 4 and 5. The page says so before anybody else looks at them.
+	ts.advance(shareLockTime)
+	said["time_up"] = 2
+	expect("when the time is up", 7, 0, 6, 0, said)
+	ts.open(2, "mails", "bo", at)
+	ts.handOut("mails", "bo", []topicPartition{at}, 100, 1<<20) // message 1
+	expect("after bo got one", 7, 1, 7, 0, said)
+
+	// Bo is gone. His message goes round until the broker gives up on it.
+	ts.leave("mails", "bo")
+	said["consumer_gone"] = 1
+	expect("after bo is gone", 7, 0, 7, 0, said)
+	for i := range 3 {
+		ts.open(3, "mails", "cy", at)
+		ts.handOut("mails", "cy", []topicPartition{at}, 1, 1<<20)
+		ts.connectionClosed(3)
+		said["consumer_gone"]++
+		if i < 2 {
+			expect("while a message goes round", 7, 0, float64(8+i), 0, said)
+		}
+	}
+	expect("after the fifth time", 6, 0, 10, 1, said)
+
+	// If the time is up already when a consumer goes away, that is the reason why its message comes back.
+	// It is counted once.
+	ts.open(4, "mails", "di", at)
+	ts.handOut("mails", "di", []topicPartition{at}, 100, 1<<20) // messages 4 to 9
+	ts.advance(shareLockTime)
+	ts.leave("mails", "di")
+	said["time_up"] += 6
+	expect("after di was too slow, and then gone", 6, 0, 16, 1, said)
+
+	// Whoever leads next begins to count anew. It gives back what is out, and nobody was
+	// too slow. But if a message is given up on then, that is news.
+	for range 3 { // message 4 is out for the fifth time after that
+		ts.open(5, "mails", "eve", at)
+		ts.handOut("mails", "eve", []topicPartition{at}, 1, 1<<20)
+		ts.advance(shareLockTime)
+	}
+	ts = ts.restarted()
+	expect("after a restart", 5, 0, 0, 1, nil)
+}
+
+// While the broker is busy, a page still fits together. What only goes up does not go down, and
+// every message that was handed out has a result, or is still out.
+func TestThePageWhileABrokerIsBusy(t *testing.T) {
+	captureLog(t)
+	server := startServerIn(t, t.TempDir())
+	mustCreate(t, server.topics, "orders", 1)
+	orders, _ := server.topics.get("orders")
+
+	var clients sync.WaitGroup
+	var rounds atomic.Int64 // of all clients together
+	var isOver atomic.Bool
+	for _, name := range []string{"ana", "bo", "cy"} {
+		conn := connect(t, server.Addr())
+		conn.SetDeadline(time.Now().Add(time.Minute))
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			ask := func(request []byte) []byte {
+				send(t, conn, request)
+				return receive(t, conn)
+			}
+			for i := 0; !isOver.Load(); i++ {
+				group := fmt.Sprintf("%s-%d", name, i%100) // so there are new ones all the time
+				ask(produceRequest(7, 1, "orders", 0, makeBatch("a", "b")))
+				ask(offsetCommitRequest(4, group, -1, "", "orders", 0, 1, ""))
+				answer := decodeShareFetch(t, ask(shareFetchFor("jobs", name, openSessionEpoch, of(orders, 0)).bytes()))
+				var acks []acknowledgement
+				if got := answer.partition(orders, 0); got != nil && len(got.ranges) > 0 {
+					first := got.ranges[0].first
+					acks = append(acks, one(first, first, ackAccept)) // the others go back
+				}
+				ask(shareAcknowledgeBytes("jobs", name, closeSessionEpoch, of(orders, 0, acks...)))
+				rounds.Add(1)
+			}
+		}()
+	}
+
+	// And one of them joins two groups and leaves them, again and again.
+	conn := connect(t, server.Addr())
+	conn.SetDeadline(time.Now().Add(time.Minute))
+	clients.Add(1)
+	go func() {
+		defer clients.Done()
+		for !isOver.Load() {
+			member := becomeMember(t, conn).memberID
+			for _, request := range [][]byte{
+				leaveGroupRequest(2, member),
+				shareHeartbeatRequest("mails", "di", joinEpoch, true, "orders"),
+				shareHeartbeatRequest("mails", "di", leaveEpoch, false),
+			} {
+				send(t, conn, request)
+				receive(t, conn)
+			}
+		}
+	}()
+
+	share := func(name string) string {
+		return "acklog_share_" + name + `{group="jobs",topic="orders",partition="0"}`
+	}
+	resultOf := func(name string) string {
+		return `acklog_share_results_total{group="jobs",topic="orders",partition="0",result="` + name + `"}`
+	}
+	var page map[string]float64
+	look := func() {
+		before := page
+		page = metricsOf(t, server)
+		for what, value := range before {
+			if onlyGoesUp.MatchString(what) && page[what] < value {
+				t.Errorf("%s was %v, and then %v", what, value, page[what])
+			}
+		}
+		sum := page[share("in_flight")]
+		for _, name := range resultNames {
+			sum += page[resultOf(name)]
+		}
+		if page[share("deliveries_total")] != sum {
+			t.Errorf("there were %v deliveries, but %v results together with those in flight", page[share("deliveries_total")], sum)
+		}
+	}
+	for range 60 {
+		look()
+	}
+	isOver.Store(true)
+	clients.Wait()
+	look()
+
+	total := float64(rounds.Load())
+	accepted, givenUp := page[resultOf("accepted")], page[share("given_up_total")]
+	expectMetrics(t, "in the end", page, map[string]float64{
+		`acklog_topic_messages_total{topic="orders",partition="0"}`:   2 * total,
+		`acklog_request_seconds_count{request="Produce"}`:             total,
+		`acklog_request_seconds_count{request="OffsetCommit"}`:        total,
+		`acklog_request_seconds_count{request="ShareFetch"}`:          total,
+		`acklog_request_seconds_count{request="ShareAcknowledge"}`:    total,
+		`acklog_group_lag{group="bo-0",topic="orders",partition="0"}`: 2*total - 1,
+		share("in_flight"): 0,
+		share("lag"):       2*total - accepted - givenUp,
+	})
+	if accepted == 0 || givenUp == 0 {
+		t.Errorf("%v messages were accepted, and the broker gave up on %v, so this test does not mean much", accepted, givenUp)
+	}
 }
 
 // ---- several brokers ----
@@ -334,6 +543,7 @@ func TestMetricsOfSeveralBrokers(t *testing.T) {
 	store(t, c.storage(leader).topics, "orders", 0, "a", "b")
 	becomeMember(t, connect(t, c.addresses[leader-1]))
 	commitOne(t, c.server(leader), offsetCommitRequest(4, "mails", -1, "", "orders", 0, 1, ""))
+	takeAll(t, c.server(leader), "ana", 0)
 	c.waitForCopies(leader)
 
 	var others []int32
@@ -346,6 +556,7 @@ func TestMetricsOfSeveralBrokers(t *testing.T) {
 	onlyOnTheLeadersPage := []string{
 		`acklog_group_members{group="billing"}`,
 		`acklog_group_lag{group="mails",topic="orders",partition="0"}`,
+		`acklog_share_in_flight{group="jobs",topic="orders",partition="0"}`,
 		about("up", others[0]), about("in_sync", others[1]), about("behind_changes", others[1]),
 	}
 
@@ -356,9 +567,10 @@ func TestMetricsOfSeveralBrokers(t *testing.T) {
 	term, _ := c.storage(leader).journal.leads()
 	leaders := metricsOf(t, c.server(leader))
 	expectMetrics(t, "while all is well, on the page of the leader", leaders, map[string]float64{
-		"acklog_leads":              1,
-		"acklog_leader":             float64(leader),
-		"acklog_term":               float64(term),
+		"acklog_leads":  1,
+		"acklog_leader": float64(leader),
+		"acklog_term":   float64(term),
+		`acklog_share_in_flight{group="jobs",topic="orders",partition="0"}`: 2,
 		about("up", others[0]):      1,
 		about("in_sync", others[1]): 1,
 		about("up", leader):         missing,
@@ -461,6 +673,7 @@ func TestThePageWhileADiskHangs(t *testing.T) {
 		mustCreate(t, c.storage(old).topics, "orders", 1)
 		store(t, c.storage(old).topics, "orders", 0, "a")
 		becomeMember(t, connect(t, c.addresses[old-1]))
+		takeAll(t, c.server(old), "ana", 0)
 		c.waitForCopies(old)
 
 		pageOf := func(id int32) map[string]float64 {
