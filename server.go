@@ -61,9 +61,11 @@ type Server struct {
 	// the connection before it.
 	lastConnection atomic.Uint64
 
-	// For the page with the numbers (metrics.go): when the broker was started, and the
-	// server that shows it, if there is one.
+	// What is counted for the page with the numbers (metrics.go), and the server
+	// that shows it, if there is one.
 	started       time.Time
+	requestTimes  requestTimes
+	sentAway      atomic.Int64 // how many requests got no answer because nobody leads
 	metricsServer *http.Server
 }
 
@@ -90,6 +92,7 @@ func newServer(st *storage, all *cluster) *Server {
 		connections:   make(map[net.Conn]bool),
 		closing:       closing,
 		started:       time.Now(),
+		requestTimes:  newRequestTimes(),
 	}
 }
 
@@ -279,7 +282,9 @@ func (s *Server) handleConnection(conn net.Conn) {
 			return
 		}
 
+		began := time.Now()
 		response, err := s.handleRequestOn(connection, request)
+		s.noteRequest(request, time.Since(began), err)
 		if err == errNoLeader {
 			return // the client is going to try another broker, see leader.go
 		}

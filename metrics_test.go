@@ -201,6 +201,17 @@ func TestTiming(t *testing.T) {
 	}
 }
 
+func TestEveryRequestHasAName(t *testing.T) {
+	for _, api := range supportedAPIs {
+		if requestNames[api.apiKey] == "" {
+			t.Errorf("the request with the api key %d has no name", api.apiKey)
+		}
+	}
+	if len(requestNames) != len(supportedAPIs) {
+		t.Errorf("there are %d names for %d kinds of requests", len(requestNames), len(supportedAPIs))
+	}
+}
+
 // ---- one broker ----
 
 func TestMetricsOfABroker(t *testing.T) {
@@ -216,11 +227,14 @@ func TestMetricsOfABroker(t *testing.T) {
 	})
 	first := metricsOf(t, server)
 	expectMetrics(t, "in the beginning", first, map[string]float64{
-		"acklog_leads":                   1,
-		"acklog_leader":                  1,
-		"acklog_votes":                   1,
-		"acklog_broken":                  0,
-		`acklog_follower_up{broker="2"}`: missing,
+		"acklog_leads":       1,
+		"acklog_leader":      1,
+		"acklog_votes":       1,
+		"acklog_broken":      0,
+		"acklog_connections": 0,
+		`acklog_request_seconds_count{request="Produce"}`: missing,
+		`acklog_follower_up{broker="2"}`:                  missing,
+		"acklog_requests_without_leader_total":            0,
 	})
 	if since := first["process_start_time_seconds"] - float64(started.UnixMilli())/1000; since < 0 || since > 5 {
 		t.Errorf("the broker says that it was started %v seconds after the beginning of this test", since)
@@ -243,12 +257,29 @@ func TestMetricsOfABroker(t *testing.T) {
 	settle(t, server.storage)
 	got := metricsOf(t, server)
 	expectMetrics(t, "after some work", got, map[string]float64{
-		`acklog_changes_total`: 7, // the one with the topic that settle asks for is one, too
-		`acklog_journal_bytes`: float64(server.storage.journal.files.size),
+		"acklog_connections": 1,
+		`acklog_request_seconds_count{request="CreateTopics"}`: 1,
+		`acklog_request_seconds_count{request="Produce"}`:      4,
+		`acklog_request_seconds_count{request="Fetch"}`:        missing,
+		`acklog_changes_total`:                                 7, // the one with the topic that settle asks for is one, too
+		`acklog_journal_bytes`:                                 float64(server.storage.journal.files.size),
 	})
 	if syncs := got["acklog_disk_sync_seconds_count"]; syncs < 4 || syncs > 7 {
 		t.Errorf("the disk was asked %v times for 7 changes", syncs)
 	}
+}
+
+// Whoever waits for messages that do not come waits for as long as it wanted to.
+func TestARequestThatWaitsIsTimedToo(t *testing.T) {
+	server := startServerIn(t, t.TempDir())
+	mustCreate(t, server.topics, "orders", 1)
+	conn := connect(t, server.Addr())
+	send(t, conn, fetchRequest(6, "orders", 0, 0, 150, 1))
+	receive(t, conn)
+	expectMetrics(t, "after a wait of 150 milliseconds", metricsOf(t, server), map[string]float64{
+		`acklog_request_seconds_bucket{request="Fetch",le="0.1"}`: 0,
+		`acklog_request_seconds_bucket{request="Fetch",le="5"}`:   1,
+	})
 }
 
 // ---- several brokers ----
@@ -310,10 +341,11 @@ func TestMetricsOfSeveralBrokers(t *testing.T) {
 		return metricsOf(t, c.server(leader))[about("up", gone)] == 0
 	})
 	expectMetrics(t, "without one of them", metricsOf(t, c.server(leader)), map[string]float64{
-		about("in_sync", gone):             0,
-		about("behind_changes", gone):      3,
-		about("up", others[1]):             1,
-		about("behind_changes", others[1]): 0,
+		about("in_sync", gone):                 0,
+		about("behind_changes", gone):          3,
+		about("up", others[1]):                 1,
+		about("behind_changes", others[1]):     0,
+		"acklog_requests_without_leader_total": 0,
 	})
 	c.start(gone)
 	eventually(t, "it has caught up", func() bool {
@@ -327,7 +359,14 @@ func TestMetricsOfSeveralBrokers(t *testing.T) {
 	eventually(t, "the last one knows that nobody leads", func() bool {
 		return metricsOf(t, c.server(gone))["acklog_leader"] == -1
 	})
-	expectMetrics(t, "when nobody can lead", metricsOf(t, c.server(gone)), map[string]float64{"acklog_leads": 0})
+	conn := connect(t, c.addresses[gone-1])
+	send(t, conn, metadataRequest(6, nil))
+	expectClosed(t, conn)
+	expectMetrics(t, "when nobody can lead", metricsOf(t, c.server(gone)), map[string]float64{
+		"acklog_leads":                                     0,
+		"acklog_requests_without_leader_total":             1,
+		`acklog_request_seconds_count{request="Metadata"}`: missing,
+	})
 
 	// The next leader does not know how far a broker is that has been gone the whole time.
 	c.start(others[1])

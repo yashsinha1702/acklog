@@ -38,6 +38,7 @@ package main
 // say nothing.
 
 import (
+	"encoding/binary"
 	"fmt"
 	"log"
 	"net"
@@ -82,6 +83,7 @@ func (s *Server) ShowMetrics(address string) error {
 func (s *Server) metrics() []byte {
 	p := &page{}
 	p.addJournal(s.storage.journal.state())
+	s.addRequests(p)
 	p.addProgram(s.started)
 	return p.text
 }
@@ -217,6 +219,72 @@ func (p *page) addJournal(state journalState) {
 	p.add(float64(state.fileLength))
 	p.about("acklog_broken", "gauge", "Whether the broker cannot store anything any more until it is started again. The log says why.")
 	p.add(oneOrZero(state.isBroken))
+}
+
+// ---- the requests ----
+
+// requestNames is what Kafka calls the requests.
+var requestNames = map[int16]string{
+	apiKeyProduce:             "Produce",
+	apiKeyFetch:               "Fetch",
+	apiKeyListOffsets:         "ListOffsets",
+	apiKeyMetadata:            "Metadata",
+	apiKeyOffsetCommit:        "OffsetCommit",
+	apiKeyOffsetFetch:         "OffsetFetch",
+	apiKeyFindCoordinator:     "FindCoordinator",
+	apiKeyJoinGroup:           "JoinGroup",
+	apiKeyHeartbeat:           "Heartbeat",
+	apiKeyLeaveGroup:          "LeaveGroup",
+	apiKeySyncGroup:           "SyncGroup",
+	apiKeyApiVersions:         "ApiVersions",
+	apiKeyCreateTopics:        "CreateTopics",
+	apiKeyInitProducerId:      "InitProducerId",
+	apiKeyShareGroupHeartbeat: "ShareGroupHeartbeat",
+	apiKeyShareFetch:          "ShareFetch",
+	apiKeyShareAcknowledge:    "ShareAcknowledge",
+}
+
+// requestTimes has a timing for every kind of request. The map itself never changes, so
+// nobody needs a lock for it.
+type requestTimes map[int16]*timing
+
+func newRequestTimes() requestTimes {
+	times := make(requestTimes)
+	for apiKey := range requestNames {
+		times[apiKey] = new(timing)
+	}
+	return times
+}
+
+// noteRequest notes how long it took to answer a request. err says why there is no answer.
+func (s *Server) noteRequest(request []byte, took time.Duration, err error) {
+	if err == errNoLeader {
+		s.sentAway.Add(1)
+	}
+	if err != nil {
+		return
+	}
+	// A request begins with its kind, and there was an answer, so it is one that we know.
+	s.requestTimes[int16(binary.BigEndian.Uint16(request))].note(took)
+}
+
+func (s *Server) addRequests(p *page) {
+	p.about("acklog_request_seconds", "histogram", "How long it took to answer a request. Fetch, ShareFetch, JoinGroup and SyncGroup also wait on purpose, for new messages or for other consumers.")
+	for _, api := range supportedAPIs {
+		if t := s.requestTimes[api.apiKey]; t.sum.Load() > 0 { // or the page would be long
+			p.addTiming(t, "request", requestNames[api.apiKey])
+		}
+	}
+	p.about("acklog_requests_without_leader_total", "counter", "How many requests got no answer because this broker did not know who leads.")
+	p.add(float64(s.sentAway.Load()))
+	p.about("acklog_connections", "gauge", "How many connections are open, from clients and from other brokers.")
+	p.add(float64(s.connectionCount()))
+}
+
+func (s *Server) connectionCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.connections)
 }
 
 // ---- the program ----
