@@ -1593,6 +1593,9 @@ And this is what one has to know about the numbers:
 - `Fetch`, `ShareFetch`, `JoinGroup` and `SyncGroup` also wait on purpose, for new messages
   or for other consumers. If they take long, that is not a bad sign.
 - A request that another broker passes on to the leader is counted by both.
+- A broker only finds out that its disk hangs when it wants to store something. The signs of
+  life between the brokers do not need the disk. So as long as there is nothing to store,
+  the page says that all is well.
 - **The broker does not know how long a client has waited.** It measures from the moment when
   it has read a request until it has the answer. In a trial with the real Prometheus I killed
   the leader twice in 40 seconds. For the client, one message in a hundred took longer than
