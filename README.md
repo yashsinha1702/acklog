@@ -69,9 +69,14 @@ number its batches, so that a batch it has to send twice is stored once.
   something wrong with them: [BROKEN.md](BROKEN.md). It has to notice, and the report has to
   say which promise is broken.
 
+**Stage 5, running it like a real service, has begun.** Every broker can show how it is
+doing, on a page for a browser or for Prometheus: who leads, how far behind the others are,
+how long the requests and the disk take, and what every group still has to do.
+
 "How several brokers agree" explains how it works, what happens when something
-breaks, and how all that is tested. "How fast it is" has the numbers, "Run it"
-shows how to start three brokers, and the plan at the end has the next steps.
+breaks, and how all that is tested. "How fast it is" has the numbers, "How a broker
+shows how it is doing" is about the page, "Run it" shows how to start three brokers,
+and the plan at the end has the next steps.
 
 It answers seventeen requests:
 
@@ -95,7 +100,7 @@ It answers seventeen requests:
 | `ShareFetch` | 1 | to be handed messages as a member of a share group, and to say what became of the ones it had |
 | `ShareAcknowledge` | 1 | to say what became of its messages without asking for more, and to close its share session |
 
-Real clients, used without changes (checked 25 Dec 2026):
+Real clients, used without changes (checked 30 Dec 2026):
 
 | Client | Version | Topics | Send messages | Read messages | Read as a group | Sent twice, stored once |
 |---|---|---|---|---|---|---|
@@ -1522,12 +1527,94 @@ the consumer asked for.
 What these numbers leave out: a client or a broker on another machine, several
 share consumers at once with a real client, and a comparison with Kafka itself.
 
+## How a broker shows how it is doing
+
+If something goes wrong at night, nobody wants to find out from the logs what it is. So a
+broker can have a second address, next to the one for clients:
+
+```
+go run . -metrics localhost:9101       # and then look at http://localhost:9101/metrics
+```
+
+There it shows a page of plain text, with one number per line. This is a part of it:
+
+```
+# HELP acklog_leads Whether this broker leads.
+# TYPE acklog_leads gauge
+acklog_leads 1
+# HELP acklog_share_lag How many messages of a partition a share group has not finished yet.
+# TYPE acklog_share_lag gauge
+acklog_share_lag{group="mails",topic="orders",partition="0"} 12
+```
+
+It is the format of [Prometheus](https://prometheus.io/docs/instrumenting/exposition_formats/).
+That is a program that reads the pages of all brokers every few seconds, and keeps the
+numbers. So one can see how they change, draw them, and be told when one looks wrong.
+
+| What it is about | Numbers (all of them begin with `acklog_`) | What is a bad sign |
+|---|---|---|
+| who leads | `leads`, `leader`, `term` | nobody leads for more than a few seconds, or the term goes up again and again |
+| the other brokers | `follower_up`, `follower_in_sync`, `follower_behind_changes`, `votes` | one of them is down, or it falls further and further behind |
+| the disk | `disk_sync_seconds`, `disk_waiting_seconds`, `broken`, `journal_bytes` | `disk_waiting_seconds` grows: the disk hangs. `broken` is 1: it has failed |
+| the requests | `request_seconds` for each kind, `requests_without_leader_total`, `connections` | they take longer than usual |
+| what is stored | `topic_messages_total`, `topic_bytes`, `changes_total` | one broker has less than the others, and it stays that way |
+| consumer groups | `group_lag`, `group_members`, `group_generation` | the lag grows. Or the generation goes up all the time: the group shares out its partitions again and again, and does not get to work |
+| share groups | `share_lag`, `share_in_flight`, `share_deliveries_total`, `share_results_total`, `share_given_up_total`, `share_members` | the lag grows. Or many results are `time_up`: the consumers are too slow. Or the broker gives up on messages |
+
+Three more numbers are about the program: since when it runs, how much memory it uses, and
+how many goroutines it has.
+
+These are the rules for the page:
+
+- **It is there when the rest of the broker hangs**, because that is when somebody needs it.
+  So it never waits for the disk or for another broker. It only takes locks that nobody
+  holds while waiting for one of these. I had the pages read all the time while the test
+  let the disks hang, for up to 2.3 seconds. No page took longer than 40 ms.
+- **Most of the numbers are not kept anywhere.** When somebody asks, the broker looks how
+  things stand. Only what is over at once has to be counted when it happens: how long
+  something took, and what became of a message.
+- **Whoever does not know something says nothing.** Only the leader knows how the others are
+  doing, and only the leader looks after the groups. The pages of the others do not have
+  these numbers. A 0 there would be wrong.
+- **Every message that is handed out has one result.** Its consumer can say that it is done
+  (`accepted`), that somebody else should have it (`released`), that it is no good
+  (`rejected`), or that there is no such message (`gap`). Or the consumer says nothing, and
+  its time is up (`time_up`) or it is gone (`consumer_gone`). So the deliveries are all
+  results together, and what is in flight. That is true at every moment, and the tests
+  check it.
+- **A broker counts what it has seen itself.** The counters begin at 0 when it is started,
+  and those of the share groups also when it begins to lead. Prometheus knows that counters
+  do that.
+
+And this is what one has to know about the numbers:
+
+- For about a second two brokers can say that they lead. The old one is cut off, and does
+  not know yet that it is over. The one with the higher `term` is right.
+- `Fetch`, `ShareFetch`, `JoinGroup` and `SyncGroup` also wait on purpose, for new messages
+  or for other consumers. If they take long, that is not a bad sign.
+- A request that another broker passes on to the leader is counted by both.
+- **The broker does not know how long a client has waited.** It measures from the moment when
+  it has read a request until it has the answer. In a trial with the real Prometheus I killed
+  the leader twice in 40 seconds. For the client, one message in a hundred took longer than
+  a second. The brokers said that they had stored 99 of 100 within 2 ms, and that is true:
+  the waiting was done when there was no leader that could have measured it. So somebody has
+  to measure from outside, too. That is in the plan.
+
+The names of all topics and groups are on the page, and there is no password. So its address
+should not be open to everybody. Without `-metrics` there is no page.
+
+`compat/metrics_librdkafka.py` compares the pages of three brokers with what real clients
+know, and reads them with the library of the Prometheus project. It has found a mistake: if a
+share group had not taken anything from a partition yet, the next leader did not have that
+partition on its page. There were 940 messages left, and it said 440.
+
 ## Run it
 
 You need [Go](https://go.dev/dl/) 1.24 or newer.
 
 ```
 go run .           # start the broker on 127.0.0.1:9092, storing data in ./data
+go run . -metrics localhost:9101     # the same, and it shows how it is doing at http://localhost:9101/metrics
 go test ./...      # run the tests
 go test -run NONE -bench . -benchtime 2s     # run the benchmarks (about a minute)
 go test -run TestRaftGames . -raft-games 100000              # play more random games (about four minutes)
@@ -1555,8 +1642,9 @@ go build -o acklog .
 ```
 
 Their data goes into the folders `data1`, `data2` and `data3`. After a second or
-two each of them says who leads, for example `broker 2 leads (term 1)`. Clients
-can be given the address of any broker, or better all of them, in case one is
+two each of them says who leads, for example `broker 2 leads (term 1)`. If they should
+also show how they are doing, each of them needs a `-metrics` with an address of its own.
+Clients can be given the address of any broker, or better all of them, in case one is
 down when the client starts:
 
 ```
@@ -1575,6 +1663,9 @@ hang (`hang`, which needs Linux and `strace`), or take away a broker's disk (`lo
 ```
 python compat/three_brokers.py ./acklog
 ```
+
+Its brokers show how they are doing at http://127.0.0.1:9202/metrics, and the same with 9203
+and 9204.
 
 Do one of these things to the leader, and then send a message from another terminal. It
 takes a second or two until it is stored, and `send.mjs` says where:
@@ -1618,6 +1709,7 @@ python share_restart_librdkafka.py ../acklog     # kills the broker again and ag
 python power_cut.py ../acklog        # cuts the power of a broker at many moments, on paper (see below)
 python failover_librdkafka.py ../acklog       # starts three brokers, and lets all kinds of things happen to them (see below)
 python failover_kafka_python.py ../acklog
+python metrics_librdkafka.py ../acklog        # starts three brokers, and compares their pages with what the clients know
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>-<ID>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
@@ -1685,7 +1777,7 @@ it.
 
 | File | What it does |
 |---|---|
-| `main.go` | reads the flags (`-addr`, `-advertise`, `-brokers`, `-data`, `-fsync`, `-group-delay`, `-id`, `-journal-size`, `-lock-time`) and starts the server |
+| `main.go` | reads the flags (`-addr`, `-advertise`, `-brokers`, `-data`, `-fsync`, `-group-delay`, `-id`, `-journal-size`, `-lock-time`, `-metrics`) and starts the server |
 | `server.go` | accepts connections, reads one request at a time, sends the response, says when a connection has ended, and takes in what other brokers have to say |
 | `leader.go` | how clients find the broker that leads: which requests any broker takes, and passing them on to the leader |
 | `wire.go` | turns bytes into numbers and strings, and back, in both of Kafka's formats, the old one and the newer "flexible" one |
@@ -1729,6 +1821,7 @@ it.
 | `init_producer_id.go` | the `InitProducerId` request: a producer asks for its ID |
 | `producer_ids.go` | the count of producer IDs, so that no ID is handed out twice |
 | `errors.go` | the error codes sent to clients |
+| `metrics.go` | the page on which a broker shows how it is doing |
 | `*_test.go` | the tests, next to the code they test |
 | `raft_test.go`, `raft_game_test.go`, `raft_every_test.go` | the tests for `raft.go`: a small story for every rule, random games, and every situation that three brokers can get into |
 | `journal_round_test.go`, `cluster_test.go`, `leader_test.go`, `copy_test.go`, `hanging_disk_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, how clients find the leader, brokers that get a copy, disks that hang, and brokers that are killed |
@@ -1810,7 +1903,15 @@ random while clients work with them, and the test writes down what it has checke
 - [x] brokers with a mistake in them: the test has to notice, and its report has to name a
       promise that is really broken
 
+Stage 5, running it like a real service:
+
+- [x] a page on which every broker shows how it is doing
+- [ ] the storm reads these pages: every accident has to show up in a number, and when all
+      is well, no number may look wrong
+- [ ] a program that sends messages at a fixed speed, and measures from outside
+- [ ] a page with charts, and an alarm for what needs somebody
+- [ ] making the slowest part faster, with numbers from before and after
+
 After that:
 
-5. running it like a real service: metrics, dashboards, load tests
 6. a queue layer on top (retries, delays, dead letters) with a TypeScript SDK
