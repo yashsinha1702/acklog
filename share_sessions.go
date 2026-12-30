@@ -277,6 +277,7 @@ func (st *shareStore) endSession(key sessionKey) {
 		logEnd := at.log().end()
 		hadFree := p.hasFree(logEnd)
 
+		p.unlockExpired(st.now())
 		p.unlockAll(key.member)
 		st.wakeIfFreed(p, logEnd, hadFree)
 	}

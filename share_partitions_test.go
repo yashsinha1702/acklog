@@ -564,9 +564,12 @@ func TestSharedPartitionAgainstAPlainCopyOfTheRules(t *testing.T) {
 			mostToTake, longestStep, releaseOneIn = 900, 3, 40
 		}
 
-		giveBackPlain := func(m *plainMessage) {
+		var counts deliveryCounts // what the page with the numbers has to say, see metrics.go
+		giveBackPlain := func(m *plainMessage, why int8) {
+			counts.results[why]++
 			if m.deliveries >= maxDeliveries {
 				*m = plainMessage{state: messageDone}
+				counts.givenUp++
 			} else {
 				*m = plainMessage{state: messageFree, deliveries: m.deliveries}
 			}
@@ -624,6 +627,7 @@ func TestSharedPartitionAgainstAPlainCopyOfTheRules(t *testing.T) {
 				if handed != count {
 					t.Fatalf("seed %d move %d: %d messages were handed out, want %d", seed, move, handed, count)
 				}
+				counts.deliveries += count
 
 			case 5, 6, 7: // a member acknowledges
 				// Most of the time it is a run of messages that the member
@@ -680,9 +684,10 @@ func TestSharedPartitionAgainstAPlainCopyOfTheRules(t *testing.T) {
 							what = ack.types[offset-first]
 						}
 						if what == ackRelease {
-							giveBackPlain(&plain[offset])
+							giveBackPlain(&plain[offset], ackRelease)
 						} else {
 							plain[offset] = plainMessage{state: messageDone}
+							counts.results[what]++
 						}
 					}
 				}
@@ -692,7 +697,7 @@ func TestSharedPartitionAgainstAPlainCopyOfTheRules(t *testing.T) {
 				p.unlockExpired(now)
 				for i := range plain[:inPlayEnd()] {
 					if plain[i].state == messageLocked && !now.Before(plain[i].until) {
-						giveBackPlain(&plain[i])
+						giveBackPlain(&plain[i], resultTimeUp)
 					}
 				}
 
@@ -703,12 +708,15 @@ func TestSharedPartitionAgainstAPlainCopyOfTheRules(t *testing.T) {
 				p.unlockAll(member)
 				for i := range plain[:inPlayEnd()] {
 					if plain[i].state == messageLocked && plain[i].owner == member {
-						giveBackPlain(&plain[i])
+						giveBackPlain(&plain[i], resultConsumerGone)
 					}
 				}
 			}
 
-			// The two have to agree about every message.
+			// The two have to agree about every message, and about what has happened so far.
+			if p.counts != counts {
+				t.Fatalf("seed %d move %d: the counts are %+v, the plain copy says %+v", seed, move, p.counts, counts)
+			}
 			if p.start != plainStart() {
 				t.Fatalf("seed %d move %d: the start is %d, the plain copy says %d", seed, move, p.start, plainStart())
 			}

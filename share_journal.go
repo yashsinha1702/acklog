@@ -147,6 +147,7 @@ func (st *shareStore) takeOver(term int64, topics *topicStore) error {
 		// The journal does not say until when a message is locked, so to
 		// unlockExpired all of these locks ran out long ago.
 		p.unlockExpired(st.now())
+		p.counts = deliveryCounts{givenUp: p.counts.givenUp} // the rest is what other leaders did
 	}
 	st.term = term
 	st.partitions = partitions

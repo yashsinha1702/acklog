@@ -363,6 +363,33 @@ func (s *offsetStore) groupNames() (names []string) {
 	return names
 }
 
+// ---- the share groups ----
+
+// deliveryCounts counts what happens to the messages of a shared partition, from the moment
+// when this broker begins to lead. Every message that is handed out has one result in the
+// end. So the deliveries are all results together, and the messages that are out right now.
+type deliveryCounts struct {
+	deliveries int64
+	results    [len(resultNames)]int64
+	givenUp    int64 // how many messages came back so often that nobody gets them any more
+}
+
+// The results. The first four are what a consumer can say about a message, with Kafka's
+// numbers (see acknowledge). The others are for when it says nothing.
+const (
+	resultTimeUp       int8 = 4
+	resultConsumerGone int8 = 5
+)
+
+var resultNames = [...]string{
+	ackGap:             "gap",
+	ackAccept:          "accepted",
+	ackRelease:         "released",
+	ackReject:          "rejected",
+	resultTimeUp:       "time_up",
+	resultConsumerGone: "consumer_gone",
+}
+
 // ---- the program ----
 
 // addProgram writes a few numbers about the program. Other programs in Go have the same

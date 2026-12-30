@@ -83,6 +83,8 @@ type sharedPartition struct {
 
 	start    int64           // every message before this offset is done
 	messages []sharedMessage // messages[i] is the message at offset start+i
+
+	counts deliveryCounts // for the page with the numbers, see metrics.go
 }
 
 // lockedRange is a run of messages that was handed to a member in one go:
@@ -154,6 +156,7 @@ func (p *sharedPartition) lock(member string, first, last int64, until time.Time
 			ranges = append(ranges, lockedRange{first: offset, last: offset, deliveries: m.deliveries})
 		}
 	}
+	p.counts.deliveries += last - first + 1
 	return ranges
 }
 
@@ -186,7 +189,7 @@ type acknowledgement struct {
 func (p *sharedPartition) acknowledge(member string, acks []acknowledgement) int16 {
 	// The changes are made on a copy of the list. If something turns out to
 	// be wrong halfway through, the real list has not been touched.
-	messages := slices.Clone(p.messages)
+	messages, results := slices.Clone(p.messages), p.counts.results
 	var givenUp []int64
 
 	for _, ack := range acks {
@@ -219,10 +222,11 @@ func (p *sharedPartition) acknowledge(member string, acks []acknowledgement) int
 			default:
 				return errorInvalidRequest
 			}
+			results[what]++
 		}
 	}
 
-	p.messages = messages
+	p.messages, p.counts.results = messages, results
 	p.dropDone()
 	for _, offset := range givenUp {
 		p.logGivenUp(offset)
@@ -235,6 +239,7 @@ func (p *sharedPartition) unlockExpired(now time.Time) {
 	for i := range p.messages {
 		m := &p.messages[i]
 		if m.state == messageLocked && !now.Before(m.lockedUntil) {
+			p.counts.results[resultTimeUp]++
 			if !giveBack(m) {
 				p.logGivenUp(p.start + int64(i))
 			}
@@ -249,6 +254,7 @@ func (p *sharedPartition) unlockAll(member string) {
 	for i := range p.messages {
 		m := &p.messages[i]
 		if m.state == messageLocked && m.owner == member {
+			p.counts.results[resultConsumerGone]++
 			if !giveBack(m) {
 				p.logGivenUp(p.start + int64(i))
 			}
@@ -273,6 +279,7 @@ func giveBack(m *sharedMessage) (freeAgain bool) {
 // logGivenUp writes down that a message was given up on. Nobody will ever be
 // handed it again, so this line is the only trace it leaves.
 func (p *sharedPartition) logGivenUp(offset int64) {
+	p.counts.givenUp++
 	log.Printf("%s: giving up on the message at offset %d: it was handed out %d times and never finished",
 		p.name, offset, maxDeliveries)
 }
