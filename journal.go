@@ -120,7 +120,6 @@ type journal struct {
 	leading         int64     // the term in which this broker leads and has taken over, or 0
 	leader          int32     // who leads as far as this broker knows, or nobody
 	gaveUpAt        time.Time // when this broker last stopped being the leader
-	up, inSync      []int32   // if this broker leads: which ones are running, and which of them keep up
 	carriedOut      int64     // the last change that was carried out as of the last round
 	broken          error     // set when something went wrong, see fail
 	checkpointAfter int64     // how many bytes a file gets before it is time for a checkpoint
@@ -132,6 +131,8 @@ type journal struct {
 	leaderChanged *signal       // announced when leading or leader changes
 	gaveUp        chan struct{} // tells the server that this broker led, and that its disk hangs
 	failed        chan struct{} // closed when something went wrong, see fail
+
+	others []otherBroker // if this broker leads: how the other ones are doing
 
 	// The files, the rules and the fields below belong to the goroutine in run.
 	// It holds this lock while it does a round. Whoever holds it in between can
@@ -202,8 +203,6 @@ func newJournal(files *journalFiles, vote *voteFile) *journal {
 		stopped:         make(chan struct{}),
 		checkpointAfter: journalSize * 1024 * 1024,
 		leader:          nobody,
-		up:              []int32{vote.id},
-		inSync:          []int32{vote.id},
 		leaderChanged:   newSignal(),
 		gaveUp:          make(chan struct{}, 1),
 		failed:          make(chan struct{}),
@@ -511,7 +510,7 @@ func (j *journal) noteOthers() {
 	if len(j.raft.others) == 0 {
 		return
 	}
-	up, inSync := []int32{j.raft.id}, []int32{j.raft.id}
+	var others []otherBroker
 	for _, p := range j.raft.others {
 		lost := j.raft.role == leading && p.lost
 		if p.newcomer != 0 && p.newcomer != j.knownNewcomers[p.id] {
@@ -522,19 +521,22 @@ func (j *journal) noteOthers() {
 				p.id, p.next, j.raft.entries[0].number+1)
 		}
 		j.knownLost[p.id], j.knownNewcomers[p.id] = lost, p.newcomer
-		if p.isUp() {
-			up = append(up, p.id)
-			if !lost && p.newcomer == 0 {
-				inSync = append(inSync, p.id)
-			}
-		}
+		others = append(others, otherBroker{
+			id:       p.id,
+			isUp:     p.isUp(),
+			isInSync: p.isUp() && !lost && p.newcomer == 0,
+		})
 	}
-	slices.Sort(up)
-	slices.Sort(inSync)
-
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.up, j.inSync = up, inSync
+	j.others = others
+}
+
+// otherBroker is how another broker is doing, as far as the leader knows.
+type otherBroker struct {
+	id       int32
+	isUp     bool // it is running
+	isInSync bool // and it keeps up
 }
 
 // setLeading notes in which term this broker leads, or with 0 that it does not.
@@ -629,7 +631,19 @@ func (j *journal) progress() int64 {
 func (j *journal) brokers() (up, inSync []int32) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.up, j.inSync
+
+	up, inSync = []int32{j.vote.id}, []int32{j.vote.id}
+	for _, b := range j.others {
+		if b.isUp {
+			up = append(up, b.id)
+		}
+		if b.isInSync {
+			inSync = append(inSync, b.id)
+		}
+	}
+	slices.Sort(up)
+	slices.Sort(inSync)
+	return up, inSync
 }
 
 // fail records that something went wrong: with writing the journal, with
