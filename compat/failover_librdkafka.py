@@ -236,9 +236,12 @@ def wait_until(id, keeps_up):
     not any more. Returns how long it took."""
     started = time.time()
     while time.time() < started + 60:
-        partition = admin.list_topics("disks", timeout=10).topics["disks"].partitions[0]
-        if (id in partition.isrs) == keeps_up:
-            return time.time() - started
+        try:
+            partition = admin.list_topics("disks", timeout=10).topics["disks"].partitions[0]
+            if (id in partition.isrs) == keeps_up:
+                return time.time() - started
+        except KafkaException:
+            pass  # the client has asked the broker that was killed just now
         time.sleep(0.02)
     check(False, f"broker {id} {'does not keep up' if keeps_up else 'is gone, and the leader does not notice'}")
     return 60
