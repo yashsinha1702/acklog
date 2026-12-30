@@ -19,9 +19,21 @@ const kafka = new Kafka({ clientId: 'send', brokers: address.split(','), logLeve
 const admin = kafka.admin()
 const producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1 })
 
+// Creates the topic, or does nothing if it exists. If the broker hangs up while it does
+// that, kafkajs does not try again by itself.
+async function createTopic(tries = 5) {
+  try {
+    await admin.createTopics({ topics: [{ topic, numPartitions: 1 }] })
+  } catch (error) {
+    if (error.name !== 'KafkaJSConnectionClosedError' || tries === 1) throw error
+    await new Promise(resolve => setTimeout(resolve, 500))
+    await createTopic(tries - 1)
+  }
+}
+
 try {
   await admin.connect()
-  await admin.createTopics({ topics: [{ topic, numPartitions: 1 }] }) // does nothing if the topic exists
+  await createTopic()
   await admin.disconnect()
 
   await producer.connect()
