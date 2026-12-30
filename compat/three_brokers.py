@@ -5,6 +5,9 @@ command. The failover checks use it, and it is good for trying things out:
     python three_brokers.py ../acklog          uses 127.0.0.1:9192 to 9194
     python three_brokers.py ../acklog 9292     other ports
 
+The brokers show how they are doing on the ports that are ten higher, so the first one
+does at http://127.0.0.1:9202/metrics.
+
 It prints the addresses, and then it takes these commands, one per line:
 
     kill      kill the broker that leads, in the middle of whatever it is doing
@@ -88,6 +91,7 @@ class Brokers:
         self.flags = flags
         self.ports = [port, port + 1, port + 2]
         self.addresses = [f"127.0.0.1:{p}" for p in self.ports]
+        self.pages = {id: f"127.0.0.1:{self.ports[id - 1] + 10}" for id in (1, 2, 3)}  # see metrics.go
         self.wires = {(a, b): Wire(self.ports[b - 1]) for a in (1, 2, 3) for b in (1, 2, 3) if a != b}
         for (a, b), wire in self.wires.items():
             wire.back = self.wires[b, a]
@@ -108,7 +112,7 @@ class Brokers:
             with open(os.path.join(self.folder, f"broker{id}.log"), "a") as log:
                 self.running[id] = subprocess.Popen(
                     [self.program, "-id", str(id), "-brokers", ",".join(brokers), "-advertise", ",".join(self.addresses),
-                     "-data", self.data(id), *self.flags], stdout=log, stderr=log)
+                     "-data", self.data(id), "-metrics", self.pages[id], *self.flags], stdout=log, stderr=log)
         return down
 
     def data(self, id):
@@ -194,7 +198,7 @@ class Brokers:
     def logged(self):
         """What the brokers have logged since the last time, without what is part of
         the game."""
-        usual = ("listening on", "telling clients to connect", "leads (term", "does not lead any more", "cannot be reached",
+        usual = ("listening on", "showing how the broker is doing", "telling clients to connect", "leads (term", "does not lead any more", "cannot be reached",
                  "connected to broker", "has an empty folder", "votes from now on",
                  "connection reset by peer")  # this one is a client that did not wait for its answer
         lines = []
