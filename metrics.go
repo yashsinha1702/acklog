@@ -38,6 +38,7 @@ package main
 // say nothing.
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"log"
@@ -82,8 +83,13 @@ func (s *Server) ShowMetrics(address string) error {
 // metrics returns the page.
 func (s *Server) metrics() []byte {
 	p := &page{}
-	p.addJournal(s.storage.journal.state())
+	state := s.storage.journal.state()
+	p.addJournal(state)
 	s.addRequests(p)
+	s.addTopics(p)
+	if state.leads {
+		s.addConsumerGroups(p)
+	}
 	p.addProgram(s.started)
 	return p.text
 }
@@ -285,6 +291,76 @@ func (s *Server) connectionCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.connections)
+}
+
+// ---- the topics ----
+
+func (s *Server) addTopics(p *page) {
+	topics := s.topics.all()
+	p.about("acklog_topic_messages_total", "counter", "How many messages a partition has got so far, on this broker.")
+	for _, t := range topics {
+		for i, l := range t.partitions {
+			p.add(float64(l.end()), "topic", t.name, "partition", fmt.Sprint(i))
+		}
+	}
+	p.about("acklog_topic_bytes", "gauge", "How long the file of a partition is, on this broker.")
+	for _, t := range topics {
+		for i, l := range t.partitions {
+			p.add(float64(l.length()), "topic", t.name, "partition", fmt.Sprint(i))
+		}
+	}
+}
+
+// ---- the consumer groups ----
+
+func (s *Server) addConsumerGroups(p *page) {
+	groups := s.groups.numbers()
+	p.about("acklog_group_members", "gauge", "How many members a consumer group has.")
+	for _, g := range groups {
+		p.add(float64(g.members), "group", g.name)
+	}
+	p.about("acklog_group_generation", "gauge", "The generation of a consumer group. It goes up whenever the partitions are shared out anew.")
+	for _, g := range groups {
+		p.add(float64(g.generation), "group", g.name)
+	}
+	p.about("acklog_group_lag", "gauge", "How many messages of a partition a consumer group has not read yet, going by the offsets that it has committed.")
+	for _, group := range s.offsets.groupNames() {
+		for _, c := range s.offsets.all(group) {
+			if t, found := s.topics.get(c.topic); found && int(c.partition) < len(t.partitions) {
+				lag := max(0, t.partitions[c.partition].end()-c.offset)
+				p.add(float64(lag), "group", group, "topic", c.topic, "partition", fmt.Sprint(c.partition))
+			}
+		}
+	}
+}
+
+// groupNumbers is what the page says about a group.
+type groupNumbers struct {
+	name       string
+	members    int
+	generation int32
+}
+
+// numbers returns the consumer groups, sorted by name.
+func (s *groupStore) numbers() (list []groupNumbers) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, g := range s.groups {
+		list = append(list, groupNumbers{g.name, len(g.members), g.generation})
+	}
+	slices.SortFunc(list, func(a, b groupNumbers) int { return cmp.Compare(a.name, b.name) })
+	return list
+}
+
+// groupNames returns every group that has committed offsets, sorted by name.
+func (s *offsetStore) groupNames() (names []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name := range s.groups {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 // ---- the program ----

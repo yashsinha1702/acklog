@@ -167,6 +167,29 @@ func TestShowMetrics(t *testing.T) {
 	}
 }
 
+// Prometheus does not take a page with a line that it does not understand. A client can choose
+// the name of a group, so it must not matter what is in there.
+func TestStrangeNamesOnThePage(t *testing.T) {
+	server := newTestServer(t)
+	mustCreate(t, server.topics, "orders", 1)
+	produceTo(t, server, "orders", 0, 3)
+	for name, want := range map[string]string{
+		`with "quotes"`:        `with \"quotes\"`,
+		"two\nlines":           `two\nlines`,
+		`C:\new`:               `C:\\new`,
+		"Grüße an 東京":          "Grüße an 東京",
+		"broken \xff\xfe text": "broken ? text",
+		`"} 1`:                 `\"} 1`,
+	} {
+		if code := commitOne(t, server, offsetCommitRequest(4, name, -1, "", "orders", 0, 1, "")); code != errorNone {
+			t.Fatalf("committing an offset for the group %q: error %d", name, code)
+		}
+		expectMetrics(t, "with a strange name", metricsOf(t, server), map[string]float64{
+			`acklog_group_lag{group="` + want + `",topic="orders",partition="0"}`: 2,
+		})
+	}
+}
+
 // ---- how long things take ----
 
 func TestTiming(t *testing.T) {
@@ -254,18 +277,28 @@ func TestMetricsOfABroker(t *testing.T) {
 	ask(produceRequest(7, 1, "orders", 0, batch))
 	send(t, conn, produceRequest(7, 0, "orders", 1, makeBatch("d"))) // this one gets no answer
 	ask(produceRequest(7, 1, "orders", 1, makeBatch("e")))
+	ask(offsetCommitRequest(4, "billing", -1, "", "orders", 0, 2, ""))
+	ask(offsetCommitRequest(4, "mails", -1, "", "orders", 1, 100, "")) // further than there are messages
 	settle(t, server.storage)
 	got := metricsOf(t, server)
 	expectMetrics(t, "after some work", got, map[string]float64{
 		"acklog_connections": 1,
-		`acklog_request_seconds_count{request="CreateTopics"}`: 1,
-		`acklog_request_seconds_count{request="Produce"}`:      4,
-		`acklog_request_seconds_count{request="Fetch"}`:        missing,
-		`acklog_changes_total`:                                 7, // the one with the topic that settle asks for is one, too
-		`acklog_journal_bytes`:                                 float64(server.storage.journal.files.size),
+		`acklog_request_seconds_count{request="CreateTopics"}`:           1,
+		`acklog_request_seconds_count{request="Produce"}`:                4,
+		`acklog_request_seconds_count{request="OffsetCommit"}`:           2,
+		`acklog_request_seconds_count{request="Fetch"}`:                  missing,
+		`acklog_topic_messages_total{topic="orders",partition="0"}`:      6,
+		`acklog_topic_messages_total{topic="orders",partition="1"}`:      2,
+		`acklog_topic_bytes{topic="orders",partition="0"}`:               float64(2 * len(batch)),
+		`acklog_group_lag{group="billing",topic="orders",partition="0"}`: 4,
+		`acklog_group_lag{group="billing",topic="orders",partition="1"}`: missing,
+		`acklog_group_lag{group="mails",topic="orders",partition="1"}`:   0,
+		`acklog_group_members{group="billing"}`:                          missing, // it has only noted how far it is
+		`acklog_changes_total`:                                           9,       // the one with the topic that settle asks for is one, too
+		`acklog_journal_bytes`:                                           float64(server.storage.journal.files.size),
 	})
-	if syncs := got["acklog_disk_sync_seconds_count"]; syncs < 4 || syncs > 7 {
-		t.Errorf("the disk was asked %v times for 7 changes", syncs)
+	if syncs := got["acklog_disk_sync_seconds_count"]; syncs < 6 || syncs > 9 {
+		t.Errorf("the disk was asked %v times for 9 changes", syncs)
 	}
 }
 
@@ -282,6 +315,16 @@ func TestARequestThatWaitsIsTimedToo(t *testing.T) {
 	})
 }
 
+func TestMembersOnThePage(t *testing.T) {
+	server := startServerIn(t, t.TempDir())
+	conn := connect(t, server.Addr())
+	becomeMember(t, conn)
+	expectMetrics(t, "with a consumer group", metricsOf(t, server), map[string]float64{
+		`acklog_group_members{group="billing"}`:    1,
+		`acklog_group_generation{group="billing"}`: 1,
+	})
+}
+
 // ---- several brokers ----
 
 func TestMetricsOfSeveralBrokers(t *testing.T) {
@@ -289,6 +332,8 @@ func TestMetricsOfSeveralBrokers(t *testing.T) {
 	c, leader := startedCluster(t, 3)
 	mustCreate(t, c.storage(leader).topics, "orders", 1)
 	store(t, c.storage(leader).topics, "orders", 0, "a", "b")
+	becomeMember(t, connect(t, c.addresses[leader-1]))
+	commitOne(t, c.server(leader), offsetCommitRequest(4, "mails", -1, "", "orders", 0, 1, ""))
 	c.waitForCopies(leader)
 
 	var others []int32
@@ -299,6 +344,8 @@ func TestMetricsOfSeveralBrokers(t *testing.T) {
 	}
 	about := func(name string, id int32) string { return fmt.Sprintf(`acklog_follower_%s{broker="%d"}`, name, id) }
 	onlyOnTheLeadersPage := []string{
+		`acklog_group_members{group="billing"}`,
+		`acklog_group_lag{group="mails",topic="orders",partition="0"}`,
 		about("up", others[0]), about("in_sync", others[1]), about("behind_changes", others[1]),
 	}
 
@@ -322,6 +369,7 @@ func TestMetricsOfSeveralBrokers(t *testing.T) {
 			"acklog_leads":  0,
 			"acklog_leader": float64(leader),
 			"acklog_term":   float64(term),
+			`acklog_topic_messages_total{topic="orders",partition="0"}`: 2,
 		})
 		for _, what := range onlyOnTheLeadersPage {
 			expectMetrics(t, "on the page of a follower", page, map[string]float64{what: missing})
@@ -412,6 +460,7 @@ func TestThePageWhileADiskHangs(t *testing.T) {
 		old := c.waitForLeader()
 		mustCreate(t, c.storage(old).topics, "orders", 1)
 		store(t, c.storage(old).topics, "orders", 0, "a")
+		becomeMember(t, connect(t, c.addresses[old-1]))
 		c.waitForCopies(old)
 
 		pageOf := func(id int32) map[string]float64 {
@@ -434,7 +483,8 @@ func TestThePageWhileADiskHangs(t *testing.T) {
 		eventually(t, "the old leader knows that it does not lead any more", func() bool { return pageOf(old)["acklog_leads"] == 0 })
 		stuck := pageOf(old)
 		expectMetrics(t, "on the page of the old leader", stuck, map[string]float64{
-			"acklog_broken": 0,
+			"acklog_broken":                         0,
+			`acklog_group_members{group="billing"}`: missing,
 		})
 		waited := stuck["acklog_disk_waiting_seconds"]
 		if waited < electionTicks*testTick.Seconds()/2 {
