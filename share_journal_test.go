@@ -327,9 +327,13 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 	server.storage.journal.files.syncWrites = true
 	begins, finish := blockDisk(server.storage.journal)
 
-	// afterOneSync sends a request of Ana's that needs the disk once, and returns the
-	// answer. meanwhile is called while she waits.
-	afterOneSync := func(what string, request []byte, meanwhile func()) []byte {
+	// afterTheDisk sends a request of Ana's that needs the disk, and returns the answer.
+	// meanwhile is called while she waits.
+	//
+	// Mostly the disk is needed once. But if she says something and asks for more with the
+	// same request, that makes two changes. Now and then the journal begins with the first one
+	// when the second one is not there yet.
+	afterTheDisk := func(what string, request []byte, meanwhile func()) []byte {
 		t.Helper()
 		answers := make(chan []byte, 1)
 		go func() {
@@ -341,27 +345,33 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 		}()
 		<-begins
 		meanwhile()
-		select {
-		case early := <-answers:
-			t.Errorf("%s was answered before the disk had it", what)
-			answers <- early
-		case <-time.After(50 * time.Millisecond):
+		for {
+			select {
+			case early := <-answers:
+				t.Errorf("%s was answered before the disk had it", what)
+				return early
+			case <-time.After(50 * time.Millisecond):
+			}
+			finish <- nil
+			select {
+			case answer := <-answers:
+				return answer
+			case <-begins:
+			}
 		}
-		finish <- nil
-		return <-answers
 	}
 	nothing := func() {}
 
 	request := shareFetchFor("workers", "ana", 0, of(orders, 0))
 	request.maxRecords = 4
-	answer := decodeShareFetch(t, afterOneSync("the first ShareFetch", request.bytes(), nothing))
+	answer := decodeShareFetch(t, afterTheDisk("the first ShareFetch", request.bytes(), nothing))
 	expectLocked(t, answer, orders, 0, lockedRange{first: 0, last: 3, deliveries: 1})
 
-	// With one request Ana can say something and ask for more. That needs the disk
-	// once, and not twice. And nobody has to wait for her: Bo hears at once that there is
-	// nothing left for him.
+	// With one request Ana can say something and ask for more. And nobody has to wait for
+	// her: Bo hears at once that there is nothing left for him.
 	request = shareFetchFor("workers", "ana", 1, of(orders, 0, one(0, 1, ackAccept)))
-	answer = decodeShareFetch(t, afterOneSync("the second ShareFetch", request.bytes(), func() {
+	answer = decodeShareFetch(t, afterTheDisk("the second ShareFetch", request.bytes(), func() {
+		eventually(t, "Ana has everything that is left", func() bool { return stateOf(server, "workers", orders, 0) == "2|aaaaa" })
 		expectLocked(t, shareFetch(t, server, 2, shareFetchFor("workers", "bo", 0, of(orders, 0))), orders, 0)
 	}))
 	expectLocked(t, answer, orders, 0, lockedRange{first: 4, last: 6, deliveries: 1})
@@ -377,14 +387,14 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 	acknowledge := func(epoch int32, ack acknowledgement) []byte {
 		return shareAcknowledgeBytes("workers", "ana", epoch, of(orders, 0, ack))
 	}
-	answer = decodeShareFetch(t, afterOneSync("a ShareFetch that gets nothing", fetch(2, one(2, 2, ackAccept)), nothing))
+	answer = decodeShareFetch(t, afterTheDisk("a ShareFetch that gets nothing", fetch(2, one(2, 2, ackAccept)), nothing))
 	expectLocked(t, answer, orders, 0)
-	if answer := decodeShareAcknowledge(t, afterOneSync("ShareAcknowledge", acknowledge(3, one(3, 3, ackAccept)), nothing)); answer.errorOf(t, orders, 0) != errorNone {
+	if answer := decodeShareAcknowledge(t, afterTheDisk("ShareAcknowledge", acknowledge(3, one(3, 3, ackAccept)), nothing)); answer.errorOf(t, orders, 0) != errorNone {
 		t.Errorf("ShareAcknowledge: %+v", answer)
 	}
-	afterOneSync("a ShareFetch that closes the session", fetch(closeSessionEpoch, one(4, 4, ackAccept)), nothing)
-	afterOneSync("a ShareFetch that opens another session", fetch(openSessionEpoch), nothing)
-	afterOneSync("a ShareAcknowledge that closes the session", acknowledge(closeSessionEpoch, one(5, 5, ackAccept)), nothing)
+	afterTheDisk("a ShareFetch that closes the session", fetch(closeSessionEpoch, one(4, 4, ackAccept)), nothing)
+	afterTheDisk("a ShareFetch that opens another session", fetch(openSessionEpoch), nothing)
+	afterTheDisk("a ShareAcknowledge that closes the session", acknowledge(closeSessionEpoch, one(5, 5, ackAccept)), nothing)
 
 	// If nothing was taken in, there is nothing to wait for.
 	if code := shareAcknowledge(t, server, "workers", "bo", 1, of(orders, 0, one(3, 3, ackAccept))).errorOf(t, orders, 0); code != errorInvalidRecordState {
@@ -393,9 +403,9 @@ func TestAConsumerIsToldOnlyWhenTheDiskHasIt(t *testing.T) {
 	server.storage.journal.files.waitForDisk = (*os.File).Sync
 }
 
-// While the disk is busy with something else, all partitions of the request get
-// in line. So the next sync covers them all.
-func TestAllPartitionsOfARequestShareOneSync(t *testing.T) {
+// While the disk is busy with something else, everything that a request changes gets in
+// line. So the next sync covers all of it.
+func TestAllChangesOfARequestShareOneSync(t *testing.T) {
 	server, orders := serverWithOrders(t, 3)
 	produceTo(t, server, "orders", 1, 3)
 	produceTo(t, server, "orders", 2, 3)
@@ -412,6 +422,20 @@ func TestAllPartitionsOfARequestShareOneSync(t *testing.T) {
 		answered <- true
 	}()
 	waitForLine(t, server.storage.journal, 3)
+	finish <- nil
+	<-begins
+	finish <- nil
+	<-answered
+
+	// With one request Ana can say something about her messages and ask for more, too.
+	server.topics.addBatch(orders, 1, makeBatch("b"))
+	<-begins
+	go func() {
+		got := shareFetch(t, server, 1, shareFetchFor("workers", "ana", 2, of(orders, 2, one(1, 2, ackAccept))))
+		expectLocked(t, got, orders, 0, lockedRange{first: 3, last: 3, deliveries: 1})
+		answered <- true
+	}()
+	waitForLine(t, server.storage.journal, 2)
 	finish <- nil
 	<-begins
 	finish <- nil
