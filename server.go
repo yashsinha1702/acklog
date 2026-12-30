@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,6 +60,11 @@ type Server struct {
 	// Every connection gets a number, which is one more than the number of
 	// the connection before it.
 	lastConnection atomic.Uint64
+
+	// For the page with the numbers (metrics.go): when the broker was started, and the
+	// server that shows it, if there is one.
+	started       time.Time
+	metricsServer *http.Server
 }
 
 // newServer makes a server around what is stored on the disk. It is not
@@ -83,6 +89,7 @@ func newServer(st *storage, all *cluster) *Server {
 		maxLeaderWait: leaderTicks * all.tickTime,
 		connections:   make(map[net.Conn]bool),
 		closing:       closing,
+		started:       time.Now(),
 	}
 }
 
@@ -177,6 +184,9 @@ func (s *Server) Close() error {
 	err := s.listener.Close()
 	for conn := range s.connections {
 		conn.Close() // the goroutine serving it notices and stops
+	}
+	if s.metricsServer != nil {
+		s.metricsServer.Close()
 	}
 	s.mu.Unlock()
 

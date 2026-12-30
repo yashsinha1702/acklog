@@ -17,6 +17,7 @@ func main() {
 	groupDelay := flag.Duration("group-delay", 3*time.Second, "how long a new consumer group waits for more consumers to join before it shares out the partitions")
 	advertised := flag.String("advertise", "", "address that clients are told to connect to, when it is not the one in -addr: for a broker in a container or behind a proxy; with -brokers it is a list, with an address for each of them")
 	journalMegabytes := flag.Int64("journal-size", journalSize, "how long the journal gets, in megabytes, before the broker makes a checkpoint and starts a new one; a shorter one makes the next start faster")
+	metrics := flag.String("metrics", "", "address where the broker shows how it is doing, for a browser or for Prometheus, like localhost:9101; without it there is no such page")
 	lockTime := flag.Duration("lock-time", shareLockTime, "how long a consumer in a share group has to acknowledge a message before it is handed to another consumer")
 	flag.Parse()
 	if *lockTime <= 0 {
@@ -58,6 +59,11 @@ func main() {
 	}
 	server.shares.lockTime = *lockTime
 	server.storage.journal.setSize(*journalMegabytes * 1024 * 1024)
+	if *metrics != "" {
+		if err := server.ShowMetrics(*metrics); err != nil {
+			log.Fatalf("could not use -metrics: %v", err)
+		}
+	}
 	log.Printf("listening on %s, with %d topics loaded from the folder %q", server.Addr(), len(server.topics.all()), *dataDir)
 
 	if err := server.Serve(); err != nil {

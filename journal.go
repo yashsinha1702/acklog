@@ -132,7 +132,11 @@ type journal struct {
 	gaveUp        chan struct{} // tells the server that this broker led, and that its disk hangs
 	failed        chan struct{} // closed when something went wrong, see fail
 
-	others []otherBroker // if this broker leads: how the other ones are doing
+	others     []otherBroker // if this broker leads: how the other ones are doing
+	busySince  time.Time     // when the round has begun that is going on; it is zero if there is none
+	term       int64         // three more things as of the last round: what term it was,
+	newcomer   bool          // whether this broker was a newcomer (see raft.go),
+	fileLength int64         // and how long the file of the journal was
 
 	// The files, the rules and the fields below belong to the goroutine in run.
 	// It holds this lock while it does a round. Whoever holds it in between can
@@ -282,6 +286,7 @@ func (j *journal) whatArrived() (messages []message, changes []*pendingChange, c
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.rounds++
+	j.busySince = time.Now()
 
 	count, size := 0, 0
 	for count < len(j.inLine) && size < maxRound {
@@ -318,6 +323,7 @@ func (j *journal) run() {
 		}
 		messages, changes, last := j.whatArrived()
 		j.round(messages, changes, ticked)
+		j.noteRest()
 		if last {
 			// These do not count yet, and this broker is not going to find out
 			// whether they ever will.
@@ -404,6 +410,14 @@ func (j *journal) noteProgress() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.carriedOut, j.needsCopy = j.raft.carriedOut, j.raft.needsCopy
+	j.term, j.newcomer, j.fileLength = j.raft.term, j.raft.newcomer, j.files.size
+}
+
+// noteRest notes that there is nothing to do until the next round.
+func (j *journal) noteRest() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.busySince = time.Time{}
 }
 
 // work does what the rules want done now, in the order that they ask for. The
@@ -522,9 +536,11 @@ func (j *journal) noteOthers() {
 		}
 		j.knownLost[p.id], j.knownNewcomers[p.id] = lost, p.newcomer
 		others = append(others, otherBroker{
-			id:       p.id,
-			isUp:     p.isUp(),
-			isInSync: p.isUp() && !lost && p.newcomer == 0,
+			id:          p.id,
+			isUp:        p.isUp(),
+			isInSync:    p.isUp() && !lost && p.newcomer == 0,
+			hasAnswered: p.heard,
+			behind:      j.raft.last() - p.has,
 		})
 	}
 	j.mu.Lock()
@@ -534,9 +550,11 @@ func (j *journal) noteOthers() {
 
 // otherBroker is how another broker is doing, as far as the leader knows.
 type otherBroker struct {
-	id       int32
-	isUp     bool // it is running
-	isInSync bool // and it keeps up
+	id          int32
+	isUp        bool  // it is running
+	isInSync    bool  // and it keeps up
+	hasAnswered bool  // it has said something since this broker leads
+	behind      int64 // how many changes it does not have yet
 }
 
 // setLeading notes in which term this broker leads, or with 0 that it does not.
@@ -644,6 +662,43 @@ func (j *journal) brokers() (up, inSync []int32) {
 	slices.Sort(up)
 	slices.Sort(inSync)
 	return up, inSync
+}
+
+// journalState is what the page with the numbers says about the journal (metrics.go).
+type journalState struct {
+	leads      bool
+	leader     int32
+	term       int64
+	votes      bool // a newcomer does not
+	carriedOut int64
+	fileLength int64
+	others     []otherBroker
+	syncTimes  *timing
+	busyFor    time.Duration // how long the round that is going on has taken so far
+	isBroken   bool
+}
+
+// state returns all of that. It does not wait for the round that is going on.
+func (j *journal) state() journalState {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	busyFor := time.Duration(0)
+	if !j.busySince.IsZero() {
+		busyFor = time.Since(j.busySince)
+	}
+	return journalState{
+		leads:      j.leading != 0,
+		leader:     j.leader,
+		term:       j.term,
+		votes:      !j.newcomer,
+		carriedOut: j.carriedOut,
+		fileLength: j.fileLength,
+		others:     j.others,
+		syncTimes:  &j.files.syncTimes,
+		busyFor:    busyFor,
+		isBroken:   j.broken != nil,
+	}
 }
 
 // fail records that something went wrong: with writing the journal, with

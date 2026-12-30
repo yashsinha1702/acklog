@@ -68,6 +68,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // The name of a topic cannot contain "~", so none of these files can be taken
@@ -86,6 +87,8 @@ type journalFiles struct {
 	size   int64    // how many bytes it has
 	unsafe bool     // something was written that no sync has covered yet, see makeSafe
 	buffer []byte   // what write writes; kept so that the next time can use the memory again
+
+	syncTimes timing // how long the disk took each time, for metrics.go
 }
 
 func newJournalFiles(dir string, syncWrites bool) *journalFiles {
@@ -118,9 +121,11 @@ func (f *journalFiles) makeSafe() error {
 	if !f.syncWrites || !f.unsafe {
 		return nil
 	}
+	began := time.Now()
 	if err := f.waitForDisk(f.file); err != nil {
 		return err
 	}
+	f.syncTimes.note(time.Since(began))
 	f.unsafe = false
 	return nil
 }

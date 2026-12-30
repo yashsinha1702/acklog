@@ -1,0 +1,235 @@
+package main
+
+// A broker shows how it is doing on a page. It has an address of its own for that
+// (the flag -metrics), next to the one for clients. The page is plain text, with one
+// number per line:
+//
+//	# HELP acklog_leads Whether this broker leads.
+//	# TYPE acklog_leads gauge
+//	acklog_leads 1
+//	# HELP acklog_group_lag How many messages a consumer group has not read yet.
+//	# TYPE acklog_group_lag gauge
+//	acklog_group_lag{group="billing",topic="orders",partition="0"} 12
+//
+// A browser can show that. But mostly it is for Prometheus, and this is its format.
+// That is a program that reads the pages of all brokers every few seconds, and keeps
+// what it has read. So one can see how a number has changed, draw it, or be told when it
+// looks wrong.
+//
+// # Where the numbers come from
+//
+// Most of them are not kept anywhere. When somebody asks for the page, the broker looks
+// how things stand: who leads, how many messages a topic has, how far a group has got.
+// Only what is over at once has to be counted when it happens: how long a request took,
+// and what became of the messages of a share group.
+//
+// # When something is wrong
+//
+// That is when people look at the page. So it must not hang only because the rest of the
+// broker does. If the disk does not answer, the goroutine of the journal waits for it,
+// and whoever wants something from that goroutine waits, too. The page never does. It
+// takes some locks, but only those that nobody holds while waiting for the disk or for
+// another broker. The lock for a round (atWork in journal.go) is not one of them.
+//
+// # Who knows what
+//
+// Only the broker that leads knows how the others are doing, and only that one looks after
+// the groups. So only its page has these numbers. The other brokers do not say 0. They
+// say nothing.
+
+import (
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// ---- the page ----
+
+// ShowMetrics opens the address for the page, like "localhost:9101". The page is there
+// until the server is closed.
+func (s *Server) ShowMetrics(address string) error {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return err
+	}
+	pages := http.NewServeMux()
+	pages.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.Write(s.metrics())
+	})
+	server := &http.Server{Handler: pages, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		listener.Close()
+		return net.ErrClosed
+	}
+	s.metricsServer = server
+	go server.Serve(listener)
+	log.Printf("showing how the broker is doing at http://%s/metrics", listener.Addr())
+	return nil
+}
+
+// metrics returns the page.
+func (s *Server) metrics() []byte {
+	p := &page{}
+	p.addJournal(s.storage.journal.state())
+	p.addProgram(s.started)
+	return p.text
+}
+
+// page is the text, as far as it has been written.
+type page struct {
+	text []byte
+	name string // the number that it is about now
+}
+
+// about begins with another number. A gauge goes up and down. A counter only goes up, and
+// begins at 0 again when the broker is started. A histogram is explained at timing.
+func (p *page) about(name, kind, help string) {
+	p.name = name
+	p.text = fmt.Appendf(p.text, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
+}
+
+// add writes a line with a value. If there are several of the same kind, labels say which
+// one this is: the name of a label, then what it is here, like "topic", "orders".
+func (p *page) add(value float64, labels ...string) {
+	p.addLine("", value, labels)
+}
+
+func (p *page) addLine(ending string, value float64, labels []string) {
+	p.text = append(append(p.text, p.name...), ending...)
+	between := byte('{')
+	for i := 0; i < len(labels); i += 2 {
+		what := escapeLabel.Replace(strings.ToValidUTF8(labels[i+1], "?"))
+		p.text = append(p.text, between)
+		p.text = fmt.Appendf(p.text, `%s="%s"`, labels[i], what)
+		between = ','
+	}
+	if len(labels) > 0 {
+		p.text = append(p.text, '}')
+	}
+	p.text = append(p.text, ' ')
+	p.text = strconv.AppendFloat(p.text, value, 'f', -1, 64)
+	p.text = append(p.text, '\n')
+}
+
+// A client can give a group any name. This one must not look like the end of a label.
+var escapeLabel = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+
+// oneOrZero is how the page says yes or no.
+func oneOrZero(yes bool) float64 {
+	if yes {
+		return 1
+	}
+	return 0
+}
+
+// ---- how long things take ----
+
+// timing counts how long something takes: how often it was over after a tenth of a
+// millisecond, how often after a quarter of one, and so on. Prometheus calls that a
+// histogram. It can tell from this, for example, how long 99 of 100 requests took at
+// most.
+type timing struct {
+	counts [len(timeLimits) + 1]atomic.Int64 // the last one is for everything that took longer
+	sum    atomic.Int64                      // of all the times, in nanoseconds
+}
+
+var timeLimits = [...]time.Duration{
+	100 * time.Microsecond, 250 * time.Microsecond, 500 * time.Microsecond,
+	1 * time.Millisecond, 2500 * time.Microsecond, 5 * time.Millisecond,
+	10 * time.Millisecond, 25 * time.Millisecond, 50 * time.Millisecond,
+	100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond,
+	1 * time.Second, 2500 * time.Millisecond, 5 * time.Second,
+}
+
+// note takes in one more time.
+func (t *timing) note(took time.Duration) {
+	i := 0
+	for i < len(timeLimits) && took > timeLimits[i] {
+		i++
+	}
+	t.counts[i].Add(1)
+	t.sum.Add(int64(took))
+}
+
+// addTiming writes a histogram. In the format, every line also counts what the lines
+// before it have counted: "le" stands for "less than or equal to".
+func (p *page) addTiming(t *timing, labels ...string) {
+	count := int64(0)
+	for i := range t.counts {
+		limit := "+Inf"
+		if i < len(timeLimits) {
+			limit = strconv.FormatFloat(timeLimits[i].Seconds(), 'f', -1, 64)
+		}
+		count += t.counts[i].Load()
+		p.addLine("_bucket", float64(count), append(slices.Clone(labels), "le", limit))
+	}
+	p.addLine("_sum", time.Duration(t.sum.Load()).Seconds(), labels)
+	p.addLine("_count", float64(count), labels)
+}
+
+// ---- the journal, the disk and the other brokers ----
+
+func (p *page) addJournal(state journalState) {
+	p.about("acklog_leads", "gauge", "Whether this broker leads.")
+	p.add(oneOrZero(state.leads))
+	p.about("acklog_leader", "gauge", "The ID of the broker that leads, as far as this one knows. -1 means that it does not know of any.")
+	p.add(float64(state.leader))
+	p.about("acklog_term", "gauge", "The number of the term. It goes up with every election.")
+	p.add(float64(state.term))
+	p.about("acklog_votes", "gauge", "Whether this broker may vote. With a new disk it may not, until it has a copy of everything.")
+	p.add(oneOrZero(state.votes))
+	p.about("acklog_changes_total", "counter", "The number of the last change in the journal that this broker has carried out. All brokers number them in the same way.")
+	p.add(float64(state.carriedOut))
+
+	if state.leads && len(state.others) > 0 {
+		p.about("acklog_follower_up", "gauge", "Whether another broker is running, as far as the leader knows.")
+		for _, b := range state.others {
+			p.add(oneOrZero(b.isUp), "broker", fmt.Sprint(b.id))
+		}
+		p.about("acklog_follower_in_sync", "gauge", "Whether another broker keeps up with the leader.")
+		for _, b := range state.others {
+			p.add(oneOrZero(b.isInSync), "broker", fmt.Sprint(b.id))
+		}
+		p.about("acklog_follower_behind_changes", "gauge", "How many changes another broker does not have yet. This is missing if it has not said anything since the leader began to lead.")
+		for _, b := range state.others {
+			if b.hasAnswered {
+				p.add(float64(b.behind), "broker", fmt.Sprint(b.id))
+			}
+		}
+	}
+
+	p.about("acklog_disk_sync_seconds", "histogram", "How long the disk took to confirm what was written to the journal.")
+	p.addTiming(state.syncTimes)
+	p.about("acklog_disk_waiting_seconds", "gauge", "For how long the broker has been waiting for its disk right now. If this grows, the disk hangs.")
+	p.add(state.busyFor.Seconds())
+	p.about("acklog_journal_bytes", "gauge", "How long the file of the journal is. With every checkpoint there is a new one.")
+	p.add(float64(state.fileLength))
+	p.about("acklog_broken", "gauge", "Whether the broker cannot store anything any more until it is started again. The log says why.")
+	p.add(oneOrZero(state.isBroken))
+}
+
+// ---- the program ----
+
+// addProgram writes a few numbers about the program. Other programs in Go have the same
+// ones, under the same names.
+func (p *page) addProgram(started time.Time) {
+	var memory runtime.MemStats
+	runtime.ReadMemStats(&memory)
+	p.about("process_start_time_seconds", "gauge", "When the broker was started, in seconds since 1970.")
+	p.add(float64(started.UnixMilli()) / 1000)
+	p.about("go_goroutines", "gauge", "How many goroutines there are.")
+	p.add(float64(runtime.NumGoroutine()))
+	p.about("go_memstats_alloc_bytes", "gauge", "How much memory is in use.")
+	p.add(float64(memory.Alloc))
+}
