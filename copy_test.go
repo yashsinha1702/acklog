@@ -931,7 +931,7 @@ func TestACopyThatIsNotUsed(t *testing.T) {
 
 // The leader does not say that it is gone: somebody has pulled out a cable. The
 // broker waits for a while, and then it gives up. As long as something comes now
-// and then, it goes on.
+// and then, it goes on. All the time it is known whether it waits or not.
 func TestThePatienceForACopy(t *testing.T) {
 	here, there := net.Pipe()
 	defer there.Close()
@@ -943,14 +943,21 @@ func TestThePatienceForACopy(t *testing.T) {
 		}
 	}()
 	arrived := make(chan int)
+	var uses []bool
 	go func() {
-		all, _ := io.ReadAll(patientReader{here, patience})
+		all, _ := io.ReadAll(patientReader{here, patience, func(isUsed bool) { uses = append(uses, isUsed) }})
 		arrived <- len(all)
 	}()
 	select {
 	case got := <-arrived:
 		if got != 6 {
 			t.Errorf("%d bytes have arrived, want 6", got)
+		}
+		for i, isUsed := range uses {
+			if isUsed != (i%2 == 1) || len(uses) != 2*7 { // the last time nothing comes
+				t.Errorf("it has asked 7 times for something, and it says that it was busy with it: %v", uses)
+				break
+			}
 		}
 	case <-time.After(5 * time.Second):
 		t.Errorf("after 5 seconds the broker still waits")

@@ -135,6 +135,7 @@ type journal struct {
 
 	others     []otherBroker // if this broker leads: how the other ones are doing
 	busySince  time.Time     // when the round has begun that is going on; it is zero if there is none
+	copySince  time.Time     // the same for a part of a copy that is being stored (copy.go)
 	newcomer   bool          // two more things as of the last round: whether this broker was a newcomer (see raft.go),
 	fileLength int64         // and how long the file of the journal was
 
@@ -425,6 +426,16 @@ func (j *journal) noteRest() {
 	j.busySince = time.Time{}
 }
 
+// noteCopy notes that a part of a copy is being stored from now on, or that this is over.
+func (j *journal) noteCopy(isStoring bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.copySince = time.Time{}
+	if isStoring {
+		j.copySince = time.Now()
+	}
+}
+
 // work does what the rules want done now, in the order that they ask for. The
 // top of raft.go says why the order matters.
 func (j *journal) work() error {
@@ -687,8 +698,10 @@ func (j *journal) state() journalState {
 	defer j.mu.Unlock()
 
 	busyFor := time.Duration(0)
-	if !j.busySince.IsZero() {
-		busyFor = time.Since(j.busySince)
+	for _, since := range []time.Time{j.busySince, j.copySince} {
+		if !since.IsZero() {
+			busyFor = max(busyFor, time.Since(since))
+		}
 	}
 	return journalState{
 		leads:      j.leading != 0,

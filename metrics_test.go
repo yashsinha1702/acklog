@@ -747,6 +747,51 @@ func TestThePageWhileADiskHangs(t *testing.T) {
 	}
 }
 
+// A broker that gets a copy stores it next to its usual work (copy.go). If its disk hangs then, the
+// journal does not notice, because it has nothing to store before the copy is there. So the others
+// still hear from this broker. But its page says what is wrong.
+func TestThePageWhileACopyWaitsForTheDisk(t *testing.T) {
+	lines := captureLog(t)
+	c, disks := newClusterWithBadDisks(t, 3)
+	c.journalSize = 1000
+	c.startAll()
+	leader := c.waitForLeader()
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	storeMany(t, c.storage(leader), "orders", 0, 100)
+	other := leader%3 + 1
+	c.stop(other)
+	c.loseDisk(other)
+	c.letItForget(leader, 1)
+	waited := func(id int32) float64 { return metricsOf(t, c.server(id))["acklog_disk_waiting_seconds"] }
+
+	disks.letHang(c.dirs[other-1], ".log")
+	c.start(other)
+	eventually(t, "the copy waits for the disk", func() bool { return disks.waiting.Load() > 0 })
+	eventually(t, "the page says so", func() bool { return waited(other) > 2*electionTicks*testTick.Seconds() })
+	eventually(t, "the leader says that the broker is there, but does not keep up", func() bool {
+		page := metricsOf(t, c.server(leader))
+		return page[fmt.Sprintf(`acklog_follower_up{broker="%d"}`, other)] == 1 && page[fmt.Sprintf(`acklog_follower_in_sync{broker="%d"}`, other)] == 0
+	})
+	if strings.Contains(lines.String(), "the copy was complete") {
+		t.Error("the copy was complete, and its messages are not on the disk")
+	}
+	disks.mend()
+	c.expectCopies(leader)
+	eventually(t, "nobody waits any more", func() bool { return waited(other) < 0.01 })
+}
+
+// The journal and a copy can wait for the disk at the same time. The longer of the two waits is on
+// the page.
+func TestTwoWaitForTheDisk(t *testing.T) {
+	h := newJournalByHand(t)
+	for _, ago := range [][2]time.Duration{{time.Hour, time.Minute}, {time.Minute, time.Hour}} {
+		h.busySince, h.copySince = time.Now().Add(-ago[0]), time.Now().Add(-ago[1])
+		if got := h.state().busyFor.Round(time.Minute); got != time.Hour {
+			t.Errorf("the journal has waited for %v and a copy for %v, and the page says %v", ago[0], ago[1], got)
+		}
+	}
+}
+
 // If the disk says that it has failed, a single broker goes on, but it stores nothing. That has to
 // be on the page.
 func TestThePageAfterADiskHasFailed(t *testing.T) {

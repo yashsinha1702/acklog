@@ -215,7 +215,9 @@ func (s *Server) getCopy(from *link, c *incomingCopy) error {
 	if err := writeFrame(conn, copyRequest(from.hello)); err != nil {
 		return err
 	}
-	answer := bufio.NewReaderSize(patientReader{conn, quietTicks * s.cluster.tickTime}, 256*1024)
+	// Whatever takes long between two pieces is the disk. The page with the numbers says so.
+	defer s.storage.journal.noteCopy(false)
+	answer := bufio.NewReaderSize(patientReader{conn, quietTicks * s.cluster.tickTime, s.storage.journal.noteCopy}, 256*1024)
 	checkpoint, found, err := readEntry(answer, math.MaxInt64)
 	if err != nil {
 		return err
@@ -390,9 +392,12 @@ func (st *storage) switchTo(checkpoint entry, c *incomingCopy) (used bool, err e
 type patientReader struct {
 	conn     net.Conn
 	patience time.Duration
+	use      func(bool) // told true when something has come and is used, and false when more is needed
 }
 
 func (r patientReader) Read(p []byte) (int, error) {
+	r.use(false)
+	defer r.use(true)
 	r.conn.SetReadDeadline(time.Now().Add(r.patience))
 	return r.conn.Read(p)
 }
