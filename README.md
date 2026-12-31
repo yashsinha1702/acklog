@@ -323,8 +323,10 @@ share groups have done, and how long the file of each partition is. The changes
 up to there are not needed any more. The journal goes on in a new file, and once
 the disk has the checkpoint and all the messages it speaks for, the old file is
 deleted. If there are other brokers, the last old file stays, for one that is a
-little behind. Clients do not wait for any of that. A checkpoint is also what a
-broker is sent that is far behind ("How a broker catches up").
+little behind. All that is done on the side. But the disk has to take the messages
+of 64 MB of journal at once, and until it has them, clients wait longer than usual
+("How long clients really wait" has the numbers). A checkpoint is also what a broker
+is sent that is far behind ("How a broker catches up").
 
 ### Starting again
 
