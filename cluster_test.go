@@ -87,13 +87,11 @@ func startedCluster(t testing.TB, brokers int) (c *testCluster, leader int32) {
 
 // freeAddress returns an address that nobody listens on. It is not one of the
 // ports that the system hands out by itself, because while a broker is down,
-// another program could be given its port. And every run of the tests has a hundred
-// ports of its own, because there may be another one at the same time.
+// another program could be given its port.
 func freeAddress(t testing.TB) string {
 	t.Helper()
-	first := 20000 + os.Getpid()%100*100
 	for range 100 {
-		address := fmt.Sprintf("127.0.0.1:%d", first+rand.IntN(100))
+		address := fmt.Sprintf("127.0.0.1:%d", ownPorts()+1+rand.IntN(99))
 		if listener, err := net.Listen("tcp", address); err == nil {
 			listener.Close()
 			return address
@@ -102,6 +100,22 @@ func freeAddress(t testing.TB) string {
 	t.Fatal("there is no free port")
 	return ""
 }
+
+// ownPorts returns the first of a hundred ports that are only for this run of the tests. There
+// may be other runs at the same time. So it listens on the first one until the program ends,
+// and whoever finds that taken goes on to the next hundred.
+var ownPorts = sync.OnceValue(func() (first int) {
+	for i := range 100 {
+		first = 20000 + (os.Getpid()+i)%100*100
+		var err error
+		if portsAreTaken, err = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", first)); err == nil {
+			return first
+		}
+	}
+	panic("there are a hundred other runs of the tests")
+})
+
+var portsAreTaken net.Listener // without a variable for it, it would be closed at some time
 
 // all goes through the IDs of all brokers.
 func (c *testCluster) all() func(yield func(int32) bool) {
