@@ -37,7 +37,12 @@ type load struct {
 	received column     // and until a consumer had them
 	requests waits      // how long it took to store them, but only from when they were sent
 	late     waits      // by how much this program woke up too late when a message was due
+	seen     []sighting // what is known about each message
 	trouble  string     // the last thing that went wrong, until it is in a line
+
+	// These are counted in the end: messages that could not be stored, that a broker has said
+	// are stored and that no consumer got, and that came more than once.
+	notStored, lost, again int
 }
 
 // column is a part of the table that is printed: the waits since the last line, and all.
@@ -46,6 +51,12 @@ type column struct{ now, all waits }
 func (c *column) add(wait time.Duration) {
 	c.now.add(wait)
 	c.all.add(wait)
+}
+
+// sighting is what is known about a message.
+type sighting struct {
+	stored bool
+	times  uint8 // how often a consumer was given it
 }
 
 const (
@@ -68,6 +79,7 @@ func run(s settings, out io.Writer) (*load, error) {
 		rest:     bytes.Repeat([]byte("x"), s.size-leastSize),
 	}
 	l.messages = int64(math.Ceil(s.rate * s.lasts.Seconds()))
+	l.seen = make([]sighting, l.messages)
 	senders, err := l.getReady()
 	if err != nil {
 		return nil, err
@@ -86,8 +98,39 @@ func run(s settings, out io.Writer) (*load, error) {
 	close(l.over)
 	<-allGone
 	l.printLine(out, line)
+	l.countTheRest()
 	l.printResult(out)
 	return l, nil
+}
+
+// countTheRest looks what has become of every message.
+//
+// Those that never arrived belong into the table, too. They have been waiting until now.
+// Without them, the numbers would look best when things are worst.
+func (l *load) countTheRest() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for number, about := range l.seen[:l.messages] {
+		wait := l.clock() - l.due(int64(number))
+		if !about.stored {
+			l.notStored++
+			l.stored.all.add(wait)
+		}
+		if about.times == 0 {
+			l.received.all.add(wait)
+		}
+		if about.stored && about.times == 0 {
+			l.lost++
+		}
+		if about.times > 1 {
+			l.again++
+		}
+	}
+}
+
+// allIsWell says whether every message was stored, and came once.
+func (l *load) allIsWell() bool {
+	return l.notStored == 0 && l.lost == 0 && l.again == 0
 }
 
 // due is the plan. It says when each message has to be sent, and nothing that happens in the
@@ -167,6 +210,7 @@ func (l *load) isStored(b *batch, sent time.Duration) {
 	for _, m := range b.messages {
 		l.stored.add(now - m.begin)
 		l.requests.add(now - sent)
+		l.seen[m.number].stored = true
 	}
 }
 
@@ -176,7 +220,13 @@ func (l *load) arrived(messages []message) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, m := range messages {
-		l.received.add(now - m.begin)
+		about := &l.seen[m.number]
+		if about.times == 0 {
+			l.received.add(now - m.begin)
+		}
+		if about.times < math.MaxUint8 {
+			about.times++
+		}
 	}
 }
 

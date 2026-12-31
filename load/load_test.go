@@ -262,8 +262,8 @@ func TestABrokerThatStandsStill(t *testing.T) {
 	}()
 	l := mustRun(t, usual(g.address))
 	still := <-wasClosed
-	if l.stored.all.number != 3000 || l.received.all.number != 3000 {
-		t.Errorf("%d messages were stored, and %d received; want 3,000", l.stored.all.number, l.received.all.number)
+	if !l.allIsWell() {
+		t.Errorf("not all is well: %d not stored, %d lost, %d again", l.notStored, l.lost, l.again)
 	}
 
 	const bit = 60 * time.Millisecond
@@ -314,6 +314,75 @@ func TestWakingUpTooLate(t *testing.T) {
 	}
 }
 
+// If a message comes a second time, that is counted. But it has waited only until it came for
+// the first time.
+func TestAMessageThatComesTwice(t *testing.T) {
+	l := &load{settings: usual(), seen: make([]sighting, 1), start: time.Now().Add(-time.Second)}
+	l.messages = 1
+	l.isStored(&batch{messages: []message{{number: 0}}}, 0)
+	l.arrived([]message{{number: 0}})
+	time.Sleep(200 * time.Millisecond)
+	l.arrived([]message{{number: 0}})
+	l.countTheRest()
+	if l.again != 1 || l.received.all.number != 1 || l.received.all.longest > 1150*time.Millisecond {
+		t.Errorf("%d came again, and %d waits were counted, the longest was %v; want 1, 1 and a second",
+			l.again, l.received.all.number, l.received.all.longest)
+	}
+}
+
+// The leader of three brokers is gone. Until another one leads, nothing is stored. But no
+// message gets lost, and none is stored twice.
+func TestALeaderThatIsGone(t *testing.T) {
+	for name, test := range map[string]struct {
+		happens     func(leader *broker)
+		least, most time.Duration // the longest wait
+	}{
+		// The others believe that it is dead when they have not heard from it for 0.6 seconds.
+		"killed": {(*broker).kill, 500 * time.Millisecond, 20 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			addresses, brokers := startThree(t)
+			leader := whoLeads(t, addresses)
+
+			s := usual(addresses...)
+			s.lasts, s.partitions = 5*time.Second, 2
+			go func() {
+				time.Sleep(headStart + time.Second)
+				test.happens(brokers[leader])
+			}()
+			l := mustRun(t, s)
+			if !l.allIsWell() {
+				t.Errorf("not all is well: %d not stored, %d lost, %d again", l.notStored, l.lost, l.again)
+			}
+			between(t, "stored: longest", l.stored.all.longest, test.least, test.most)
+			between(t, "received: longest", l.received.all.longest, test.least, test.most)
+		})
+	}
+}
+
+// The only broker dies, and stays dead. What is not stored by then has been waiting all the
+// time, and that has to be in the numbers.
+func TestABrokerThatStaysDead(t *testing.T) {
+	stragglers = time.Second
+	defer func() { stragglers = 30 * time.Second }()
+	b := startBroker(t, freeAddress(t), t.TempDir())
+	go func() {
+		time.Sleep(headStart + time.Second)
+		b.kill()
+	}()
+	s := usual(b.address)
+	s.lasts = 2 * time.Second
+	l := mustRun(t, s)
+	if l.allIsWell() || l.notStored < 900 || l.notStored > 1100 || l.lost > 20 {
+		t.Errorf("%d messages were not stored, and %d got lost; want about 1,000 and at most a few", l.notStored, l.lost)
+	}
+	// Half of all messages are missing. The first of them were due 2 seconds before the end,
+	// and the last ones 1 second before it.
+	between(t, "stored: 99%", l.stored.all.within(0.99), 1800*time.Millisecond, 2500*time.Millisecond)
+	between(t, "stored: three of four", l.stored.all.within(0.75), 1300*time.Millisecond, 1900*time.Millisecond)
+	between(t, "received: 99%", l.received.all.within(0.99), 1800*time.Millisecond, 2500*time.Millisecond)
+}
+
 func TestNobodyIsThere(t *testing.T) {
 	gettingReady = 100 * time.Millisecond
 	defer func() { gettingReady = 5 * time.Second }()
@@ -335,6 +404,29 @@ func TestNobodyIsThere(t *testing.T) {
 	}()
 	if _, err := run(usual(listener.Addr().String()), io.Discard); err == nil || !strings.Contains(err.Error(), "Kafka") {
 		t.Errorf("there is a web server, and the program says %v", err)
+	}
+}
+
+// What is in the end said about messages that are missing, or came again.
+func TestCountingTheRest(t *testing.T) {
+	for name, test := range map[string]struct {
+		seen []sighting
+		well bool
+		says string
+	}{
+		"all is well":       {[]sighting{{true, 1}, {true, 1}}, true, "Every message was stored, and a consumer got it once."},
+		"one is not stored": {[]sighting{{true, 1}, {false, 0}}, false, "Could not be stored: 1 message."},
+		"one is lost":       {[]sighting{{true, 0}, {true, 1}}, false, "LOST, although a broker had said that it is stored: 1 message."},
+		"one came twice":    {[]sighting{{true, 2}, {true, 1}}, false, "Came more than once: 1 message."},
+	} {
+		l := &load{settings: usual(), seen: test.seen, start: time.Now().Add(-time.Minute)}
+		l.messages = int64(len(test.seen))
+		l.countTheRest()
+		var out bytes.Buffer
+		l.printResult(&out)
+		if l.allIsWell() != test.well || !strings.Contains(out.String(), test.says) {
+			t.Errorf("%s: allIsWell is %t, want %t, and it says\n%s\nwant %q", name, l.allIsWell(), test.well, out.String(), test.says)
+		}
 	}
 }
 

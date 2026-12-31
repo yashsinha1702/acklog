@@ -49,6 +49,18 @@ func (l *load) printResult(out io.Writer) {
 	print("the requests alone", &l.requests)
 
 	fmt.Fprintln(out)
+	if l.notStored+l.lost+l.again == 0 {
+		fmt.Fprintln(out, "Every message was stored, and a consumer got it once.")
+	}
+	if l.notStored > 0 {
+		fmt.Fprintf(out, "Could not be stored: %s.\n", several(l.notStored, "message"))
+	}
+	if l.lost > 0 {
+		fmt.Fprintf(out, "LOST, although a broker had said that it is stored: %s.\n", several(l.lost, "message"))
+	}
+	if l.again > 0 {
+		fmt.Fprintf(out, "Came more than once: %s.\n", several(l.again, "message"))
+	}
 	fmt.Fprintf(out, "This program woke up too late itself, by %s half of the times, and by %s at most. That is not counted.\n",
 		l.late.inWords(0.5), l.late.inWords(1))
 }

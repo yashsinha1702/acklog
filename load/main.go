@@ -58,7 +58,11 @@ func main() {
 		log.Fatalf("a message needs at least %d bytes, to say which one it is and since when it waits", leastSize)
 	}
 
-	if _, err := run(s, os.Stdout); err != nil {
+	l, err := run(s, os.Stdout)
+	if err != nil {
 		log.Fatal(err)
+	}
+	if !l.allIsWell() {
+		os.Exit(1)
 	}
 }
