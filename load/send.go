@@ -16,17 +16,23 @@ type sender struct {
 
 func (s *sender) run() {
 	l := s.l
-	sent := int32(0) // how many messages
+	sent := int32(0)          // how many messages
+	awake := time.Duration(0) // when it has woken up for the last time
 	for next := s.first; next < l.messages; {
 		if due := l.due(next); due > l.clock() {
 			time.Sleep(due - l.clock())
+			awake = l.clock()
+			l.wokeUp(awake - due)
 			continue
 		}
 
 		b, now := &batch{}, l.clock()
 		for ; next < l.messages && l.due(next) <= now && !b.isFull(); next += int64(l.clients) {
-			// The clock of a message begins to run when it is due, not when it is sent.
-			b.add(message{number: next, begin: l.due(next)}, l.rest)
+			// The clock of a message begins to run when it is due. There is one exception.
+			// A program that sleeps wakes up too late, by up to a millisecond. That is more
+			// than a broker needs for a message, and it is not the broker's fault. So what
+			// was due while the client slept counts from when it was awake.
+			b.add(message{number: next, begin: max(l.due(next), awake)}, l.rest)
 		}
 		if !s.sendUntilStored(b, sent) {
 			return

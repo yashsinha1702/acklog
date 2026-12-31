@@ -298,6 +298,20 @@ func TestAnswersThatTakeLong(t *testing.T) {
 	between(t, "1 client: the requests alone, half", one.requests.within(0.5), slow, slow*3/2)
 }
 
+// These clients have a lot of time, so they are all asleep when a message is due. If the program
+// wakes one up too late, that must not be in the numbers. So it makes no difference here whether
+// the clock begins to run when a message is due, or when it is sent.
+func TestWakingUpTooLate(t *testing.T) {
+	b := startBroker(t, freeAddress(t), t.TempDir())
+	s := usual(b.address)
+	s.clients = 100
+	l := mustRun(t, s)
+	late, difference := l.late.within(0.5), l.stored.all.within(0.5)-l.requests.within(0.5)
+	if difference > late/2+50*time.Microsecond {
+		t.Errorf("the program woke up %v too late, and that seems to be in the numbers: they are %v higher than for the requests alone", late, difference)
+	}
+}
+
 func TestNobodyIsThere(t *testing.T) {
 	gettingReady = 100 * time.Millisecond
 	defer func() { gettingReady = 5 * time.Second }()

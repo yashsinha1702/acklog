@@ -34,6 +34,7 @@ type load struct {
 	mu       sync.Mutex // for everything below
 	stored   column     // how long messages had to wait until they were stored
 	requests waits      // how long it took to store them, but only from when they were sent
+	late     waits      // by how much this program woke up too late when a message was due
 	trouble  string     // the last thing that went wrong, until it is in a line
 }
 
@@ -146,6 +147,13 @@ func (l *load) isStored(b *batch, sent time.Duration) {
 		l.stored.add(now - m.begin)
 		l.requests.add(now - sent)
 	}
+}
+
+// wokeUp is called when a client has slept until a message was due.
+func (l *load) wokeUp(late time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.late.add(late)
 }
 
 // goesWrong is called when a broker has let a client down. The client hangs up, and after a

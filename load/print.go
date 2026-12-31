@@ -45,6 +45,10 @@ func (l *load) printResult(out io.Writer) {
 	}
 	print("until they were stored", &l.stored.all)
 	print("the requests alone", &l.requests)
+
+	fmt.Fprintln(out)
+	fmt.Fprintf(out, "This program woke up too late itself, by %s half of the times, and by %s at most. That is not counted.\n",
+		l.late.inWords(0.5), l.late.inWords(1))
 }
 
 // inWords returns the time within which this share of the messages was done, the way people
