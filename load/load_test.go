@@ -88,6 +88,9 @@ func startBroker(t *testing.T, address, data string, flags ...string) *broker {
 
 func (b *broker) kill() { syscall.Kill(b.id, syscall.SIGKILL) }
 
+// freeze stops a broker, without telling anybody.
+func (b *broker) freeze() { syscall.Kill(b.id, syscall.SIGSTOP) }
+
 // freeAddress returns an address where nobody listens. The system hands out ports from 32768 on
 // by itself, so these stay free while a broker is down.
 func freeAddress(t *testing.T) string {
@@ -360,13 +363,16 @@ func TestALeaderThatIsGone(t *testing.T) {
 		// The others believe that it is dead when they have not heard from it for 0.6 seconds.
 		"killed":               {(*broker).kill, 0, 500 * time.Millisecond, 20 * time.Second},
 		"killed, with workers": {(*broker).kill, 5, 500 * time.Millisecond, 20 * time.Second},
+		// Nobody hangs up here, so the clients have to lose patience. After that it goes
+		// quickly. They must not wait again because they ask the same broker who leads.
+		"stands still": {(*broker).freeze, 0, time.Second, 4 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			addresses, brokers := startThree(t)
 			leader := whoLeads(t, addresses)
 
 			s := usual(addresses...)
-			s.lasts, s.partitions, s.workers = 5*time.Second, 2, test.workers
+			s.lasts, s.partitions, s.workers, s.timeout = 5*time.Second, 2, test.workers, time.Second
 			go func() {
 				time.Sleep(headStart + time.Second)
 				test.happens(brokers[leader])

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/rand/v2"
 	"os"
 	"os/signal"
 	"sync"
@@ -206,8 +205,7 @@ func (l *load) consumers() (all []func()) {
 }
 
 func (l *load) newClient(partition int) *client {
-	first := rand.IntN(len(l.brokers))
-	return &client{brokers: l.brokers, topic: l.topic, partition: int32(partition), timeout: l.timeout, next: first}
+	return &client{brokers: l.brokers, topic: l.topic, partition: int32(partition), timeout: l.timeout}
 }
 
 // isMissingSome says whether there are messages that are stored, and that no consumer has yet.

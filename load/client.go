@@ -8,11 +8,12 @@ import (
 	"time"
 )
 
-// client has a connection to the broker that leads. If that one lets it down, it asks the
-// others who leads now. It has one request under way at a time.
+// client has a connection to the broker that leads. If that one lets it down, it asks who leads
+// now. It has one request under way at a time.
 //
-// All Kafka clients do that. But this one takes only a short break before it tries again. So
-// it shows how long the brokers keep people waiting, and not how patient a client is.
+// All Kafka clients do that. But this one takes only a short break before it tries again, and
+// it asks all brokers at once who leads. So it shows how long the brokers keep people waiting,
+// and not how much time a client loses by itself.
 type client struct {
 	brokers   []string
 	topic     string
@@ -21,7 +22,6 @@ type client struct {
 
 	conn    net.Conn // nil if there is none
 	topicID [16]byte // known as soon as there was a connection
-	next    int      // which of the brokers it asks next who leads
 }
 
 const (
@@ -49,28 +49,41 @@ func (c *client) hangUp() {
 	}
 }
 
-// findLeader asks one broker after another who leads, until it can connect to that one.
-func (c *client) findLeader() (err error) {
+// findLeader connects to the broker that leads. It goes by the first good answer. A broker that
+// stands still does not give any, and nobody has to wait for that.
+func (c *client) findLeader() error {
+	type answered struct {
+		topicInfo
+		err error
+	}
+	answers := make(chan answered, len(c.brokers))
+	for _, broker := range c.brokers {
+		go func() {
+			about, err := askAbout(broker, c.topic)
+			answers <- answered{about, err}
+		}()
+	}
+	var problem error
 	for range c.brokers {
-		broker := c.brokers[c.next%len(c.brokers)]
-		c.next++
-		var about topicInfo
-		if about, err = askAbout(broker, c.topic); err != nil {
+		about := <-answers
+		if about.err != nil {
+			problem = about.err
 			continue
 		}
 		leader := about.leaders[c.partition]
 		if leader == "" {
-			err = fmt.Errorf("nobody leads partition %d", c.partition)
+			problem = fmt.Errorf("nobody leads partition %d", c.partition)
 			continue
 		}
 		conn, err := net.DialTimeout("tcp", leader, findingTakes)
 		if err != nil {
+			problem = err
 			continue
 		}
 		c.conn, c.topicID = conn, about.id
 		return nil
 	}
-	return err
+	return problem
 }
 
 // askOnce asks any broker, on a connection that is only for this question.
