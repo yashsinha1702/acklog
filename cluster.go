@@ -169,12 +169,14 @@ const (
 
 	// These are in ticks. sendTicks is how long it may take to connect to
 	// another broker, or to send it one piece of a message. retryTicks is how
-	// long a broker waits before it tries to connect again. quietTicks is how long
+	// long a broker waits before it tries to connect again. askTicks is how often
+	// it asks another one whether it is still there. quietTicks is how long
 	// nothing may come back on a connection before the broker gives it up (see
 	// link, ask in leader.go, and getCopy in copy.go). And longTicks is how long a
 	// message may take in all (see listenTo in server.go).
 	sendTicks  = 10
 	retryTicks = 3
+	askTicks   = 3
 	quietTicks = 20
 	longTicks  = 50
 )
@@ -200,6 +202,9 @@ const (
 //     has come back for a while, and makes a new one. That the other broker is
 //     heard does not mean that this connection is good: what it says comes on
 //     another one, which may be newer.
+//
+// Something can only come back if something is sent. So every few ticks a link asks
+// the other broker whether it is still there, whatever else there is to say.
 //
 // A message can have two megabytes, and a thin network is busy with that for
 // seconds. The brokers at both ends would hear nothing else from each other in that
@@ -261,10 +266,14 @@ func (l *link) hears(what ...byte) {
 
 // run sends the messages in the outbox, one after another.
 func (l *link) run(ctx context.Context) {
+	clock := time.NewTicker(askTicks * l.tickTime)
+	defer clock.Stop()
 	for {
 		select {
 		case m := <-l.outbox:
 			l.deliver(ctx, m)
+		case <-clock.C:
+			l.deliver(ctx, message{from: l.hello.from, to: l.hello.to, body: areYouThere{}})
 		case <-ctx.Done():
 			l.hangUp()
 			return

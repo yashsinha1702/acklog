@@ -15,7 +15,7 @@ import (
 func TestTheBytesOfAHello(t *testing.T) {
 	want := []byte{
 		39, 16, // api key 10000
-		0, 2, // version 2
+		0, 3, // version 3
 		0, 0, 0, 0, // nobody looks at this
 		0, 15, 'a', 'c', 'k', 'l', 'o', 'g', ' ', 'b', 'r', 'o', 'k', 'e', 'r', ' ', '2',
 		0, 0, 0, 2, // from broker 2
@@ -30,7 +30,7 @@ func TestTheBytesOfAHello(t *testing.T) {
 		t.Errorf("read back: %+v and error %v, want %+v", got, err, h)
 	}
 
-	for _, version := range []byte{1, 3} {
+	for _, version := range []byte{2, 4} {
 		other := bytes.Clone(want)
 		other[3] = version
 		if _, err := readHello(&reader{buf: other}); err == nil || !strings.Contains(err.Error(), "same version of acklog") {
@@ -96,6 +96,10 @@ func TestTheBytesOfTheMessagesBetweenBrokers(t *testing.T) {
 		{
 			message{term: 0, body: diskList{disks: []int64{772, 0}}},
 			[]byte{5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0},
+		},
+		{
+			message{body: areYouThere{}},
+			[]byte{6, 0, 0, 0, 0, 0, 0, 0, 0},
 		},
 	} {
 		frame := messageFrame(c.m)

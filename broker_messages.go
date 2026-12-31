@@ -8,7 +8,7 @@ package main
 //
 //	bytes  what
 //	2      the api key 10000, which Kafka does not use
-//	2      the version of all this, now 2
+//	2      the version of all this, now 3
 //	4      a number that nobody looks at (Kafka's correlation ID)
 //	...    a name, for whoever watches the network (a 2-byte length, then the text)
 //	4      the ID of the broker that says hello
@@ -21,7 +21,7 @@ package main
 // link in cluster.go). A message has:
 //
 //	4      checksum (CRC-32C) of the rest
-//	1      which of the five kinds it is
+//	1      which of the six kinds it is
 //	8      the term of the broker that sends it
 //	...    the fields of that kind, in the order in which they are in raft.go
 //
@@ -38,7 +38,7 @@ import (
 
 const (
 	apiKeyHello  int16 = 10000
-	helloVersion int16 = 2
+	helloVersion int16 = 3
 
 	// maxBrokerFrameSize is how long a message can be. The changes in it have
 	// maxAppend bytes in all at most, and then one more change (see nextAppend).
@@ -52,7 +52,13 @@ const (
 	kindAppendRequest int8 = 3
 	kindAppendAnswer  int8 = 4
 	kindDiskList      int8 = 5
+	kindAreYouThere   int8 = 6
 )
+
+// areYouThere is the one message that is not in raft.go, because it has nothing to do with
+// those rules. A link sends it now and then, to see whether something comes back (see link in
+// cluster.go).
+type areYouThere struct{}
 
 var errDamagedMessage = errors.New("a message from another broker was damaged on the way")
 
@@ -139,6 +145,9 @@ func messageFrame(m message) []byte {
 		for _, disk := range body.disks {
 			w.int64(disk)
 		}
+	case areYouThere:
+		w.int8(kindAreYouThere)
+		w.int64(m.term)
 	default:
 		panic(fmt.Sprintf("there is no way to send a %T", m.body))
 	}
@@ -187,6 +196,8 @@ func readMessage(frame []byte) (message, error) {
 			body.disks = append(body.disks, r.int64())
 		}
 		m.body = body
+	case kindAreYouThere:
+		m.body = areYouThere{}
 	default:
 		return message{}, fmt.Errorf("another broker sent a message of kind %d, which this version of acklog does not know", kind)
 	}

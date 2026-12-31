@@ -347,7 +347,9 @@ func (s *Server) listenTo(conn net.Conn, request *reader) error {
 			return err
 		}
 		m.from, m.to = h.from, h.to
-		s.storage.journal.receive(m)
+		if m.body != (areYouThere{}) {
+			s.storage.journal.receive(m)
+		}
 		if time.Since(confirmed) > tick {
 			confirm(arrived)
 		}

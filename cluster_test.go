@@ -1244,6 +1244,19 @@ func TestAThinNetworkBetweenBrokers(t *testing.T) {
 
 // ---- links ----
 
+// asksOnly says whether a broker has nothing to say, and only asks whether somebody is there.
+func asksOnly(frame []byte) bool {
+	return bytes.Equal(frame, messageFrame(message{body: areYouThere{}})[4:])
+}
+
+// readSaid reads the next thing that a broker has to say.
+func readSaid(conn net.Conn) (frame []byte, err error) {
+	for frame, err = readFrame(conn); err == nil && asksOnly(frame); {
+		frame, err = readFrame(conn)
+	}
+	return frame, err
+}
+
 // listenFor returns a listener that notes what is sent to it, connection by
 // connection. If it is told to, it also confirms every message, like a broker.
 func listenFor(t *testing.T, address string) (listener net.Listener, frames chan []byte, confirms *atomic.Bool) {
@@ -1270,7 +1283,9 @@ func listenFor(t *testing.T, address string) (listener net.Listener, frames chan
 					if confirms.Load() && !isHello(frame) {
 						conn.Write([]byte{1})
 					}
-					frames <- frame
+					if !asksOnly(frame) {
+						frames <- frame
+					}
 				}
 			}()
 		}
@@ -1345,18 +1360,22 @@ func TestALink(t *testing.T) {
 		}
 	}
 
-	// It confirms nothing for a while. So the link tries a new connection,
-	// although the old one looks fine.
-	time.Sleep((quietTicks + 1) * testTick)
+	// It confirms nothing for a while. So the link makes a new connection, although the
+	// old one looks fine. It does not wait for that until there is something to say.
+	eventually(t, "the link says hello once more", func() bool {
+		return len(frames) > 0 && isHello(<-frames)
+	})
+
+	// As long as something is confirmed, it does not do that, whether there is
+	// something to say or not.
+	confirms.Store(true)
 	for len(frames) > 0 {
 		<-frames
 	}
-	expectHello("after a silence", frames)
-
-	// As long as the messages are confirmed, it does not do that.
-	confirms.Store(true)
-	for range 2 * quietTicks {
-		l.send(sign)
+	for i := range 4 * quietTicks {
+		if i%(2*quietTicks) < quietTicks {
+			l.send(sign)
+		}
 		time.Sleep(testTick)
 	}
 	for len(frames) > 0 {
@@ -1432,11 +1451,15 @@ func TestALinkWithALongMessage(t *testing.T) {
 	// A whole message is confirmed. The journal is going to hear from the other
 	// broker itself, so that is nothing to tell.
 	l.send(message{term: 1, body: appendAnswer{}})
-	if _, err := readFrame(conn); err != nil {
+	if _, err := readSaid(conn); err != nil {
 		t.Fatalf("the link has made a new connection: %v", err)
 	}
 	conn.Write([]byte{arrived})
-	time.Sleep(5 * testTick)
+	for range 2 { // after that the link only asks now and then whether somebody is there
+		if frame, err := readFrame(conn); err != nil || !asksOnly(frame) {
+			t.Errorf("the link sends %v (error %v), and it has nothing to say", frame, err)
+		}
+	}
 	if len(told) > 0 {
 		t.Errorf("the journal is told %+v", <-told)
 	}
@@ -1489,7 +1512,7 @@ func TestALinkToABrokerThatIsStartedAgain(t *testing.T) {
 		select {
 		case conn := <-ends:
 			for _, want := range [][]byte{l.hello.bytes(), messageFrame(m)[4:]} {
-				if got, err := readFrame(conn); err != nil || !bytes.Equal(got, want) {
+				if got, err := readSaid(conn); err != nil || !bytes.Equal(got, want) {
 					t.Errorf("connection %d: got %v (error %v), want %v", has, got, err, want)
 				}
 			}
