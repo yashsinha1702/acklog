@@ -119,6 +119,7 @@ type journal struct {
 	closed          bool
 	leading         int64     // the term in which this broker leads and has taken over, or 0
 	leader          int32     // who leads as far as this broker knows, or nobody
+	term            int64     // and in which term that is; these two always change together
 	gaveUpAt        time.Time // when this broker last stopped being the leader
 	carriedOut      int64     // the last change that was carried out as of the last round
 	broken          error     // set when something went wrong, see fail
@@ -134,8 +135,7 @@ type journal struct {
 
 	others     []otherBroker // if this broker leads: how the other ones are doing
 	busySince  time.Time     // when the round has begun that is going on; it is zero if there is none
-	term       int64         // three more things as of the last round: what term it was,
-	newcomer   bool          // whether this broker was a newcomer (see raft.go),
+	newcomer   bool          // two more things as of the last round: whether this broker was a newcomer (see raft.go),
 	fileLength int64         // and how long the file of the journal was
 
 	// The files, the rules and the fields below belong to the goroutine in run.
@@ -265,9 +265,10 @@ func (j *journal) receive(m message) {
 		return
 	}
 	// Nobody is going to take it in, see hanging_disk.go. But if it is from a leader,
-	// clients can go there.
-	if _, isLeader := m.body.(appendRequest); isLeader {
-		j.changeLeader(m.from)
+	// clients can go there. It may also be one that has stood still for a while, and
+	// does not know that there is a newer one.
+	if _, isLeader := m.body.(appendRequest); isLeader && m.term >= j.term {
+		j.changeLeader(m.from, m.term)
 	}
 }
 
@@ -414,7 +415,7 @@ func (j *journal) noteProgress() {
 		log.Print("this broker has everything that it needs, and votes from now on")
 	}
 	j.carriedOut, j.needsCopy = j.raft.carriedOut, j.raft.needsCopy
-	j.term, j.newcomer, j.fileLength = j.raft.term, j.raft.newcomer, j.files.size
+	j.newcomer, j.fileLength = j.raft.newcomer, j.files.size
 }
 
 // noteRest notes that there is nothing to do until the next round.
@@ -503,7 +504,7 @@ func (j *journal) noteLeader() {
 		finishAll(j.waiting, errNotLeader)
 		j.waiting = nil
 	}
-	j.setLeader(j.raft.leader)
+	j.setLeader(j.raft.leader, j.raft.term)
 
 	if j.raft.leader == j.knownLeader && j.raft.term == j.knownTerm {
 		return
@@ -570,14 +571,16 @@ func (j *journal) setLeading(term int64) {
 	}
 }
 
-func (j *journal) setLeader(leader int32) {
+// setLeader notes who leads, and in which term.
+func (j *journal) setLeader(leader int32, term int64) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.changeLeader(leader)
+	j.changeLeader(leader, term)
 }
 
 // changeLeader is setLeader for someone who holds the mutex already.
-func (j *journal) changeLeader(leader int32) {
+func (j *journal) changeLeader(leader int32, term int64) {
+	j.term = term
 	if leader == j.leader {
 		return
 	}
@@ -866,7 +869,9 @@ func (j *journal) open(others []int32, checkpoint entry) error {
 			return fmt.Errorf("%s: carrying out change %d: %w", j.files.pathWith(e.number), e.number, err)
 		}
 	}
-	j.noteProgress() // the first round may take a while, and people may look before that is over
+	// The first round may take a while, and people may look before that is over.
+	j.setLeader(nobody, j.raft.term)
+	j.noteProgress()
 	return nil
 }
 

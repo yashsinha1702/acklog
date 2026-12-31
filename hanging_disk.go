@@ -84,7 +84,7 @@ func (j *journal) giveUp() {
 		return
 	}
 	j.leading = 0
-	j.changeLeader(nobody)
+	j.changeLeader(nobody, j.term)
 	select {
 	case j.gaveUp <- struct{}{}:
 	default: // it has been told already, and did not get to it yet

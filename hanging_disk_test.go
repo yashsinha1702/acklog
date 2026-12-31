@@ -495,6 +495,14 @@ func TestMessagesForABrokerWhoseDiskHangs(t *testing.T) {
 	}
 	h.receive(message{from: 3, to: 1, term: 3, body: appendRequest{}})
 	expectLeader(3)
+	h.receive(message{from: 2, to: 1, term: 2, body: appendRequest{}}) // it has stood still, and does not know that it is over
+	expectLeader(3)
+	if now := h.state(); now.term != 3 || now.leader != 3 {
+		t.Errorf("the page says that broker %d leads in term %d, want 3 and 3", now.leader, now.term)
+	}
+	h.setLeader(nobody, 4) // it has heard of the next term, and not yet who leads in it
+	h.receive(message{from: 2, to: 1, term: 4, body: appendRequest{}})
+	expectLeader(2)
 	if messages, _, _ := h.whatArrived(); len(messages) != 1 {
 		t.Errorf("%d messages wait for the next round, want only the one from before", len(messages))
 	}

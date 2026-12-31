@@ -736,7 +736,7 @@ func passOnTo(t *testing.T, leader func(conn net.Conn)) *Server {
 		}
 	}()
 	all.links[0].address = address
-	st.journal.setLeader(2)
+	st.journal.setLeader(2, 1)
 	all.tickTime, all.links[0].tickTime = testTick, testTick
 	return newServer(st, all)
 }
@@ -837,8 +837,8 @@ func TestARequestThatIsWithTheOldLeader(t *testing.T) {
 		answered <- answer
 	}()
 	<-asked
-	server.storage.journal.setLeader(nobody)
-	server.storage.journal.setLeader(2) // which is another broker by now
+	server.storage.journal.setLeader(nobody, 1)
+	server.storage.journal.setLeader(2, 1) // which is another broker by now
 	select {
 	case answer := <-answered:
 		if !bytes.Equal(answer, request) {
