@@ -581,7 +581,7 @@ func TestACheckpointInTheMiddle(t *testing.T) {
 
 // A broker with an empty folder does not vote, until it has everything that the
 // leader wants it to have. That it is a newcomer no more is a promise as well: the
-// others hear of it when it is on the disk.
+// others hear of it when it is on the disk. And so does whoever reads the log.
 func TestRoundsOfANewcomer(t *testing.T) {
 	lines := captureLog(t)
 	h := newJournalIn(t, t.TempDir())
@@ -610,9 +610,19 @@ func TestRoundsOfANewcomer(t *testing.T) {
 		"to 2 in term 3: fits: true, I have 2, and I am a newcomer",
 		"carries out a",
 		"carries out b")
+	saysThatItVotes := func() bool { return strings.Contains(lines.String(), "votes from now on") }
+	syncFile = func(file *os.File) error {
+		if saysThatItVotes() {
+			t.Error("the broker says that it votes from now on, and its disk does not know that yet")
+		}
+		return h.newFile(file)
+	}
 	h.round(from(2, 3, sign),
 		"writes down term 3 and vote -1",
 		"to 2 in term 3: fits: true, I have 2")
+	if syncFile = h.newFile; !saysThatItVotes() {
+		t.Error("the broker does not say that it votes from now on")
+	}
 	h.restart()
 	h.round(from(3, 4, voteRequest{lastNumber: 2, lastTerm: 3}),
 		"writes down term 4 and vote 3",

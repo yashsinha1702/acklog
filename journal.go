@@ -150,7 +150,6 @@ type journal struct {
 	knownTerm      int64
 	knownLost      map[int32]bool  // which brokers were too far behind
 	knownNewcomers map[int32]int64 // the numbers of their disks, see raft.go
-	knownNewcomer  bool            // whether this broker is one
 
 	checkpoints sync.WaitGroup // counts the checkpoint that is being stored
 }
@@ -405,10 +404,15 @@ func (j *journal) ticks(ticked bool) int {
 	return passed
 }
 
-// noteProgress notes how far this broker is, for those who want to know.
+// noteProgress notes how far this broker is, for those who want to know. It comes at the
+// end of a round, when the disk knows all of that. Somebody may go by it, and replace the
+// next disk as soon as this broker votes again.
 func (j *journal) noteProgress() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.newcomer && !j.raft.newcomer {
+		log.Print("this broker has everything that it needs, and votes from now on")
+	}
 	j.carriedOut, j.needsCopy = j.raft.carriedOut, j.raft.needsCopy
 	j.term, j.newcomer, j.fileLength = j.raft.term, j.raft.newcomer, j.files.size
 }
@@ -501,10 +505,6 @@ func (j *journal) noteLeader() {
 	}
 	j.setLeader(j.raft.leader)
 
-	if j.knownNewcomer && !j.raft.newcomer {
-		log.Print("this broker has everything that it needs, and votes from now on")
-	}
-	j.knownNewcomer = j.raft.newcomer
 	if j.raft.leader == j.knownLeader && j.raft.term == j.knownTerm {
 		return
 	}
@@ -854,7 +854,7 @@ func (j *journal) open(others []int32, checkpoint entry) error {
 	}
 
 	j.raft = newRaft(j.vote.id, others, disk, rand.IntN)
-	if j.knownNewcomer = j.raft.newcomer; j.knownNewcomer {
+	if j.raft.newcomer {
 		log.Print("this broker has an empty folder. Either all brokers are new, or it has lost its disk. " +
 			"It does not vote until it has heard from all others, or has everything that the leader has")
 	}

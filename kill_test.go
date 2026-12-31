@@ -606,13 +606,16 @@ func (g *killGame) getsCopy() int {
 // hasNewcomer says whether one of the brokers has lost its disk, and does not have
 // everything again.
 func (g *killGame) hasNewcomer() bool {
-	for i := range g.brokers {
-		lines, _ := os.ReadFile(g.logFile(i))
-		if lastLine(lines, diskWasEmpty) > lastLine(lines, brokerVotes) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc([]int{0, 1, 2}, g.isNewcomer)
+}
+
+// isNewcomer says that about one broker. The log has a line about it at every start, until
+// the broker votes again. If it was killed in the very moment when that was on its disk,
+// it could not say so any more. But then there is no such line at the next start.
+func (g *killGame) isNewcomer(i int) bool {
+	lines, _ := os.ReadFile(g.logFile(i))
+	empty := lastLine(lines, diskWasEmpty)
+	return empty > lastLine(lines, brokerVotes) && bytes.Count(lines[empty:], []byte(brokerHasStarted)) < 2
 }
 
 // lastLine returns where something was logged for the last time, or -1.
