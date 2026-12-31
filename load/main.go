@@ -25,6 +25,9 @@
 //	                                x----------------->                everyone who came
 //	                                   x-------------->                had to wait
 //	                                      x----------->
+//
+// The table in the end also has the time that the requests alone took. That is what one gets
+// if the clock begins to run only when a message is sent.
 package main
 
 import (

@@ -271,6 +271,10 @@ func TestABrokerThatStandsStill(t *testing.T) {
 	between(t, "stored: five of six", l.stored.all.within(5.0/6), still/2-bit, still/2+bit)
 	between(t, "stored: 99%", l.stored.all.within(0.99), still*97/100-bit, still*97/100+bit)
 	between(t, "stored: longest", l.stored.all.longest, still-bit/10, still+2*bit)
+	// Each of the 10 clients had one request under way when the broker stopped. If
+	// one starts the clock only when a message is sent, these are all that one sees.
+	between(t, "the requests alone: 99%", l.requests.within(0.99), 0, bit)
+	between(t, "the requests alone: longest", l.requests.longest, still-bit/10, still+2*bit)
 }
 
 // Every answer takes 20 ms longer than it should. A client that sends now and then notices just
@@ -291,6 +295,7 @@ func TestAnswersThatTakeLong(t *testing.T) {
 	one := mustRun(t, s)
 	between(t, "1 client: half", one.stored.all.within(0.5), slow*3/2, slow*9/4)
 	between(t, "1 client: 90%", one.stored.all.within(0.9), slow*19/10, slow*11/4)
+	between(t, "1 client: the requests alone, half", one.requests.within(0.5), slow, slow*3/2)
 }
 
 func TestNobodyIsThere(t *testing.T) {

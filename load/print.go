@@ -44,6 +44,7 @@ func (l *load) printResult(out io.Writer) {
 		fmt.Fprintf(out, row, name, w.inWords(0.5), w.inWords(0.9), w.inWords(0.99), w.inWords(0.999), w.inWords(1))
 	}
 	print("until they were stored", &l.stored.all)
+	print("the requests alone", &l.requests)
 }
 
 // inWords returns the time within which this share of the messages was done, the way people

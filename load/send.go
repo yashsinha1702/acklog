@@ -39,12 +39,12 @@ func (s *sender) run() {
 // several times, but the broker recognizes it, and stores it once. sendUntilStored returns
 // false when it has to give up.
 func (s *sender) sendUntilStored(b *batch, sentBefore int32) bool {
-	l := s.l
+	l, sent := s.l, s.l.clock()
 	bytes := b.complete(s.producerID, sentBefore)
 	for l.clock() < l.giveUp {
 		err := s.store(bytes)
 		if err == nil {
-			l.isStored(b)
+			l.isStored(b, sent)
 			return true
 		}
 		l.goesWrong(s.client, err)

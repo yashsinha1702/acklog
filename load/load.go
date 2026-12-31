@@ -31,9 +31,10 @@ type load struct {
 	giveUp   time.Duration // after that nobody goes on, even if there are messages left
 	rest     []byte        // what every message has after its first bytes
 
-	mu      sync.Mutex // for everything below
-	stored  column     // how long messages had to wait until they were stored
-	trouble string     // the last thing that went wrong, until it is in a line
+	mu       sync.Mutex // for everything below
+	stored   column     // how long messages had to wait until they were stored
+	requests waits      // how long it took to store them, but only from when they were sent
+	trouble  string     // the last thing that went wrong, until it is in a line
 }
 
 // column is a part of the table that is printed: the waits since the last line, and all.
@@ -135,13 +136,15 @@ func (l *load) newClient(partition int) *client {
 
 // ---- what the clients report ----
 
-// isStored is called when a client was told that a batch is stored.
-func (l *load) isStored(b *batch) {
+// isStored is called when a client was told that a batch is stored. It had sent it at the time
+// sent.
+func (l *load) isStored(b *batch, sent time.Duration) {
 	now := l.clock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, m := range b.messages {
 		l.stored.add(now - m.begin)
+		l.requests.add(now - sent)
 	}
 }
 
