@@ -25,6 +25,7 @@ type wrongLine struct{ file, right, wrong string }
 var anything = []string{
 	"stored", "once", "same for all", "topics", "producer IDs", "up to date", "one at a time",
 	"done is done", "nobody forgotten", "too late", "one owner", "stays up", "same copies",
+	"true numbers",
 }
 
 var mistakes = []mistake{
@@ -181,7 +182,7 @@ var mistakes = []mistake{
 	{
 		what:   "a topic can be created twice",
 		harm:   "The second one takes the place of the first, and has none of its messages.",
-		breaks: []string{"topics"},
+		breaks: []string{"topics", "true numbers"},
 		lines: []wrongLine{
 			{"topics.go", "if _, exists := s.get(name); exists {\n\t\terr = errTopicExists", "if _, exists := s.get(name); false && exists {\n\t\terr = errTopicExists"},
 			{"topics.go", "if _, exists := s.get(name); exists {\n\t\t// Two clients", "if _, exists := s.get(name); false && exists {\n\t\t// Two clients"},
@@ -196,7 +197,7 @@ var mistakes = []mistake{
 	{
 		what:   "a checkpoint forgets how far the consumer groups have got",
 		harm:   "After a restart they begin at the beginning.",
-		breaks: []string{"up to date"},
+		breaks: []string{"up to date", "true numbers"},
 		lines:  []wrongLine{{"checkpoint.go", `st.offsets.writeTo(&fields)`, `(&offsetStore{}).writeTo(&fields)`}},
 	},
 
@@ -258,7 +259,7 @@ var mistakes = []mistake{
 	{
 		what:   "a message that somebody has goes out to others, too",
 		harm:   "The same work is done twice at the same time.",
-		breaks: []string{"one at a time"},
+		breaks: []string{"one at a time", "true numbers"},
 		lines: []wrongLine{{"share_partitions.go",
 			`return i >= len(p.messages) || p.messages[i].state == messageFree`,
 			`return i >= len(p.messages) || p.messages[i].state != messageDone`}},
@@ -286,7 +287,7 @@ var mistakes = []mistake{
 	{
 		what:   "the list moves on past messages that somebody still has",
 		harm:   "The broker does not know them any more. It does not listen to the consumers that have them.",
-		breaks: []string{"one at a time", "nobody forgotten"},
+		breaks: []string{"one at a time", "nobody forgotten", "true numbers"},
 		lines: []wrongLine{{"share_partitions.go",
 			`for done < len(p.messages) && p.messages[done].state == messageDone {`,
 			`for done < len(p.messages) && p.messages[done].state != messageFree {`}},
@@ -300,13 +301,13 @@ var mistakes = []mistake{
 	{
 		what:   "a checkpoint forgets what the share groups have done",
 		harm:   "After a restart everything goes out again, also what is done.",
-		breaks: []string{"done is done", "one at a time", "nobody forgotten"},
+		breaks: []string{"done is done", "one at a time", "nobody forgotten", "true numbers"},
 		lines:  []wrongLine{{"checkpoint.go", `st.shares.writeTo(&fields)`, `(&shareStore{}).writeTo(&fields)`}},
 	},
 	{
 		what:   "a copy does not bring what the share groups have done",
 		harm:   "If the broker that got the copy leads, everything goes out again.",
-		breaks: []string{"done is done", "one at a time", "nobody forgotten"},
+		breaks: []string{"done is done", "one at a time", "nobody forgotten", "true numbers"},
 		lines: []wrongLine{{"copy.go",
 			`st.shares.readFrom(fields)`,
 			`(&shareStore{stored: make(map[sharedPartitionKey][]byte)}).readFrom(fields)`}},
@@ -314,7 +315,7 @@ var mistakes = []mistake{
 	{
 		what:   "a broker that leads again goes on with the share groups as they were",
 		harm:   "It does not know what has happened while another one led.",
-		breaks: []string{"done is done", "one at a time", "nobody forgotten"},
+		breaks: []string{"done is done", "one at a time", "nobody forgotten", "true numbers"},
 		lines: []wrongLine{{"share_journal.go",
 			`st.partitions = partitions`,
 			`if len(st.partitions) == 0 { st.partitions = partitions }`}},
@@ -439,5 +440,61 @@ var mistakes = []mistake{
 		harm:   "If it comes late to fetch them, its time is up soon after that. Then somebody else gets them, and it still relies on them.",
 		breaks: []string{"one owner"},
 		lines:  []wrongLine{{"groups.go", `m.heartbeatDue = s.now().Add(m.sessionTimeout) // this shows that the member is alive, like a heartbeat`, ``}},
+	},
+
+	// ---- the page with the numbers ----
+
+	{
+		what:   "the page waits until the journal has done its work",
+		harm:   "If the disk hangs, the page does not come. That is when somebody needs it.",
+		breaks: []string{"the page"},
+		lines: []wrongLine{{"metrics.go",
+			`state := s.storage.journal.state()`,
+			`s.storage.journal.atWork.Lock(); state := s.storage.journal.state(); s.storage.journal.atWork.Unlock()`}},
+	},
+	{
+		what:   "a broker whose disk hangs ends its page, too",
+		harm:   "It hangs up on everybody, also on those who want to know what is wrong.",
+		breaks: []string{"the page"},
+		lines:  []wrongLine{{"hanging_disk.go", `s.hangUp()`, `s.hangUp(); s.metricsServer.Close()`}},
+	},
+	{
+		// The broker had this one for some days.
+		what:   "a broker whose disk hangs believes an old leader",
+		harm:   "Its page says that this one leads in the new term. That only happens if the old leader has stood still for a while, and wakes up at the wrong moment.",
+		breaks: []string{"true numbers"},
+		lines: []wrongLine{{"journal.go",
+			"isLeader && m.term >= j.term {\n\t\tj.changeLeader(m.from, m.term)",
+			"isLeader {\n\t\tj.changeLeader(m.from, j.term)"}},
+	},
+	{
+		what:   "every broker says how the groups are doing",
+		harm:   "Only the leader knows that. The others say how things were when they led.",
+		breaks: []string{"true numbers"},
+		lines:  []wrongLine{{"metrics.go", `if state.leads {`, `if true {`}},
+	},
+	{
+		what:   "a leader counts what others have done before it",
+		harm:   "It knows how many messages were done, and not how often they were handed out. So its numbers do not fit together.",
+		breaks: []string{"true numbers"},
+		lines:  []wrongLine{{"share_journal.go", `p.counts = deliveryCounts{givenUp: p.counts.givenUp}`, ``}},
+	},
+	{
+		what:   "nobody counts the messages whose time was up",
+		harm:   "They go out again and again, and nobody can see why.",
+		breaks: []string{"true numbers"},
+		lines:  []wrongLine{{"share_partitions.go", `p.counts.results[resultTimeUp]++`, ``}},
+	},
+	{
+		what:   "the lag of a share group counts from the beginning",
+		harm:   "Everything is done, and it looks as if nobody did anything.",
+		breaks: []string{"true numbers"},
+		lines:  []wrongLine{{"metrics.go", `n.lag = t.partitions[key.index].end() - p.start`, `n.lag = t.partitions[key.index].end()`}},
+	},
+	{
+		what:   "the lag of a consumer group counts one message too few",
+		harm:   "It is 0, and there is still a message that nobody has read.",
+		breaks: []string{"true numbers"},
+		lines:  []wrongLine{{"metrics.go", `max(0, t.partitions[c.partition].end()-c.offset)`, `max(0, t.partitions[c.partition].end()-c.offset-1)`}},
 	},
 }

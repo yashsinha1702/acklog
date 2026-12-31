@@ -22,7 +22,8 @@ import (
 
 var reportFile = flag.String("report", "", "the file that TestBrokersThatAreKilled writes its report to")
 
-// promise is something that clients can rely on, whatever happens to the brokers.
+// promise is something that one can rely on, whatever happens to the brokers. Most of them are
+// for clients, and the last two are for somebody who has to look after the brokers.
 type promise struct {
 	name  string // for the tables
 	text  string
@@ -46,6 +47,8 @@ var promises = []promise{
 	{name: "without one", while: outOfOrder, text: "Two of three brokers are enough. When one of them is killed, stands still, is cut off, or its disk hangs, every client can go on within 5 seconds, while that one is still out of order. The same goes for two brokers that cannot reach each other."},
 	{name: "hangs up", while: outOfOrder[4:], text: "A broker that cannot reach another one, or whose disk hangs, does not keep anybody waiting. Whoever asks it for something gets an answer within 5 seconds, or it hangs up, so that they look for another broker."},
 	{name: "same copies", while: []string{nothing}, text: "When nothing is wrong any more, every broker has all messages within 10 seconds, and they are the same everywhere. That goes for one that was away or has lost its disk, too. And it votes again then."},
+	{name: "the page", text: "A broker shows a page with numbers that say how it is doing. As long as its program runs, the page comes within a second, whatever is wrong with the broker."},
+	{name: "true numbers", text: "The numbers on the pages fit together, and in the end they are what the clients know."},
 }
 
 // Some promises are about what happens when one broker is out of order, or the way between two
@@ -371,8 +374,7 @@ func (r *report) text(howLong time.Duration) string {
 	say(`# What was tested, and what was not
 
 A test has written this. It lets three brokers run while clients work with them, breaks
-something all the time, and checks what the broker promises to its clients. This is how to
-write it again:
+something all the time, and checks what the broker promises. This is how to write it again:
 
 %s
 go test -run TestBrokersThatAreKilled -v -timeout 0 . -kill-time %v -report REPORT.md
@@ -427,8 +429,8 @@ This is how long a client had to wait at most:
 
 This is how often every promise was checked while something was wrong. It counts if that was
 between the client's question and its answer, or a tenth of a second later. If several things
-were wrong at once, a check counts for all of them. The last four promises can only be checked
-when nothing is wrong, or only one thing.
+were wrong at once, a check counts for all of them. Some promises can only be checked when
+nothing is wrong, or only one thing. For the rest of the time they have a "-".
 
 `)
 	cells, missing := r.table(slices.Concat(harms, badWeather, []string{nothing}), names, r.checksWhile(), func(row, column string) string {

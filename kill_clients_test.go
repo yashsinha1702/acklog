@@ -795,6 +795,7 @@ func (g *killGame) compare() {
 	}
 	g.checkJobs(ends)
 	g.checkTeam()
+	g.numbersInTheEnd(ends)
 	for i := range g.brokers {
 		contents, _ := os.ReadFile(g.logFile(i))
 		lines := string(contents)

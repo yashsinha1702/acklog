@@ -39,6 +39,7 @@ type brokerSettings struct {
 	JournalSize int64
 	OnDisk      string // the file in which it notes how much its disk has of every file
 	LockTime    time.Duration
+	Page        string // the address on which it shows how it is doing
 }
 
 // weather is what a broker has to live with for a while. Whenever it changes, the
@@ -131,6 +132,9 @@ func beABroker(settings string) {
 	server.storage.journal.setSize(s.JournalSize)
 	server.shares.lockTime = s.LockTime
 	log.Print(brokerHasStarted)
+	if err := server.ShowMetrics(s.Page); err != nil {
+		log.Fatalf("%s: %v", brokerHasStopped, err)
+	}
 	log.Fatalf("%s: %v", brokerHasStopped, server.Serve())
 }
 
@@ -256,6 +260,9 @@ func (conn *roughConn) SetDeadline(t time.Time) error    { return conn.Conn.SetR
 // The list is in report_test.go. In the end the test writes a report that says how often
 // each of them was checked, and what was wrong at that moment.
 //
+// Somebody also has to look after the brokers. That one reads the pages with their numbers
+// (kill_pages_test.go).
+//
 // Some promises can only be checked in peace. So now and then nothing is wrong for a
 // moment. And right after that, only one thing is. That comes after 20 seconds at the
 // latest. So if a client gets nothing done for 30 seconds, it is not only bad luck.
@@ -288,6 +295,7 @@ func playKillGame(t *testing.T, r *report, howLong time.Duration) {
 
 	stop, stopWeather := make(chan struct{}), make(chan struct{})
 	g.startClients(stop)
+	g.lookAtPages(stop)
 	var weather sync.WaitGroup
 	weather.Add(1)
 	go func() {
@@ -344,8 +352,6 @@ type killGame struct {
 	dir       string
 	addresses []string
 	brokers   []*exec.Cmd  // nil while it is not running
-	started   []time.Time  // when it was started for the last time
-	logFrom   []int64      // and where its log begins from then on
 	leader    atomic.Int32 // the broker that leads, as far as the clients know, counted from 0
 	changes   int          // how often another broker began to lead
 
@@ -358,12 +364,19 @@ type killGame struct {
 	oldJobs   *jobList        // the same for the group that has nothing to do any more
 	team      team            // what the members of the consumer group know, see kill_groups_test.go
 
+	// What is wrong with the brokers, and what their pages say, see kill_pages_test.go.
+	faults faults
+	pages  pages
+
 	weatherIsBad sync.Mutex  // locked while it is
 	isCalm       atomic.Bool // the members of the consumer group behave well now
 
 	mu      sync.Mutex
 	seen    map[place][]byte      // the batches that somebody has read; a place is a partition and an offset here
 	ends    [killPartitions]int64 // where each partition ends, as far as the producers were told
+	leaders map[float64]float64   // who leads in which term, going by the pages
+	started []time.Time           // when a broker was started for the last time
+	logFrom []int64               // and where its log begins from then on
 	weather []weather             // for every broker
 	stdins  []io.WriteCloser      // the way to tell it; nil while it is not running
 }
@@ -371,12 +384,14 @@ type killGame struct {
 const killPartitions = 2
 
 func newKillGame(t *testing.T, r *report, brokers int) *killGame {
-	g := &killGame{t: t, report: r, dir: t.TempDir(), seen: make(map[place][]byte)}
-	for len(g.addresses) < brokers {
-		if address := freeAddress(t); !slices.Contains(g.addresses, address) {
-			g.addresses = append(g.addresses, address)
+	g := &killGame{t: t, report: r, dir: t.TempDir(), seen: make(map[place][]byte), leaders: make(map[float64]float64)}
+	var addresses []string
+	for len(addresses) < 2*brokers {
+		if address := freeAddress(t); !slices.Contains(addresses, address) {
+			addresses = append(addresses, address)
 		}
 	}
+	g.addresses, g.pages.addresses = addresses[:brokers], addresses[brokers:]
 	g.brokers = make([]*exec.Cmd, brokers)
 	g.started = make([]time.Time, brokers)
 	g.logFrom = make([]int64, brokers)
@@ -394,7 +409,7 @@ func (g *killGame) start(i int) {
 		return
 	}
 	journalSize := []int64{3_000, 20_000, 200_000}[rand.IntN(3)]
-	settings, err := json.Marshal(brokerSettings{ID: i + 1, Addresses: g.addresses, Dir: g.dataDir(i), JournalSize: journalSize, OnDisk: g.onDisk(i), LockTime: killLockTime})
+	settings, err := json.Marshal(brokerSettings{ID: i + 1, Addresses: g.addresses, Dir: g.dataDir(i), JournalSize: journalSize, OnDisk: g.onDisk(i), LockTime: killLockTime, Page: g.pages.addresses[i]})
 	if err != nil {
 		g.t.Fatal(err)
 	}
@@ -404,12 +419,15 @@ func (g *killGame) start(i int) {
 		g.t.Fatal(err)
 	}
 	defer lines.Close()
+	g.mu.Lock()
 	g.started[i] = time.Now()
 	g.logFrom[i], _ = lines.Seek(0, io.SeekEnd)
+	g.mu.Unlock()
 	broker := exec.Command(os.Args[0])
 	broker.Env = append(os.Environ(), brokerVariable+"="+string(settings))
 	broker.Stdout, broker.Stderr = lines, lines
 	stdin, err := broker.StdinPipe()
+	g.faults.ends(&g.faults.out[i])
 	if err == nil {
 		err = broker.Start()
 	}
@@ -428,6 +446,7 @@ func (g *killGame) kill(i int) {
 	if g.brokers[i] == nil {
 		return
 	}
+	g.faults.begins(&g.faults.out[i])
 	g.brokers[i].Process.Kill()
 	g.brokers[i].Wait()
 	g.brokers[i] = nil
@@ -441,25 +460,31 @@ func (g *killGame) kill(i int) {
 
 // freeze lets a broker stand still, and thaw lets it go on.
 func (g *killGame) freeze(i int) {
+	g.faults.begins(&g.faults.out[i])
 	g.brokers[i].Process.Signal(syscall.SIGSTOP)
 }
 
 func (g *killGame) thaw(i int) {
+	g.faults.ends(&g.faults.out[i])
 	g.brokers[i].Process.Signal(syscall.SIGCONT)
 }
 
 // staysUp checks that a broker has not given up since it was started. If it has, its log
 // says why.
-func (g *killGame) staysUp(i int) {
+func (g *killGame) staysUp(i int) bool {
+	g.mu.Lock()
+	since, from := g.started[i], g.logFrom[i]
+	g.mu.Unlock()
 	lines, _ := os.ReadFile(g.logFile(i))
 	problem := ""
-	for line := range strings.Lines(string(lines[g.logFrom[i]:])) {
+	for line := range strings.Lines(string(lines[from:])) {
 		if slices.ContainsFunc(lastWords, func(words string) bool { return strings.Contains(line, words) }) {
 			problem = fmt.Sprintf("broker %d has given up: %s", i+1, strings.TrimSpace(line))
 			break
 		}
 	}
-	g.report.check("stays up", g.started[i], time.Now(), problem)
+	g.report.check("stays up", since, time.Now(), problem)
+	return problem == ""
 }
 
 // ---- the weather ----
@@ -724,6 +749,7 @@ func (g *killGame) doHarm() {
 		// would come out, most of all when the disks are slow.
 		defer g.report.trouble("all brokers lose their power")()
 		for i := range g.brokers {
+			g.faults.begins(&g.faults.out[i])
 			g.brokers[i].Process.Kill() // first all of them, and only then wait
 		}
 		for i := range g.brokers {

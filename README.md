@@ -1831,7 +1831,7 @@ it.
 | `*_test.go` | the tests, next to the code they test |
 | `raft_test.go`, `raft_game_test.go`, `raft_every_test.go` | the tests for `raft.go`: a small story for every rule, random games, and every situation that three brokers can get into |
 | `journal_round_test.go`, `cluster_test.go`, `leader_test.go`, `copy_test.go`, `hanging_disk_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, how clients find the leader, brokers that get a copy, disks that hang, and brokers that are killed |
-| `kill_clients_test.go`, `kill_shares_test.go`, `kill_groups_test.go`, `report_test.go` | the clients that work with the brokers that are killed, the share groups and the consumer group among them, and the report about what was tested |
+| `kill_clients_test.go`, `kill_shares_test.go`, `kill_groups_test.go`, `kill_pages_test.go`, `report_test.go` | the clients that work with the brokers that are killed, the share groups and the consumer group among them, somebody who looks at the pages of these brokers, and the report about what was tested |
 | `broken_test.go`, `broken_list_test.go` | the same test on brokers that have a mistake in them, and the list of these mistakes |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
 | `compat/` | scripts that run real clients against the broker |
