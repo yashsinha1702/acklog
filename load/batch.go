@@ -7,12 +7,14 @@ import (
 )
 
 // Messages travel in batches. A batch has a beginning of 61 bytes, and then the messages one
-// after another. The broker's batch.go shows what is in the beginning.
+// after another. The brokers never change them, so a consumer gets the same bytes that were
+// sent. The broker's batch.go shows what is in the beginning.
 
 // message is a message, as far as this program cares.
 type message struct {
 	number int64         // which one it is; the first one that is due is 0
 	begin  time.Duration // when its clock began to run
+	offset int64         // its place in the partition, once a consumer has read it
 }
 
 // batch is what a client sends with one request: one message or more.
@@ -29,7 +31,8 @@ const (
 )
 
 // add puts a message into the batch. A message begins with its number and with the time at
-// which its clock began to run. The rest is only there to make it as long as it should be.
+// which its clock began to run. So a consumer can tell how long it has waited. The rest is
+// only there to make it as long as it should be.
 func (b *batch) add(m message, rest []byte) {
 	var fields []byte
 	fields = append(fields, 0)                                       // it has no extras
@@ -74,3 +77,30 @@ func (b *batch) complete(producerID int64, sentBefore int32) []byte {
 }
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli) // Kafka's kind of checksum
+
+// messagesIn takes batches apart.
+func messagesIn(batches []byte) (all []message, err error) {
+	a := &answer{bytes: batches}
+	for len(a.bytes) >= batchBeginning {
+		first := a.int64()
+		length := int(a.int32())
+		if length > len(a.bytes) {
+			break // a broker may cut off the last batch
+		}
+		b := &answer{bytes: a.raw(length)}
+		b.raw(batchBeginning - 12 - 4)
+		for count := b.int32(); count > 0; count-- {
+			m := &answer{bytes: b.raw(int(b.varint()))}
+			m.int8()
+			m.varint()
+			offset := first + m.varint()
+			m.varint()
+			m.varint()
+			all = append(all, message{number: m.int64(), begin: time.Duration(m.int64()), offset: offset})
+			if m.err != nil {
+				return nil, m.err
+			}
+		}
+	}
+	return all, a.err
+}

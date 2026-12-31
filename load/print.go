@@ -16,20 +16,21 @@ func (l *load) printBeginning(out io.Writer) {
 		rate = withCommas(whole)
 	}
 	fmt.Fprintf(out, "%s messages a second for %v, with %s each\n", rate, l.lasts, several(l.size, "byte"))
-	fmt.Fprintf(out, "from %s to %s of the topic %s\n\n", several(l.clients, "client"), several(l.partitions, "partition"), l.topic)
-	fmt.Fprintf(out, "%7s  %s\n", "", "until messages were stored")
-	fmt.Fprintf(out, "%7s%10s%10s%10s%10s\n", "time", "messages", "half", "99%", "longest")
+	fmt.Fprintf(out, "from %s to %s of the topic %s, and from there to %s\n\n", several(l.clients, "client"), several(l.partitions, "partition"), l.topic, several(l.partitions, "consumer"))
+	fmt.Fprintf(out, "%7s  %-40s   %s\n", "", "until messages were stored", "until a consumer had them")
+	const four = "%10s%10s%10s%10s"
+	fmt.Fprintf(out, "%7s"+four+"  "+four+"\n", "time", "messages", "half", "99%", "longest", "messages", "half", "99%", "longest")
 }
 
 // printLine says what has happened since the last line.
 func (l *load) printLine(out io.Writer, at time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if at > l.lasts && l.stored.now.number == 0 && l.trouble == "" {
+	if at > l.lasts && l.stored.now.number+l.received.now.number == 0 && l.trouble == "" {
 		return // the last messages were in the line before
 	}
-	fmt.Fprintf(out, "%7v%s  %s\n", at, l.stored.now.inLine(), l.trouble)
-	l.stored.now, l.trouble = waits{}, ""
+	fmt.Fprintf(out, "%7v%s  %s  %s\n", at, l.stored.now.inLine(), l.received.now.inLine(), l.trouble)
+	l.stored.now, l.received.now, l.trouble = waits{}, waits{}, ""
 }
 
 func (w *waits) inLine() string {
@@ -44,6 +45,7 @@ func (l *load) printResult(out io.Writer) {
 		fmt.Fprintf(out, row, name, w.inWords(0.5), w.inWords(0.9), w.inWords(0.99), w.inWords(0.999), w.inWords(1))
 	}
 	print("until they were stored", &l.stored.all)
+	print("until a consumer had them", &l.received.all)
 	print("the requests alone", &l.requests)
 
 	fmt.Fprintln(out)

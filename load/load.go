@@ -29,10 +29,12 @@ type load struct {
 	messages int64         // how many there are to send
 	start    time.Time     // all other times in here are counted from this one
 	giveUp   time.Duration // after that nobody goes on, even if there are messages left
+	over     chan struct{} // closed when the consumers can stop
 	rest     []byte        // what every message has after its first bytes
 
 	mu       sync.Mutex // for everything below
 	stored   column     // how long messages had to wait until they were stored
+	received column     // and until a consumer had them
 	requests waits      // how long it took to store them, but only from when they were sent
 	late     waits      // by how much this program woke up too late when a message was due
 	trouble  string     // the last thing that went wrong, until it is in a line
@@ -47,7 +49,7 @@ func (c *column) add(wait time.Duration) {
 }
 
 const (
-	headStart = 200 * time.Millisecond // so that everybody is awake before the first message
+	headStart = 200 * time.Millisecond // so that the consumers are there before the first message
 	afterLine = 50 * time.Millisecond  // a line comes a bit later, so that the last ones of its second are in it
 )
 
@@ -62,6 +64,7 @@ func run(s settings, out io.Writer) (*load, error) {
 		settings: s,
 		topic:    "load-" + time.Now().Format("20060102-150405.000"),
 		giveUp:   s.lasts + stragglers,
+		over:     make(chan struct{}),
 		rest:     bytes.Repeat([]byte("x"), s.size-leastSize),
 	}
 	l.messages = int64(math.Ceil(s.rate * s.lasts.Seconds()))
@@ -72,14 +75,16 @@ func run(s settings, out io.Writer) (*load, error) {
 
 	l.printBeginning(out)
 	l.start = time.Now().Add(headStart)
-	allSent := together(senders)
+	allSent, allGone := together(senders), together(l.consumers())
 	line := l.every
-	for ; !isClosed(allSent); time.Sleep(shortBreak) {
+	for ; !isClosed(allSent) || l.isMissingSome(); time.Sleep(shortBreak) {
 		if l.clock() >= line+afterLine {
 			l.printLine(out, line)
 			line += l.every
 		}
 	}
+	close(l.over)
+	<-allGone
 	l.printLine(out, line)
 	l.printResult(out)
 	return l, nil
@@ -130,9 +135,25 @@ func (l *load) getReady() (all []func(), err error) {
 	return all, nil
 }
 
+// consumers returns what each consumer has to do. There is one for every partition.
+func (l *load) consumers() (all []func()) {
+	for partition := range l.partitions {
+		c := l.newClient(partition)
+		all = append(all, func() { l.read(c) })
+	}
+	return all
+}
+
 func (l *load) newClient(partition int) *client {
 	first := rand.IntN(len(l.brokers))
 	return &client{brokers: l.brokers, topic: l.topic, partition: int32(partition), timeout: l.timeout, next: first}
+}
+
+// isMissingSome says whether there are messages that are stored, and that no consumer has yet.
+func (l *load) isMissingSome() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.received.all.number < l.stored.all.number && l.clock() < l.giveUp
 }
 
 // ---- what the clients report ----
@@ -146,6 +167,16 @@ func (l *load) isStored(b *batch, sent time.Duration) {
 	for _, m := range b.messages {
 		l.stored.add(now - m.begin)
 		l.requests.add(now - sent)
+	}
+}
+
+// arrived is called when a consumer has got messages.
+func (l *load) arrived(messages []message) {
+	now := l.clock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, m := range messages {
+		l.received.add(now - m.begin)
 	}
 }
 

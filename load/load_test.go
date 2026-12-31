@@ -262,15 +262,17 @@ func TestABrokerThatStandsStill(t *testing.T) {
 	}()
 	l := mustRun(t, usual(g.address))
 	still := <-wasClosed
-	if l.stored.all.number != 3000 {
-		t.Errorf("%d messages were stored, want 3,000", l.stored.all.number)
+	if l.stored.all.number != 3000 || l.received.all.number != 3000 {
+		t.Errorf("%d messages were stored, and %d received; want 3,000", l.stored.all.number, l.received.all.number)
 	}
 
 	const bit = 60 * time.Millisecond
-	between(t, "stored: half", l.stored.all.within(0.5), 0, bit)
-	between(t, "stored: five of six", l.stored.all.within(5.0/6), still/2-bit, still/2+bit)
-	between(t, "stored: 99%", l.stored.all.within(0.99), still*97/100-bit, still*97/100+bit)
-	between(t, "stored: longest", l.stored.all.longest, still-bit/10, still+2*bit)
+	for what, w := range map[string]*waits{"stored": &l.stored.all, "received": &l.received.all} {
+		between(t, what+": half", w.within(0.5), 0, bit)
+		between(t, what+": five of six", w.within(5.0/6), still/2-bit, still/2+bit)
+		between(t, what+": 99%", w.within(0.99), still*97/100-bit, still*97/100+bit)
+		between(t, what+": longest", w.longest, still-bit/10, still+2*bit)
+	}
 	// Each of the 10 clients had one request under way when the broker stopped. If
 	// one starts the clock only when a message is sent, these are all that one sees.
 	between(t, "the requests alone: 99%", l.requests.within(0.99), 0, bit)
