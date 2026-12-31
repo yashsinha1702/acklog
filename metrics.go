@@ -85,6 +85,7 @@ func (s *Server) metrics() []byte {
 	p := &page{}
 	state := s.storage.journal.state()
 	p.addJournal(state)
+	s.addLinks(p)
 	s.addRequests(p)
 	s.addTopics(p)
 	if state.leads {
@@ -226,6 +227,18 @@ func (p *page) addJournal(state journalState) {
 	p.add(float64(state.fileLength))
 	p.about("acklog_broken", "gauge", "Whether the broker cannot store anything any more until it is started again. The log says why.")
 	p.add(oneOrZero(state.isBroken))
+}
+
+// addLinks says which of the other brokers can be reached. Unlike the leader's numbers about them
+// this is on every page, so it also shows when two followers cannot reach each other.
+func (s *Server) addLinks(p *page) {
+	if len(s.cluster.links) == 0 {
+		return
+	}
+	p.about("acklog_reaches", "gauge", "Whether this broker reaches another one, that is whether it has got an answer from there within the last second.")
+	for _, l := range s.cluster.links {
+		p.add(oneOrZero(l.reaches()), "broker", fmt.Sprint(l.hello.to))
+	}
 }
 
 // ---- the requests ----

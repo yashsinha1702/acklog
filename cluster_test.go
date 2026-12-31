@@ -1365,10 +1365,14 @@ func TestALink(t *testing.T) {
 	eventually(t, "the link says hello once more", func() bool {
 		return len(frames) > 0 && isHello(<-frames)
 	})
+	if l.reaches() {
+		t.Error("the link has never got an answer, and says that it reaches the other broker")
+	}
 
 	// As long as something is confirmed, it does not do that, whether there is
 	// something to say or not.
 	confirms.Store(true)
+	eventually(t, "the link has got an answer", l.reaches)
 	for len(frames) > 0 {
 		<-frames
 	}
@@ -1381,6 +1385,18 @@ func TestALink(t *testing.T) {
 	for len(frames) > 0 {
 		if frame := <-frames; isHello(frame) {
 			t.Errorf("the link made a new connection, and everything was confirmed on the old one")
+		}
+	}
+	if !l.reaches() {
+		t.Error("the link gets answers all the time, and says that it does not reach the other broker")
+	}
+	confirms.Store(false)
+	eventually(t, "the link notices that nothing comes back any more", func() bool { return !l.reaches() })
+	slow := newLink(l.hello, address, time.Minute)
+	for ago, want := range map[time.Duration]bool{electionTicks - 1: true, electionTicks + 1: false} {
+		slow.answered.Store(time.Now().Add(-ago * time.Minute).UnixNano())
+		if got := slow.reaches(); got != want {
+			t.Errorf("the last answer came %d ticks ago, and the link says that it reaches the other broker: %v, want %v", ago, got, want)
 		}
 	}
 

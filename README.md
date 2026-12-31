@@ -1047,6 +1047,7 @@ that lock waits for the disk as well.
 | The leader dies | One to two seconds later another broker leads, and clients go there. Everything that a client was told is stored is there. |
 | The leader is cut off from the others | After a second or two it stops leading, and hangs up on whoever still waits for an answer. Nobody can say yet whether that message is stored, so the client sends it again, to the new leader. |
 | Only some connections between the brokers break, or only in one direction | As long as two of the three hear each other, one of these two leads, and clients go there. If it was another one before, they have to wait for two or three seconds. |
+| Two brokers cannot reach each other, and the third one leads | Clients notice nothing. But if the leader dies now, there is nobody to take its place. So the pages of the two say that they cannot reach each other. |
 | The network between the brokers is thin | Clients have to wait longer, because the leader sends everything twice. With 10 Mbit/s for each broker, 4.8 Mbit/s of messages are stored. |
 | Two of three are gone | Nobody leads, so nothing can be stored or read until one of them is back. Clients keep trying, and go on by themselves then. |
 | The power goes out, for one broker or for all | Every broker goes on with what its disk has. That is everything that it has promised to the others, so nothing is missing that counts. |
@@ -1059,7 +1060,9 @@ The brokers talk to each other on the port that the clients use. Each of them
 opens one connection to every other one, says who it is, and then only sends.
 What the other one has to say comes on the connection that the other one has
 opened. All that comes back on this one is a single byte now and then: your
-messages arrive. If that stops, the broker makes a new connection. (While a long message
+messages arrive. If that stops, the broker makes a new connection. Two brokers that both
+follow would have nothing to say to each other. So every few ticks each broker asks the
+others whether they are still there. (While a long message
 is on its way, that byte comes for every part of it. Otherwise the two would hear nothing
 from each other in a thin network, and think that the other one is gone.) The top of
 `broker_messages.go` has the format. It does not matter much if a message gets
@@ -1554,7 +1557,7 @@ numbers. So one can see how they change, draw them, and be told when one looks w
 | What it is about | Numbers (all of them begin with `acklog_`) | What is a bad sign |
 |---|---|---|
 | who leads | `leads`, `leader`, `term` | nobody leads for more than a few seconds, or the term goes up again and again |
-| the other brokers | `follower_up`, `follower_in_sync`, `follower_behind_changes`, `votes` | one of them is down, or it falls further and further behind |
+| the other brokers | `reaches`, `follower_up`, `follower_in_sync`, `follower_behind_changes`, `votes` | one of them is down or cannot be reached, or it falls further and further behind. `votes` is 0: it has a new disk, and does not have everything yet |
 | the disk | `disk_sync_seconds`, `disk_waiting_seconds`, `broken`, `journal_bytes` | `disk_waiting_seconds` grows: the disk hangs. `broken` is 1: it has failed |
 | the requests | `request_seconds` for each kind, `requests_without_leader_total`, `connections` | they take longer than usual |
 | what is stored | `topic_messages_total`, `topic_bytes`, `changes_total` | one broker has less than the others, and it stays that way |

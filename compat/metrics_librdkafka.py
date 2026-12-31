@@ -7,7 +7,8 @@ project.
     python metrics_librdkafka.py ../acklog           uses 127.0.0.1:9192 to 9194
     python metrics_librdkafka.py ../acklog 9292      other ports
 
-It starts the brokers itself (see three_brokers.py), and kills the one that leads.
+It starts the brokers itself (see three_brokers.py), kills the one that leads, and cuts
+the connection between the two others.
 """
 import json
 import logging
@@ -50,6 +51,11 @@ def wait_until(what, is_true, seconds=20):
 
 def who_leads():
     return [id for id in brokers.running if page_of(id)["acklog_leads"] == 1]
+
+
+def reached_by(id):
+    page = page_of(id)
+    return {other for other in (1, 2, 3) if page.get(("acklog_reaches", str(other))) == 1}
 
 
 if len(sys.argv) < 2:
@@ -141,11 +147,22 @@ try:
     wait_until("after the leader was killed, one of the other two leads", lambda: who_leads() == [leader])
     page = page_of(leader)
     check((page["acklog_follower_up", str(gone)], page["acklog_follower_in_sync", str(gone)]) == (0, 0), "it says that the old leader is down")
+    wait_until("the two that are left reach each other, and nobody else",
+               lambda: all(reached_by(id) == set(brokers.running) - {id} for id in brokers.running))
     check(lag_on(leader) == left, "it knows how much the consumer has left")
     check(jobs(leader)["lag"] == 1000 - 60 and jobs(leader)["deliveries"] == 0, "it knows how much the share group has left, and it has not handed out anything itself")
     brokers.start()
     wait_until("the old leader is back, and has everything",
                lambda: (p := page_of(leader)).get(("acklog_follower_in_sync", str(gone))) == 1 and p.get(("acklog_follower_behind_changes", str(gone))) == 0)
+
+    # The two that do not lead cannot reach each other. Nobody else notices that.
+    one, other = (id for id in brokers.running if id != leader)
+    wait_until("every broker reaches the two others", lambda: all(len(reached_by(id)) == 2 for id in brokers.running))
+    brokers.wires[one, other].is_cut = brokers.wires[other, one].is_cut = True
+    wait_until("when the connection between the two others is cut, their pages say so", lambda: (reached_by(one), reached_by(other)) == ({leader}, {leader}))
+    check(reached_by(leader) == {one, other} and who_leads() == [leader], "the leader goes on, and reaches both")
+    brokers.mend()
+    wait_until("when it is back, every broker reaches the two others again", lambda: all(len(reached_by(id)) == 2 for id in brokers.running))
     consumer.close()
     for line in brokers.logged()[:20]:
         check(False, f"this is in the log of a broker: {line}")

@@ -266,6 +266,9 @@ func TestMetricsOfABroker(t *testing.T) {
 	if since := first["process_start_time_seconds"] - float64(started.UnixMilli())/1000; since < 0 || since > 5 {
 		t.Errorf("the broker says that it was started %v seconds after the beginning of this test", since)
 	}
+	if strings.Contains(string(server.metrics()), "acklog_reaches") {
+		t.Error("a single broker says something about whom it reaches")
+	}
 	if first["go_goroutines"] < 2 || first["go_memstats_alloc_bytes"] < 10000 {
 		t.Errorf("there are %v goroutines and %v bytes of memory", first["go_goroutines"], first["go_memstats_alloc_bytes"])
 	}
@@ -686,6 +689,59 @@ func TestThePageOfABrokerThatWasJustStarted(t *testing.T) {
 	c.loseDisk(leader)
 	c.start(leader)
 	expectMetrics(t, "with a new disk", metricsOf(t, c.server(leader)), map[string]float64{"acklog_term": 0, "acklog_votes": 0})
+}
+
+// If the leader can reach everybody, all goes on as usual. But two others that cannot reach each
+// other would be in trouble without the leader. That has to be on their pages, and it does not
+// matter in which direction something gets lost.
+func TestTwoFollowersThatCannotReachEachOther(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	a := leader%3 + 1
+	b := a%3 + 1
+	reaches := func(id int32) string { return fmt.Sprintf(`acklog_reaches{broker="%d"}`, id) }
+	expect := func(when string, aAndB float64) {
+		t.Helper()
+		for _, want := range []struct {
+			from, to int32
+			reaches  float64
+		}{{leader, a, 1}, {leader, b, 1}, {a, leader, 1}, {b, leader, 1}, {a, b, aAndB}, {b, a, aAndB}} {
+			eventually(t, fmt.Sprintf("%s, broker %d says whether it reaches broker %d", when, want.from, want.to), func() bool {
+				return metricsOf(t, c.server(want.from))[reaches(want.to)] == want.reaches
+			})
+		}
+	}
+	expect("while all is well", 1)
+	expectMetrics(t, "about itself", metricsOf(t, c.server(a)), map[string]float64{reaches(a): missing})
+	expectMetrics(t, "without others", metricsOf(t, newTestServer(t)), map[string]float64{reaches(1): missing, reaches(2): missing})
+
+	term, _ := c.storage(leader).journal.leads()
+	block := func(from, to int32) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.blocked[route{from, to}] = true
+	}
+	block(a, b)
+	expect("while nothing gets through in one direction", 0)
+	c.heal()
+	expect("when all is well again", 1)
+	block(a, b)
+	block(b, a)
+	expect("while nothing gets through at all", 0)
+	expectMetrics(t, "while two followers cannot reach each other", metricsOf(t, c.server(leader)), map[string]float64{
+		"acklog_leads": 1,
+		"acklog_term":  float64(term), // nobody else has wanted to lead
+		fmt.Sprintf(`acklog_follower_up{broker="%d"}`, a):      1,
+		fmt.Sprintf(`acklog_follower_in_sync{broker="%d"}`, b): 1,
+	})
+	c.heal()
+	expect("in the end", 1)
+
+	// One that is stopped does not answer anybody.
+	c.stop(a)
+	for _, id := range []int32{leader, b} {
+		eventually(t, "the others notice that a broker is gone", func() bool { return metricsOf(t, c.server(id))[reaches(a)] == 0 })
+	}
 }
 
 // ---- when the disk is in trouble ----

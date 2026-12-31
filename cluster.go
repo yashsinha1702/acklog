@@ -204,7 +204,10 @@ const (
 //     another one, which may be newer.
 //
 // Something can only come back if something is sent. So every few ticks a link asks
-// the other broker whether it is still there, whatever else there is to say.
+// the other broker whether it is still there, whatever else there is to say. Otherwise
+// nobody would know when two followers cannot reach each other. All goes on as usual
+// then, until the leader dies, and nobody can take its place. So this broker finds that
+// out, and says it on the page with its numbers (metrics.go).
 //
 // A message can have two megabytes, and a thin network is busy with that for
 // seconds. The brokers at both ends would hear nothing else from each other in that
@@ -215,7 +218,8 @@ type link struct {
 	address  string
 	tickTime time.Duration
 	outbox   chan message
-	heard    atomic.Int64 // when something has last come back, in nanoseconds since 1970
+	heard    atomic.Int64 // when something has last come back, or when the connection was made, in nanoseconds since 1970
+	answered atomic.Int64 // only the first of the two
 
 	dial    func(ctx context.Context, address string) (net.Conn, error) // tests put their own in its place
 	receive func(message)                                               // tells the journal something, see hears
@@ -258,10 +262,19 @@ const (
 
 // hears is called when something has come back on the connection.
 func (l *link) hears(what ...byte) {
-	l.heard.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	l.heard.Store(now)
+	if len(what) > 0 {
+		l.answered.Store(now)
+	}
 	if slices.Contains(what, partArrived) {
 		l.receive(message{from: l.hello.to, to: l.hello.from, body: partOfMessage{}})
 	}
+}
+
+// reaches says whether the other broker has answered this one within the last second.
+func (l *link) reaches() bool {
+	return time.Since(time.Unix(0, l.answered.Load())) < electionTicks*l.tickTime
 }
 
 // run sends the messages in the outbox, one after another.
