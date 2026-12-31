@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -610,8 +609,9 @@ func (g *killGame) sameCopies(began time.Time) {
 	soon(func() bool { return !g.hasNewcomer() }, "a broker that had lost its disk did not vote again")
 }
 
-// withoutOne puts one broker out of order, right after a rest. Nothing else is wrong.
-// Every client has to go on soon with the other two, while that one is still out.
+// withoutOne puts one broker out of order, or the way between two of them, right after a
+// rest. Nothing else is wrong. Every client has to go on soon with the other two, while that
+// one is still out.
 func (g *killGame) withoutOne() {
 	g.weatherIsBad.Lock()
 	defer g.weatherIsBad.Unlock()
@@ -619,26 +619,30 @@ func (g *killGame) withoutOne() {
 	if rand.IntN(3) > 0 {
 		victim = g.theLeader()
 	}
-	happens := []string{"is killed", "is frozen", "has a disk that hangs", "is cut off"}[rand.IntN(4)]
-	what := g.who(victim) + " " + happens
+	var what string
+	var all []weather
+	dice := rand.IntN(6)
+	switch dice {
+	case 0:
+		what = g.who(victim) + " is killed"
+	case 1:
+		what = g.who(victim) + " is frozen"
+	default:
+		for !slices.Contains(outOfOrder, what) {
+			what, all, victim = g.anyWeather()
+		}
+	}
 	defer g.report.trouble(what)()
-	switch happens {
-	case "is killed":
+	switch dice {
+	case 0:
 		g.kill(victim)
 		defer g.start(victim)
-	case "is frozen":
-		g.brokers[victim].Process.Signal(syscall.SIGSTOP)
-		defer g.brokers[victim].Process.Signal(syscall.SIGCONT)
-	case "has a disk that hangs":
-		all := g.fineWeather()
-		all[victim].DiskHangs = true
+	case 1:
+		g.freeze(victim)
+		defer g.thaw(victim)
+	default:
 		g.setWeather(all)
 		defer g.setWeather(g.fineWeather())
-	case "is cut off":
-		g.setWeather(g.cutOff(victim))
-		defer g.setWeather(g.fineWeather())
-	}
-	if happens == "has a disk that hangs" || happens == "is cut off" {
 		defer g.askPatiently(victim, what)()
 	}
 	g.everyClientGoesOn("without one", what)

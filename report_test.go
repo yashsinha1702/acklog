@@ -43,14 +43,14 @@ var promises = []promise{
 	{name: "one owner", text: "In a consumer group, a partition belongs to one member at a time. A member has it until it gives it back, or hears that something has changed, or cannot reach the group for as long as its session timeout. After that it cannot note any more how far the group has got. And whenever the partitions are shared out, that has a higher number than before."},
 	{name: "stays up", while: slices.Concat(harms, badWeather), text: "A broker does not stop by itself. After a crash or a power cut it starts again, with what its disk has."},
 	{name: "goes on", while: []string{nothing}, text: "When nothing is wrong any more, every client can go on within 5 seconds."},
-	{name: "without one", while: outOfOrder, text: "Two of three brokers are enough. When one of them is killed, stands still, is cut off, or its disk hangs, every client can go on within 5 seconds, while that one is still out of order."},
-	{name: "hangs up", while: outOfOrder[4:], text: "A broker that is cut off, or whose disk hangs, does not keep anybody waiting. Whoever asks it for something gets an answer within 5 seconds, or it hangs up, so that they look for another broker."},
+	{name: "without one", while: outOfOrder, text: "Two of three brokers are enough. When one of them is killed, stands still, is cut off, or its disk hangs, every client can go on within 5 seconds, while that one is still out of order. The same goes for two brokers that cannot reach each other."},
+	{name: "hangs up", while: outOfOrder[4:], text: "A broker that cannot reach another one, or whose disk hangs, does not keep anybody waiting. Whoever asks it for something gets an answer within 5 seconds, or it hangs up, so that they look for another broker."},
 	{name: "same copies", while: []string{nothing}, text: "When nothing is wrong any more, every broker has all messages within 10 seconds, and they are the same everywhere. That goes for one that was away or has lost its disk, too. And it votes again then."},
 }
 
-// Some promises are about what happens when one broker is out of order, and nothing else is
-// wrong. These are the ways in which it can be. In the last four its program runs, so it can
-// still say something to its clients.
+// Some promises are about what happens when one broker is out of order, or the way between two
+// of them, and nothing else is wrong. In the last six of these cases its program runs, so it
+// can still say something to its clients.
 var outOfOrder = []string{
 	"the leader is killed",
 	"another broker is killed",
@@ -60,6 +60,8 @@ var outOfOrder = []string{
 	"another broker has a disk that hangs",
 	"the leader is cut off",
 	"another broker is cut off",
+	"two brokers cannot reach each other",
+	"one broker does not hear another one",
 }
 
 // nothing is the name of the row for when nothing was wrong.

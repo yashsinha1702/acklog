@@ -257,7 +257,8 @@ func (conn *roughConn) SetDeadline(t time.Time) error    { return conn.Conn.SetR
 // each of them was checked, and what was wrong at that moment.
 //
 // Some promises can only be checked in peace. So now and then nothing is wrong for a
-// moment. And right after that, only one thing is.
+// moment. And right after that, only one thing is. That comes after 20 seconds at the
+// latest. So if a client gets nothing done for 30 seconds, it is not only bad luck.
 func TestBrokersThatAreKilled(t *testing.T) {
 	r := newReport(t)
 	defer r.write()
@@ -303,12 +304,15 @@ func playKillGame(t *testing.T, r *report, howLong time.Duration) {
 	})
 	defer everybodyStops() // if the test gives up before it has got to the end
 
+	nextRest := func() time.Time { return time.Now().Add(5*time.Second + rand.N(15*time.Second)) }
+	rest := nextRest()
 	for end := time.Now().Add(howLong); time.Now().Before(end) && !t.Failed(); {
 		g.wait()
 		g.doHarm()
-		if rand.IntN(20) == 0 {
+		if time.Now().After(rest) {
 			g.rest()
 			g.withoutOne()
+			rest = nextRest()
 		}
 	}
 	if !t.Failed() {
@@ -435,6 +439,15 @@ func (g *killGame) kill(i int) {
 	g.stdins[i] = nil
 }
 
+// freeze lets a broker stand still, and thaw lets it go on.
+func (g *killGame) freeze(i int) {
+	g.brokers[i].Process.Signal(syscall.SIGSTOP)
+}
+
+func (g *killGame) thaw(i int) {
+	g.brokers[i].Process.Signal(syscall.SIGCONT)
+}
+
 // staysUp checks that a broker has not given up since it was started. If it has, its log
 // says why.
 func (g *killGame) staysUp(i int) {
@@ -478,7 +491,7 @@ func (g *killGame) changeWeather(stop chan struct{}) {
 		case <-time.After(rand.N(600 * time.Millisecond)):
 		}
 		g.weatherIsBad.Lock()
-		what, all := g.anyWeather()
+		what, all, _ := g.anyWeather()
 		over := g.report.trouble(what)
 		g.setWeather(all)
 		time.Sleep(rand.N(900 * time.Millisecond))
@@ -509,15 +522,16 @@ func (g *killGame) cutOff(victim int) []weather {
 	return all
 }
 
-// anyWeather returns some kind of bad weather, and what that is for every broker.
-func (g *killGame) anyWeather() (what string, all []weather) {
+// anyWeather returns some kind of bad weather, what that is for every broker, and one of
+// those that it is bad for.
+func (g *killGame) anyWeather() (what string, all []weather, victim int) {
 	defer func(late bool) {
 		for i := range all {
 			all[i].Late = late
 		}
 	}(rand.IntN(2) == 0)
 	all = g.fineWeather()
-	victim := rand.IntN(len(all))
+	victim = rand.IntN(len(all))
 	if rand.IntN(3) > 0 {
 		victim = g.theLeader()
 	}
@@ -525,30 +539,33 @@ func (g *killGame) anyWeather() (what string, all []weather) {
 
 	switch dice := rand.IntN(16); {
 	case dice < 3:
+		if i := g.getsCopy(); i != -1 {
+			victim = i // a copy has a way of its own to the disk
+		}
 		all[victim].DiskHangs = true
-		return g.who(victim) + " has a disk that hangs", all
+		return g.who(victim) + " has a disk that hangs", all, victim
 	case dice < 4:
 		for i := range all {
 			all[i].DiskHangs = true
 		}
-		return "the disks of all brokers hang", all
+		return "the disks of all brokers hang", all, victim
 	case dice < 8:
 		for i := range all {
 			all[i].SlowSyncs = rand.N(150 * time.Millisecond)
 		}
-		return "all disks are slow", all
+		return "all disks are slow", all, victim
 	case dice < 10:
-		return g.who(victim) + " is cut off", g.cutOff(victim)
+		return g.who(victim) + " is cut off", g.cutOff(victim), victim
 	case dice < 12:
 		noWay(all, victim, other)
 		noWay(all, other, victim)
-		return "two brokers cannot reach each other", all
+		return "two brokers cannot reach each other", all, victim
 	case dice < 14:
 		if rand.IntN(2) == 0 {
 			victim, other = other, victim
 		}
 		noWay(all, victim, other)
-		return "one broker does not hear another one", all
+		return "one broker does not hear another one", all, victim
 	default:
 		for from := range all {
 			for to := range all {
@@ -557,7 +574,7 @@ func (g *killGame) anyWeather() (what string, all []weather) {
 				}
 			}
 		}
-		return "many connections are broken", all
+		return "many connections are broken", all, victim
 	}
 }
 
@@ -584,8 +601,11 @@ func (g *killGame) wait() {
 // getsCopy returns a broker that is getting a copy right now, counted from 0, or
 // -1 if there is none.
 func (g *killGame) getsCopy() int {
-	for i, broker := range g.brokers {
-		if broker == nil {
+	for i := range g.addresses {
+		g.mu.Lock()
+		isRunning := g.stdins[i] != nil
+		g.mu.Unlock()
+		if !isRunning {
 			continue
 		}
 		// This is done very often, and the last few lines are enough for it.
@@ -654,9 +674,9 @@ func (g *killGame) doHarm() {
 
 	case dice < 7:
 		defer g.report.trouble(g.who(victim) + " is frozen")()
-		g.brokers[victim].Process.Signal(syscall.SIGSTOP)
+		g.freeze(victim)
 		time.Sleep(rand.N(2 * time.Second))
-		g.brokers[victim].Process.Signal(syscall.SIGCONT)
+		g.thaw(victim)
 
 	case dice < 9:
 		defer g.report.trouble(g.who(victim) + " loses its power")()
@@ -687,15 +707,15 @@ func (g *killGame) doHarm() {
 		defer g.report.trouble("a broker loses its disk, and the leader is killed")()
 		leader := g.theLeader()
 		other = g.anybodyBut(leader)
-		third := g.brokers[3-leader-other].Process // they are 0, 1 and 2
-		third.Signal(syscall.SIGSTOP)
+		third := 3 - leader - other // they are 0, 1 and 2
+		g.freeze(third)
 		time.Sleep(rand.N(50 * time.Millisecond))
 		g.kill(other)
 		g.loseDisk(other)
 		g.start(other)
 		time.Sleep(rand.N(200 * time.Millisecond)) // maybe the leader sends it something by then
 		g.kill(leader)
-		third.Signal(syscall.SIGCONT)
+		g.thaw(third)
 		time.Sleep(rand.N(time.Second)) // an election takes less than half of that here
 		g.start(leader)
 
