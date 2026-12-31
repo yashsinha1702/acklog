@@ -573,7 +573,8 @@ func (c *client) topicIsGone() error {
 // ---- moments without surprises ----
 
 // rest gives everybody a moment in which nothing is wrong. Then every client has to go
-// on soon, and all brokers have to have everything soon.
+// on soon, all brokers have to have everything soon, and all pages have to say that all is
+// well.
 func (g *killGame) rest() {
 	g.weatherIsBad.Lock() // so it stays fine until the rest is over
 	defer g.weatherIsBad.Unlock()
@@ -583,6 +584,7 @@ func (g *killGame) rest() {
 	}
 	g.everyClientGoesOn("goes on", nothing)
 	g.sameCopies(began)
+	g.pagesAreRight("all is well", nothing, began, 10*time.Second)
 }
 
 // sameCopies checks that all brokers have everything soon after nothing was wrong any
@@ -611,7 +613,7 @@ func (g *killGame) sameCopies(began time.Time) {
 
 // withoutOne puts one broker out of order, or the way between two of them, right after a
 // rest. Nothing else is wrong. Every client has to go on soon with the other two, while that
-// one is still out.
+// one is still out. And the pages have to say what is wrong, and nothing else.
 func (g *killGame) withoutOne() {
 	g.weatherIsBad.Lock()
 	defer g.weatherIsBad.Unlock()
@@ -632,7 +634,8 @@ func (g *killGame) withoutOne() {
 			what, all, victim = g.anyWeather()
 		}
 	}
-	defer g.report.trouble(what)()
+	defer g.trouble(what)()
+	began := time.Now()
 	switch dice {
 	case 0:
 		g.kill(victim)
@@ -641,11 +644,12 @@ func (g *killGame) withoutOne() {
 		g.freeze(victim)
 		defer g.thaw(victim)
 	default:
-		g.setWeather(all)
-		defer g.setWeather(g.fineWeather())
+		g.setWeather(what, all)
+		defer g.setWeather(nothing, g.fineWeather())
 		defer g.askPatiently(victim, what)()
 	}
 	g.everyClientGoesOn("without one", what)
+	g.pagesAreRight("it shows", what, began, 5*time.Second)
 }
 
 // askPatiently asks a broker that is out of order for all kinds of things, and waits. Most

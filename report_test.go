@@ -23,7 +23,7 @@ import (
 var reportFile = flag.String("report", "", "the file that TestBrokersThatAreKilled writes its report to")
 
 // promise is something that one can rely on, whatever happens to the brokers. Most of them are
-// for clients, and the last two are for somebody who has to look after the brokers.
+// for clients, and the last four are for somebody who has to look after the brokers.
 type promise struct {
 	name  string // for the tables
 	text  string
@@ -48,6 +48,8 @@ var promises = []promise{
 	{name: "hangs up", while: outOfOrder[4:], text: "A broker that cannot reach another one, or whose disk hangs, does not keep anybody waiting. Whoever asks it for something gets an answer within 5 seconds, or it hangs up, so that they look for another broker."},
 	{name: "same copies", while: []string{nothing}, text: "When nothing is wrong any more, every broker has all messages within 10 seconds, and they are the same everywhere. That goes for one that was away or has lost its disk, too. And it votes again then."},
 	{name: "the page", text: "A broker shows a page with numbers that say how it is doing. As long as its program runs, the page comes within a second, whatever is wrong with the broker."},
+	{name: "it shows", while: slices.Concat(harms, badWeather), text: "What is wrong with a broker for longer than a second can be seen on the pages. If only one thing is wrong, nothing else looks wrong there."},
+	{name: "all is well", while: []string{nothing}, text: "When nothing is wrong any more, nothing looks wrong on the pages after 10 seconds."},
 	{name: "true numbers", text: "The numbers on the pages fit together, and in the end they are what the clients know."},
 }
 

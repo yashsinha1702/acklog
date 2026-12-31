@@ -25,7 +25,7 @@ type wrongLine struct{ file, right, wrong string }
 var anything = []string{
 	"stored", "once", "same for all", "topics", "producer IDs", "up to date", "one at a time",
 	"done is done", "nobody forgotten", "too late", "one owner", "stays up", "same copies",
-	"true numbers",
+	"it shows", "all is well", "true numbers",
 }
 
 var mistakes = []mistake{
@@ -71,15 +71,15 @@ var mistakes = []mistake{
 	{
 		what:   "a broker with a new disk never votes again",
 		harm:   "It has everything, but it cannot stand in for another one any more.",
-		breaks: []string{"same copies", "without one", "goes on"},
+		breaks: []string{"same copies", "without one", "goes on", "it shows", "all is well"},
 		lines: []wrongLine{{"raft.go",
 			`if r.newcomer && request.newcomer == disk && min(r.committed, r.savedEntries) >= request.enough {`,
 			`if false && r.newcomer && request.newcomer == disk && min(r.committed, r.savedEntries) >= request.enough {`}},
 	},
 	{
 		what:   "a leader that nobody follows any more goes on",
-		harm:   "Its clients wait for answers that never come, and do not look for the next leader.",
-		breaks: []string{"hangs up", "without one"},
+		harm:   "Its clients wait for answers that never come, and do not look for the next leader. And its page says that it leads.",
+		breaks: []string{"hangs up", "without one", "it shows"},
 		lines:  []wrongLine{{"raft.go", `if inTouch < r.most() {`, `if false && inTouch < r.most() {`}},
 	},
 	{
@@ -92,7 +92,7 @@ var mistakes = []mistake{
 		// At first I had only thought of the first sentence.
 		what:   "a leader needs all brokers, and not only most of them",
 		harm:   "When one of them is gone, nobody can store anything. When one has lost its disk, it stays like that, because this one does not vote before it has got everything from a leader.",
-		breaks: []string{"without one", "goes on", "same copies"},
+		breaks: []string{"without one", "goes on", "same copies", "it shows", "all is well"},
 		lines:  []wrongLine{{"raft.go", `return brokers/2 + 1`, `return brokers`}},
 	},
 	{
@@ -136,8 +136,8 @@ var mistakes = []mistake{
 	},
 	{
 		what:   "nobody notices a disk that hangs",
-		harm:   "The other brokers choose a new leader. But the clients of the old one keep waiting for it.",
-		breaks: []string{"hangs up", "without one"},
+		harm:   "The other brokers choose a new leader. But the clients of the old one keep waiting for it, and its page says that it leads.",
+		breaks: []string{"hangs up", "without one", "it shows"},
 		lines:  []wrongLine{{"hanging_disk.go", `if ticks == electionTicks {`, `if ticks == -1 {`}},
 	},
 	{
@@ -149,7 +149,7 @@ var mistakes = []mistake{
 	{
 		what:   "a broker that is too far behind gets no copy",
 		harm:   "What it needs next has been thrown away everywhere. So it never gets on, and it is as good as gone.",
-		breaks: []string{"same copies", "without one", "goes on"},
+		breaks: []string{"same copies", "without one", "goes on", "it shows", "all is well"},
 		lines:  []wrongLine{{"copy.go", `if !needsCopy {`, `if true || !needsCopy {`}},
 	},
 
@@ -447,7 +447,7 @@ var mistakes = []mistake{
 	{
 		what:   "the page waits until the journal has done its work",
 		harm:   "If the disk hangs, the page does not come. That is when somebody needs it.",
-		breaks: []string{"the page"},
+		breaks: []string{"the page", "it shows"},
 		lines: []wrongLine{{"metrics.go",
 			`state := s.storage.journal.state()`,
 			`s.storage.journal.atWork.Lock(); state := s.storage.journal.state(); s.storage.journal.atWork.Unlock()`}},
@@ -455,11 +455,69 @@ var mistakes = []mistake{
 	{
 		what:   "a broker whose disk hangs ends its page, too",
 		harm:   "It hangs up on everybody, also on those who want to know what is wrong.",
-		breaks: []string{"the page"},
+		breaks: []string{"the page", "it shows", "all is well"},
 		lines:  []wrongLine{{"hanging_disk.go", `s.hangUp()`, `s.hangUp(); s.metricsServer.Close()`}},
 	},
 	{
-		// The broker had this one for some days.
+		what:   "the page does not say that the disk hangs",
+		harm:   "There is a number for that, and it is always 0.",
+		breaks: []string{"it shows"},
+		lines:  []wrongLine{{"journal.go", `busyFor = max(busyFor, time.Since(since))`, `busyFor = 0`}},
+	},
+	{
+		// The broker had this one for a day, and the test has found it.
+		what:   "the page does not say that the disk hangs if only a copy waits for it",
+		harm:   "The broker still answers the others, but it never catches up. And nobody can see why.",
+		breaks: []string{"it shows"},
+		lines:  []wrongLine{{"journal.go", `range []time.Time{j.busySince, j.copySince} {`, `range []time.Time{j.busySince} {`}},
+	},
+	{
+		what:   "the page does not say that the disk is slow",
+		harm:   "The clock is only started when the disk has answered.",
+		breaks: []string{"it shows"},
+		lines:  []wrongLine{{"journal_files.go", `f.syncTimes.note(time.Since(began))`, `began = time.Now(); f.syncTimes.note(time.Since(began))`}},
+	},
+	{
+		what:   "the page does not say that a broker may not vote",
+		harm:   "All looks well. So somebody stops another broker, and then nobody can store anything any more.",
+		breaks: []string{"it shows"},
+		lines:  []wrongLine{{"journal.go", `!j.newcomer,`, `true,`}},
+	},
+	{
+		// The broker had this one, too.
+		what:   "the page is wrong until the journal has done something",
+		harm:   "A broker that was just started with a new disk says that it may vote. If the disk hangs, it says so for a while.",
+		breaks: []string{"it shows"},
+		lines:  []wrongLine{{"journal.go", "j.setLeader(nobody, j.raft.term)\n\tj.noteProgress()", "j.setLeader(nobody, j.raft.term)"}},
+	},
+	{
+		what:   "the leader says that a broker is up when it has heard from it once",
+		harm:   "That can be long ago, and the broker is gone.",
+		breaks: []string{"it shows"},
+		lines:  []wrongLine{{"journal.go", `isUp:        p.isUp(),`, `isUp:        p.heard,`}},
+	},
+	{
+		what:   "a broker that was too far behind is behind for ever",
+		harm:   "It has got everything, and the leader's page does not say so. When an alarm rings for nothing, nobody believes it the next time.",
+		breaks: []string{"all is well", "it shows"},
+		lines: []wrongLine{{"journal.go",
+			`lost := j.raft.role == leading && p.lost`,
+			`lost := j.raft.role == leading && (p.lost || j.knownLost[p.id])`}},
+	},
+	{
+		what:   "a broker says that it reaches another one when it has once done so",
+		harm:   "Two followers cannot reach each other, and nobody knows until the leader is gone, too.",
+		breaks: []string{"it shows"},
+		lines:  []wrongLine{{"cluster.go", `time.Since(time.Unix(0, l.answered.Load())) < electionTicks*l.tickTime`, `l.answered.Load() != 0`}},
+	},
+	{
+		what:   "a broker does not ask the others whether they are there",
+		harm:   "Two followers have nothing to say to each other. So it looks as if they could not reach each other.",
+		breaks: []string{"all is well", "it shows"},
+		lines:  []wrongLine{{"cluster.go", `l.deliver(ctx, message{from: l.hello.from, to: l.hello.to, body: areYouThere{}})`, ``}},
+	},
+	{
+		// And this one, for some days.
 		what:   "a broker whose disk hangs believes an old leader",
 		harm:   "Its page says that this one leads in the new term. That only happens if the old leader has stood still for a while, and wakes up at the wrong moment.",
 		breaks: []string{"true numbers"},

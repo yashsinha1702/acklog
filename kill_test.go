@@ -108,7 +108,7 @@ func beABroker(settings string) {
 		return file.WriteAt(p, at)
 	}
 
-	all, err := newCluster(s.ID, s.Addresses, 2*testTick)
+	all, err := newCluster(s.ID, s.Addresses, killTick)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -260,8 +260,8 @@ func (conn *roughConn) SetDeadline(t time.Time) error    { return conn.Conn.SetR
 // The list is in report_test.go. In the end the test writes a report that says how often
 // each of them was checked, and what was wrong at that moment.
 //
-// Somebody also has to look after the brokers. That one reads the pages with their numbers
-// (kill_pages_test.go).
+// Somebody also has to look after the brokers. That one only sees the pages with their
+// numbers, and whatever is wrong has to show up there (kill_pages_test.go).
 //
 // Some promises can only be checked in peace. So now and then nothing is wrong for a
 // moment. And right after that, only one thing is. That comes after 20 seconds at the
@@ -366,6 +366,7 @@ type killGame struct {
 
 	// What is wrong with the brokers, and what their pages say, see kill_pages_test.go.
 	faults faults
+	harm   *accident // what is done to the brokers now, or was done last
 	pages  pages
 
 	weatherIsBad sync.Mutex  // locked while it is
@@ -446,7 +447,7 @@ func (g *killGame) kill(i int) {
 	if g.brokers[i] == nil {
 		return
 	}
-	g.faults.begins(&g.faults.out[i])
+	g.faults.begins(&g.faults.out[i], g.harm)
 	g.brokers[i].Process.Kill()
 	g.brokers[i].Wait()
 	g.brokers[i] = nil
@@ -460,7 +461,7 @@ func (g *killGame) kill(i int) {
 
 // freeze lets a broker stand still, and thaw lets it go on.
 func (g *killGame) freeze(i int) {
-	g.faults.begins(&g.faults.out[i])
+	g.faults.begins(&g.faults.out[i], g.harm)
 	g.brokers[i].Process.Signal(syscall.SIGSTOP)
 }
 
@@ -489,10 +490,11 @@ func (g *killGame) staysUp(i int) bool {
 
 // ---- the weather ----
 
-// setWeather changes the weather for all brokers.
-func (g *killGame) setWeather(all []weather) {
+// setWeather changes the weather for all brokers. what is the name of the new one.
+func (g *killGame) setWeather(what string, all []weather) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.faults.weather(&accident{what}, all)
 	g.weather = all
 	for i := range all {
 		g.tellWeather(i)
@@ -518,9 +520,9 @@ func (g *killGame) changeWeather(stop chan struct{}) {
 		g.weatherIsBad.Lock()
 		what, all, _ := g.anyWeather()
 		over := g.report.trouble(what)
-		g.setWeather(all)
-		time.Sleep(rand.N(900 * time.Millisecond))
-		g.setWeather(g.fineWeather())
+		g.setWeather(what, all)
+		time.Sleep(aWhile(900 * time.Millisecond))
+		g.setWeather(nothing, g.fineWeather())
 		over()
 		g.weatherIsBad.Unlock()
 	}
@@ -668,9 +670,15 @@ func lastLine(lines []byte, what string) int {
 	return bytes.LastIndex(lines, []byte(what))
 }
 
+// trouble notes what is done to the brokers now, until the function is called that it returns.
+func (g *killGame) trouble(what string) (over func()) {
+	g.harm = &accident{what}
+	return g.report.trouble(what)
+}
+
 // doHarm lets one bad thing happen, and what puts it right again.
 func (g *killGame) doHarm() {
-	pause := func() { time.Sleep(rand.N(600 * time.Millisecond)) }
+	pause := func() { time.Sleep(aWhile(600 * time.Millisecond)) }
 	victim := rand.IntN(len(g.brokers))
 	if rand.IntN(2) == 0 {
 		victim = g.theLeader()
@@ -682,13 +690,13 @@ func (g *killGame) doHarm() {
 
 	switch dice := rand.IntN(15); {
 	case dice < 3:
-		defer g.report.trouble(g.who(victim) + " is killed")()
+		defer g.trouble(g.who(victim) + " is killed")()
 		g.kill(victim)
 		pause()
 		g.start(victim)
 
 	case dice < 4:
-		defer g.report.trouble("two brokers are killed, one after the other")()
+		defer g.trouble("two brokers are killed, one after the other")()
 		g.kill(victim)
 		pause()
 		g.kill(other)
@@ -698,13 +706,13 @@ func (g *killGame) doHarm() {
 		g.start(other)
 
 	case dice < 7:
-		defer g.report.trouble(g.who(victim) + " is frozen")()
+		defer g.trouble(g.who(victim) + " is frozen")()
 		g.freeze(victim)
 		time.Sleep(rand.N(2 * time.Second))
 		g.thaw(victim)
 
 	case dice < 9:
-		defer g.report.trouble(g.who(victim) + " loses its power")()
+		defer g.trouble(g.who(victim) + " loses its power")()
 		g.kill(victim)
 		g.damage(victim)
 		pause()
@@ -716,7 +724,7 @@ func (g *killGame) doHarm() {
 		if g.hasNewcomer() {
 			return
 		}
-		defer g.report.trouble(g.who(victim) + " loses its disk")()
+		defer g.trouble(g.who(victim) + " loses its disk")()
 		g.kill(victim)
 		g.loseDisk(victim)
 		pause()
@@ -729,7 +737,7 @@ func (g *killGame) doHarm() {
 		if g.hasNewcomer() {
 			return
 		}
-		defer g.report.trouble("a broker loses its disk, and the leader is killed")()
+		defer g.trouble("a broker loses its disk, and the leader is killed")()
 		leader := g.theLeader()
 		other = g.anybodyBut(leader)
 		third := 3 - leader - other // they are 0, 1 and 2
@@ -741,20 +749,23 @@ func (g *killGame) doHarm() {
 		time.Sleep(rand.N(200 * time.Millisecond)) // maybe the leader sends it something by then
 		g.kill(leader)
 		g.thaw(third)
-		time.Sleep(rand.N(time.Second)) // an election takes less than half of that here
+		time.Sleep(aWhile(time.Second)) // an election takes less than half of that here
 		g.start(leader)
 
 	default:
 		// If a broker said that it has something before its disk had it, this is when that
 		// would come out, most of all when the disks are slow.
-		defer g.report.trouble("all brokers lose their power")()
+		defer g.trouble("all brokers lose their power")()
 		for i := range g.brokers {
-			g.faults.begins(&g.faults.out[i])
+			g.faults.begins(&g.faults.out[i], g.harm)
 			g.brokers[i].Process.Kill() // first all of them, and only then wait
 		}
 		for i := range g.brokers {
 			g.kill(i)
 			g.damage(i)
+		}
+		if rand.IntN(4) == 0 {
+			pause()
 		}
 		for i := range g.brokers {
 			g.start(i)
@@ -762,7 +773,7 @@ func (g *killGame) doHarm() {
 	}
 }
 
-// loseDisk takes away everything that a broker has.
+// loseDisk takes away everything that a broker has. The broker must not run.
 //
 // The broker says so in its log as soon as it is started again. But if its new disk
 // hangs just then, that takes a while, and nobody may take away a second disk until
@@ -781,6 +792,8 @@ func (g *killGame) loseDisk(i int) {
 	if err != nil {
 		g.t.Fatal(err)
 	}
+	g.faults.ends(&g.faults.newDisk[i]) // the last time, if nobody has noted that yet
+	g.faults.begins(&g.faults.newDisk[i], g.harm)
 }
 
 // damage does to the files of a broker what a power cut can do: whatever the
