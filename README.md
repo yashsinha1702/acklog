@@ -76,11 +76,13 @@ number its batches, so that a batch it has to send twice is stored once.
   every group still has to do.
 - The test that breaks something all the time looks at these pages, too. Whatever it does to
   the brokers has to show up there. And when all is well, nothing may look wrong.
+- A program sends messages at a fixed speed, and measures from outside how long clients really
+  wait, also when a broker breaks down.
 
 "How several brokers agree" explains how it works, what happens when something
-breaks, and how all that is tested. "How fast it is" has the numbers, "How a broker
-shows how it is doing" is about the page, "Run it" shows how to start three brokers,
-and the plan at the end has the next steps.
+breaks, and how all that is tested. "How fast it is" and "How long clients really wait"
+have the numbers, "How a broker shows how it is doing" is about the page, "Run it" shows
+how to start three brokers, and the plan at the end has the next steps.
 
 It answers seventeen requests:
 
@@ -1548,6 +1550,179 @@ the consumer asked for.
 What these numbers leave out: a client or a broker on another machine, several
 share consumers at once with a real client, and a comparison with Kafka itself.
 
+## How long clients really wait
+
+The benchmarks above are loops: send something, wait for the answer, send the next thing.
+They show how much a broker can do. But they are no good for finding out how long people
+have to wait. When the broker stands still for a second, the loop stands still, too, and
+writes down one request that took a second. In real life nobody stops because a broker does.
+At 1,000 messages a second there are a thousand that have to wait, and the loop has never
+sent 999 of them. The worse a broker is, the less a loop notices.
+
+So there is a program that sends at a fixed speed. It is in the folder `load/`, and it knows no
+more about the brokers than any client does:
+
+```
+go run ./load                            # 1,000 messages a second for 30 seconds, to 127.0.0.1:9092
+go run ./load -rate 50000 -time 1m       # more of them, and for longer
+go run ./load -workers 10                # a share group with 10 workers takes the messages
+go run ./load -brokers localhost:9092,localhost:9093,localhost:9094
+```
+
+It is known before the run when each message is due. Its clock begins to run then, even if it
+cannot be sent yet, because its client is still waiting for an answer:
+
+```
+the broker         works |      stands still      | works
+a loop sends     x  x  x  x----------------------->x  x  x       one had to wait
+load sends       x  x  x  x----------------------->x  x  x
+                             x-------------------->
+                                x----------------->              everyone who came
+                                   x-------------->              had to wait
+                                      x----------->
+```
+
+(Gil Tene has given the mistake of the loop a name, coordinated omission. His
+[wrk2](https://github.com/giltene/wrk2) does for web servers what this program does here.)
+
+There is a line for every second, and in the end a table for all messages together. Here I have
+killed the leader of three brokers in the fourth second:
+
+```
+1,000 messages a second for 10s, with 100 bytes each
+from 10 clients to 1 partition of the topic load-20261231-233818.124, and from there to 1 consumer
+
+         until messages were stored                 until a consumer had them
+   time  messages      half       99%   longest    messages      half       99%   longest
+     1s     1,057   1.01 ms   3.67 ms   5.97 ms       1,057   1.04 ms   3.71 ms   6.31 ms
+     2s     1,001   0.91 ms   3.01 ms   4.66 ms       1,000   0.92 ms   2.98 ms   4.72 ms
+     3s       998   0.86 ms   24.8 ms   32.4 ms         999   0.88 ms   24.6 ms   32.4 ms
+     4s       750   0.83 ms   2.54 ms   6.27 ms         750   0.84 ms   2.57 ms   6.34 ms  EOF
+     5s     1,248    477 ms    1.09 s    1.09 s       1,248    477 ms    1.09 s    1.09 s
+     6s       998   0.89 ms   2.95 ms   4.26 ms         997   0.92 ms   2.92 ms   4.27 ms
+     7s     1,003   0.82 ms   2.67 ms   5.41 ms       1,004   0.83 ms   2.70 ms   5.42 ms
+     8s     1,001   0.80 ms   2.89 ms   7.30 ms       1,002   0.82 ms   2.81 ms   7.04 ms
+     9s     1,002   0.87 ms   3.13 ms   6.09 ms       1,000   0.89 ms   3.20 ms   6.20 ms
+    10s       942   0.81 ms   2.70 ms   4.99 ms         943   0.81 ms   2.73 ms   5.24 ms
+
+all 10,000 messages                   half       90%       99%     99.9%   longest
+until they were stored             0.94 ms   98.0 ms    1.01 s    1.09 s    1.09 s
+until a consumer had them          0.95 ms   99.0 ms    1.01 s    1.09 s    1.09 s
+the requests alone                 0.93 ms   7.75 ms   9.84 ms   32.5 ms    1.09 s
+
+Every message was stored, and a consumer got it once.
+This program woke up too late itself, by 0.34 ms half of the times, and by 4.42 ms at most. That is not counted.
+```
+
+Half of the messages were done within the time under "half", and 99 of 100 within the one
+under "99%". At the end of a line is what went wrong, if something did. "EOF" means that a
+broker has hung up. (In the third second it was the disk. Now and then it takes a nap of 30
+ms, and on this machine all three brokers share it. Their pages say that, too.)
+
+The last row of the table is what a loop would say. There the clock begins to run only when
+a message is sent. It says that 99 of 100 messages were stored within 10 ms. In truth one in
+a hundred had to wait for 1.0 seconds or longer, and one in ten for 98 ms or longer.
+
+**When all is well.** This is how long it took until a message was stored. Every number is the
+middle of five runs of 20 seconds, on the small machine from above. The brokers, the clients and
+the disk are all on it.
+
+| | half | 99% | 99.9% | the longest |
+|---|---|---|---|---|
+| one broker, 1,000 messages a second | 0.55 ms | 2.17 ms | 4.06 ms | 5.81 ms |
+| one broker, 10,000 messages a second | 0.67 ms | 3.98 ms | 6.81 ms | 11.1 ms |
+| one broker, 50,000 messages a second | 1.37 ms | 6.95 ms | 55.6 ms | 77.7 ms |
+| one broker, 100,000 messages a second | 1.62 ms | 27.4 ms | 61.4 ms | 77.9 ms |
+| three brokers, 1,000 messages a second | 0.89 ms | 3.75 ms | 8.65 ms | 20.3 ms |
+| three brokers, 10,000 messages a second | 2.40 ms | 7.16 ms | 14.1 ms | 21.3 ms |
+| three brokers, 50,000 messages a second | 3.16 ms | 25.3 ms | 140 ms | 162 ms |
+| three brokers, 100,000 messages a second | 3.90 ms | 117 ms | 189 ms | 217 ms |
+
+A consumer that is waiting for messages has them at the same time as the sender has its answer.
+A worker of a share group has to wait longer. The brokers first write down who has a message, and
+only then hand it out (see "After a restart"). With 10 workers it took this long until one of
+them had it:
+
+| | half | 99% | 99.9% | the longest |
+|---|---|---|---|---|
+| one broker, 1,000 messages a second | 0.93 ms | 3.67 ms | 6.29 ms | 9.94 ms |
+| one broker, 10,000 messages a second | 1.40 ms | 5.92 ms | 16.7 ms | 35.8 ms |
+| one broker, 50,000 messages a second | 2.35 ms | 11.4 ms | 59.6 ms | 72.2 ms |
+| three brokers, 1,000 messages a second | 1.92 ms | 6.04 ms | 10.1 ms | 17.5 ms |
+| three brokers, 10,000 messages a second | 4.35 ms | 10.9 ms | 17.9 ms | 24.8 ms |
+| three brokers, 50,000 messages a second | 5.58 ms | 38.8 ms | 185 ms | 206 ms |
+
+**When something breaks.** Three brokers get 1,000 messages a second for 20 seconds. After 5
+seconds something happens to them, and 8 seconds later it is over. Each of these ten times:
+
+| What happens | the longest wait | 99% | 99% of the requests alone |
+|---|---|---|---|
+| nothing | 9 to 37 ms | 3.50 ms | 3.31 ms |
+| the leader is killed | 1.1 to 2.6 s | 1.15 s | 9.55 ms |
+| the leader is cut off from the other two | 1.0 to 1.8 s | 1.11 s | 11.9 ms |
+| the leader does not hear the others, but they hear it | 1.8 to 2.9 s | 1.91 s | 12.7 ms |
+| the disk of the leader hangs | 1.1 to 1.7 s | 1.25 s | 11.2 ms |
+| the leader stands still, for 8 seconds | 8.0 to 8.1 s | 7.89 s | 24.7 ms |
+| the same, but clients wait only 2 seconds for an answer (`-timeout 2s`) | 2.0 s | 1.84 s | 10.9 ms |
+| a broker that does not lead is killed | 7 to 37 ms | 3.57 ms | 3.57 ms |
+| the disk of such a broker hangs | 8 to 36 ms | 3.92 ms | 3.58 ms |
+| the disk of such a broker is gone, and it gets a copy of everything | 8 to 36 ms | 3.42 ms | 3.41 ms |
+
+None of these 2,000,000 messages got lost, and none was stored twice. In ten more runs a
+share group with 10 workers took the messages while the leader was killed. There the longest
+wait until a worker had a message was 1.0 to 1.8 s. In 5 of the ten runs a few messages came
+twice (3 at most). Their workers were done with them, but could not say so any more.
+
+The worst thing that can happen is a leader that stands still, for example because its
+computer does something else. The other two have a new leader after a second or two. But the
+clients do not hear of that. They are waiting for an answer from the old one, and nobody
+tells them that it will not come. So it depends on how patient they are. Kafka's own client
+waits for 30 seconds (`request.timeout.ms`), and librdkafka for a whole minute
+(`socket.timeout.ms`), unless somebody tells them otherwise. This program waits for 30
+seconds, too, and with `-timeout 2s` it was over after 2 seconds.
+
+**What it has found.** Three brokers that get 50,000 messages a second store half of them
+within 3.16 ms. But one in a thousand has to wait for 140 ms or longer, and the longest wait
+of all five runs was 648 ms. No benchmark and no page has ever shown that. It happens when
+the journal has become so long that the brokers make a checkpoint. Then the disk has to take
+the messages of 64 MB of journal at once, and until it has them, everybody waits. I have
+tried it with a journal that is only a quarter as long (`-journal-size 16`). Then the
+longest wait is 70 to 90 ms instead of 170 to 210, but there is one every three seconds. And
+without a checkpoint there is none that is longer than 40 ms. Three brokers on one disk are
+the worst case, because all of them make their checkpoint at the same moment. This is what I
+want to make faster (see the plan).
+
+**Is it right?** A program that measures can be wrong, too. So I have tried to catch it lying:
+
+- The tests put a gate in front of a real broker, and close it for exactly one second. Then
+  everybody can calculate what the program has to say. 1,000 messages are due in this second.
+  The first one waits for the whole second, the last one for no time at all, and half of them
+  for longer than half a second. The program says the same, to within 0.02 seconds.
+- I have sent the same messages at the same times with librdkafka, and measured that from
+  Python. With 1,000 messages a second to one broker, half of them were stored within 0.66 ms,
+  and 99 of 100 within 2.5 ms. The program says 0.55 and 2.2 ms. (librdkafka hands every
+  message from one thread to another and back, and that takes a moment.)
+- I have planted 20 mistakes in the program, one at a time: a clock that begins too late,
+  messages that are left out, a client that forgets something. Its tests noticed every one.
+
+What one has to know about the numbers:
+
+- **The program has a client of its own**, and that one does not lose any time. When something
+  goes wrong, it tries again after 10 ms, and it asks all brokers at once who leads. Real
+  clients take longer. "How clients find the leader" says how long. They may also wait on
+  purpose before they send, so that more messages fit into one request. In Kafka's own client
+  that is 5 ms since version 4.0, unless `linger.ms` says otherwise.
+- **It can be late itself.** Go wakes up a sleeping program up to a millisecond too late, and
+  that is more than a broker needs for a message. So if a client was asleep when a message was
+  due, the clock begins to run when it is awake. The last line says how late that was.
+- **What is not stored in the end is in the table, too.** Such a message has been waiting until
+  the program gave up, 30 seconds after the last one was due. If it were left out, the numbers
+  would look best when things are worst.
+- **Every run creates a topic of its own**, so it never writes into one that somebody needs. The
+  topic stays there, because acklog cannot delete topics yet.
+- It speaks nothing but Kafka's protocol, so it should be able to measure Kafka as well. I have
+  not tried that.
+
 ## How a broker shows how it is doing
 
 If something goes wrong at night, nobody wants to find out from the logs what it is. So a
@@ -1622,7 +1797,7 @@ And this is what one has to know about the numbers:
   the leader twice in 40 seconds. For the client, one message in a hundred took longer than
   a second. The brokers said that they had stored 99 of 100 within 2 ms, and that is true:
   the waiting was done when there was no leader that could have measured it. So somebody has
-  to measure from outside, too. That is in the plan.
+  to measure from outside, too. "How long clients really wait" is about that.
 
 The names of all topics and groups are on the page, and there is no password. So its address
 should not be open to everybody. Without `-metrics` there is no page.
@@ -1691,6 +1866,7 @@ You need [Go](https://go.dev/dl/) 1.24 or newer.
 ```
 go run .           # start the broker on 127.0.0.1:9092, storing data in ./data
 go run . -metrics localhost:9101     # the same, and it shows how it is doing at http://localhost:9101/metrics
+go run ./load      # in a second terminal: send 1,000 messages a second, and see how long they have to wait
 go test ./...      # run the tests
 go test -run NONE -bench . -benchtime 2s     # run the benchmarks (about a minute)
 go test -run TestRaftGames . -raft-games 100000              # play more random games (about four minutes)
@@ -1748,6 +1924,13 @@ takes a second or two until it is stored, and `send.mjs` says where:
 
 ```
 node compat/send.mjs orders "who leads now?" localhost:9192,localhost:9193,localhost:9194
+```
+
+Or send messages all the time, and watch how long they have to wait when you do something to
+the brokers:
+
+```
+go run ./load -time 10m -brokers localhost:9192,localhost:9193,localhost:9194
 ```
 
 ### Real clients
@@ -1904,9 +2087,10 @@ it.
 | `kill_clients_test.go`, `kill_shares_test.go`, `kill_groups_test.go`, `kill_pages_test.go`, `report_test.go` | the clients that work with the brokers that are killed, the share groups and the consumer group among them, somebody who looks at the pages of these brokers, and the report about what was tested |
 | `broken_test.go`, `broken_list_test.go` | the same test on brokers that have a mistake in them, and the list of these mistakes |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
+| `load/` | a program of its own that sends messages at a fixed speed, and measures how long clients wait. `load.go` is one run, `send.go`, `read.go` and `work.go` are the clients that send, that read, and that work in a share group, and `waits.go` counts |
 | `compat/` | scripts that run real clients against the broker |
 
-The broker uses only Go's standard library.
+The broker uses only Go's standard library, and so does the program in `load/`.
 
 ### What happens to one request
 
@@ -1984,9 +2168,11 @@ Stage 5, running it like a real service:
 - [x] a page on which every broker shows how it is doing
 - [x] the storm reads these pages: every accident has to show up in a number, and when all
       is well, no number may look wrong
-- [ ] a program that sends messages at a fixed speed, and measures from outside
+- [x] a program that sends messages at a fixed speed, and measures from outside how long
+      clients really wait
 - [ ] a page with charts, and an alarm for what needs somebody
-- [ ] making the slowest part faster, with numbers from before and after
+- [ ] making the slowest part faster, with numbers from before and after. That is the
+      checkpoint: until the disk has the messages for it, everybody waits
 
 After that:
 
