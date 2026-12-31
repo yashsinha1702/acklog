@@ -654,10 +654,38 @@ func TestMetricsOfABrokerWithANewDisk(t *testing.T) {
 	c.dirs[other-1] = t.TempDir()
 	c.start(other)
 	c.start(leader)
-	eventually(t, "the broker with the new disk is a newcomer", func() bool { return metricsOf(t, c.server(other))["acklog_votes"] == 0 })
+	expectMetrics(t, "on the page of the one with the new disk", metricsOf(t, c.server(other)), map[string]float64{"acklog_votes": 0})
 	expectMetrics(t, "on the page of the other one", metricsOf(t, c.server(leader)), map[string]float64{"acklog_votes": 1})
 	c.start(third)
 	eventually(t, "it has everything again, and votes", func() bool { return metricsOf(t, c.server(other))["acklog_votes"] == 1 })
+}
+
+// A broker that was just started has not done anything yet, and with a slow disk that can
+// stay like that for a while. But it knows already how things are.
+func TestThePageOfABrokerThatWasJustStarted(t *testing.T) {
+	captureLog(t)
+	c, leader := startedCluster(t, 3)
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	c.waitForCopies(leader)
+	term, _ := c.storage(leader).journal.leads()
+	for id := range c.all() {
+		c.stop(id)
+	}
+	c.tickTime = time.Hour // so nothing happens by itself
+	c.start(leader)
+	page := metricsOf(t, c.server(leader))
+	expectMetrics(t, "after a restart", page, map[string]float64{
+		"acklog_leads":  0,
+		"acklog_leader": -1,
+		"acklog_term":   float64(term),
+		"acklog_votes":  1,
+	})
+	if page["acklog_journal_bytes"] == 0 {
+		t.Error("after a restart the page says that the journal is empty")
+	}
+	c.loseDisk(leader)
+	c.start(leader)
+	expectMetrics(t, "with a new disk", metricsOf(t, c.server(leader)), map[string]float64{"acklog_term": 0, "acklog_votes": 0})
 }
 
 // ---- when the disk is in trouble ----

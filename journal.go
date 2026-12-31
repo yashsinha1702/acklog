@@ -866,6 +866,7 @@ func (j *journal) open(others []int32, checkpoint entry) error {
 			return fmt.Errorf("%s: carrying out change %d: %w", j.files.pathWith(e.number), e.number, err)
 		}
 	}
+	j.noteProgress() // the first round may take a while, and people may look before that is over
 	return nil
 }
 
