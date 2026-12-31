@@ -65,7 +65,7 @@ number its batches, so that a batch it has to send twice is stored once.
   nobody listens to a consumer that is too late.
 - So does a consumer group. The test checks that a partition belongs to one member at a
   time, whichever broker leads.
-- And to see whether the test is any good, it also has to work on 57 brokers that have
+- And to see whether the test is any good, it also has to work on 74 brokers that have
   something wrong with them: [BROKEN.md](BROKEN.md). It has to notice, and the report has to
   say which promise is broken.
 
@@ -1165,11 +1165,11 @@ The rest does have a network, a disk and a clock (`journal.go`,
    they are right. In the end all three brokers need to have the same messages, and every
    message that a client was told is stored has to be there, once, where the client was
    told. Every run of the tests does that for six seconds. In a run of an hour, the leader
-   changed 2,388 times, the weather was bad 4,250 times, and 384 disks were lost. Brokers
-   got 889 copies, after 497 tries that were interrupted. 335,438 messages were stored. None
-   got lost, and none was there twice. The share groups were handed messages 424,944 times,
-   and finished or gave up on every single one. In the consumer group, 3,627 times a member
-   got partitions, and 1,497 times one kept them when there was a new leader.
+   changed 1,848 times, the weather was bad 3,441 times, and 296 disks were lost. Brokers
+   got 751 copies, after 399 tries that were interrupted. 361,465 messages were stored. None
+   got lost, and none was there twice. The share groups were handed messages 450,892 times,
+   and finished or gave up on every single one. In the consumer group, 3,799 times a member
+   got partitions, and 1,181 times one kept them when there was a new leader.
 8. **Real clients** (`compat/failover_*`), see "How clients find the leader". Once I let
    them work for 40 minutes, while something bad happened to one of the brokers every ten
    seconds. None of 587,246 messages got lost, or was there twice. And in the end the brokers
@@ -1238,40 +1238,46 @@ the one with the brokers that are killed keeps a record of what it has checked, 
 was wrong with the brokers at that moment. From that it writes a report.
 [REPORT.md](REPORT.md) is from a run of an hour. This is what it says:
 
-- **What the broker promises.** There are sixteen promises in the test. The first one is:
-  a message that a client was told is stored is there in the end. The report says how often
-  each of them was checked.
-- **What was wrong meanwhile.** That 335,438 messages were stored says nothing about a
+- **What the broker promises.** There are twenty promises in the test. Sixteen of them are
+  for clients, and the first one is: a message that a client was told is stored is there in
+  the end. The other four are for somebody who looks after the brokers, see "How a broker
+  shows how it is doing". The report says how often each of them was checked.
+- **What was wrong meanwhile.** That 361,465 messages were stored says nothing about a
   leader that loses its disk, unless one has lost it at just that moment. So there is a
   table with a row for everything that can go wrong, and a column for every promise. If
   something has not come up, the cell says **never**.
 - **What came together.** Two bad things at once are worse than one after the other. So
   every pair has a cell, too.
+- **What the pages said.** It says how often something was wrong for longer than a second,
+  what looked wrong on the pages then, and after how long.
 - **What was not tested.** First it lists the empty cells once more, in words. In this run
   there is one. Then comes what the test cannot say anything about, for example because all
   brokers run on one computer.
 
 If the test finds nothing, is that a good sign, or is it a bad test? To find out, it also
-runs on brokers that have something wrong with them. There are 57 of them, each with another
+runs on brokers that have something wrong with them. There are 74 of them, each with another
 mistake, and mostly that is a single line. A change counts as soon as one broker has it, for
-example, or a consumer whose time is up still has a say, or the next leader does not know
-who is in a consumer group. A list says which promises each mistake can break
+example, or a consumer whose time is up still has a say, or the page says that the disk is
+fine while it hangs. A list says which promises each mistake can break
 (`broken_list_test.go`). Then the test runs on each of these brokers three times, for up to
 five minutes, and what counts is the first thing in its report. [BROKEN.md](BROKEN.md) has
 all of it, and this is the short version:
 
-- **Does the test notice?** It noticed 51 of the 57 mistakes every time, 1 now and then, and
-  5 never.
-- **Does its report say what is wrong?** 155 times there was something in the report. In 154
-  of them the first thing was a promise that this mistake can break. And once the report
-  said that something had never come up that should: no broker had noticed that its disk
-  hangs. That was the mistake.
+- **Does the test notice?** It noticed 68 of the 74 mistakes every time, and 6 never.
+- **Does its report say what is wrong?** 204 times there was something in the report. In 203
+  of them the first thing was a promise that this mistake can break, going by my list. The
+  other time the report was right as well, and I had overlooked something: the page had said
+  that the time of a consumer was up, and then the consumer finished its message all the
+  same. So the page had to take that back.
 - **Does it blame a broker that is fine?** On the broker as it is, it found nothing.
 
-And the five that it never noticed? For one of them it takes four elections, each at just
-the wrong moment, and chance does not bring that (it is the half line that figure 8 is
-about). The other four are about consumer groups, and the moment in which they can do harm
-is very short. There are tests for single parts of the broker, and these notice all 57.
+And the six that it never noticed? For one of them it takes four elections, each at just the
+wrong moment, and chance does not bring that (it is the half line that figure 8 is about).
+Four are about consumer groups, and the moment in which they can do harm is very short. The
+last one was in the broker for a day: the disk hangs while the broker gets a copy, and the
+page does not say so. The test had found that by luck. Now it lets that happen on purpose,
+and since then it needs 8 to 38 seconds to notice that mistake (three tries, after BROKEN.md
+was written). There are tests for single parts of the broker, and these notice all 74.
 
 This is what came out on the way:
 
@@ -1332,11 +1338,18 @@ This is what came out on the way:
 - **Nobody was quiet for as long as they may.** The members of the consumer group said
   something all the time, or they were quiet for so long that the group took them for dead.
   Now some of them say something only just in time.
-- **Four times my list was wrong, and not the report.** I was sure that one of the mistakes
+- **Five times my list was wrong, and not the report.** I was sure that one of the mistakes
   breaks no promise at all: the broker does not take a member for alive when it fetches its
   partitions. Then the test found two members with the same partition, once in six storms. A
   member that comes late to fetch its partitions is out a moment later, somebody else gets
   them, too, and both work on them.
+- **Five times the pages were right, and my idea of what they have to say was not.** A
+  broker had stood still, for example. When it went on, it first answered what the leader
+  had asked before that. So the leader said for a moment that this broker is up, although
+  nothing could get through to it any more. The test took that for a mistake.
+- **For 30 seconds nobody could store anything.** An accident has to show up on the pages if
+  it goes on for long enough. So some of them last longer now. Once there was one after the
+  other, without a pause. Now nothing is wrong for a moment after 20 seconds at the latest.
 
 ## How fast it is
 
@@ -1687,7 +1700,7 @@ go test -run TestRaftInEverySituation -v . -raft-terms 2 -raft-disks 1         #
 go test -run TestBrokersThatAreKilled -v . -kill-time 5m     # kill three brokers again and again, in bad weather, for five minutes
 go test -run TestBrokersThatAreKilled -v -timeout 0 . -kill-time 1h -report REPORT.md      # the same for an hour, and write the report
 go test -race -run TestBrokersThatAreKilled . -kill-time 5m      # the same for five minutes, and look for data races in the brokers
-go test -run TestBrokenBrokers -v -timeout 0 . -broken 5m -broken-report BROKEN.md         # the same on 57 brokers that have a mistake in them (two or three hours)
+go test -run TestBrokenBrokers -v -timeout 0 . -broken 5m -broken-report BROKEN.md         # the same on 74 brokers that have a mistake in them (two or three hours)
 go test -run TestRealBrokersInABrokenNetwork -v . -kill-time 1m                # 200 networks with broken connections (about two and a half minutes)
 ```
 
