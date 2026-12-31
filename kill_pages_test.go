@@ -256,7 +256,7 @@ func (g *killGame) look() (pages [3]*reading) {
 
 // sign is something that looks wrong on the pages.
 type sign struct {
-	kind   string // one of the constants below
+	kind   string // one of the signKinds
 	broker int    // which broker it is about, counted from 0
 	other  int    // for doesNotReach: the one that it does not reach
 }
@@ -273,6 +273,20 @@ const (
 	diskIsNew     = "a broker has a new disk"
 	twoLead       = "two brokers lead" // nobody does that on purpose, but it may not stay like that
 )
+
+// signKinds are the signs of what this test does to the brokers, and how somebody can tell. They
+// are in the report.
+var signKinds = []struct{ name, numbers string }{
+	{noPage, "nothing, it does not come"},
+	{nobodyLeads, "`acklog_leads` is 1 nowhere"},
+	{knowsNoLeader, "`acklog_leader` is -1, or it is not the one that leads"},
+	{isDown, "`acklog_follower_up` is 0"},
+	{isBehind, "`acklog_follower_in_sync` is 0, and `acklog_follower_up` is 1"},
+	{doesNotReach, "`acklog_reaches` is 0"},
+	{diskHangs, "`acklog_disk_waiting_seconds` is longer than ten ticks"},
+	{diskIsSlow, "`acklog_disk_sync_seconds` says that one wait takes 27 ms or longer, on average"},
+	{diskIsNew, "`acklog_votes` is 0"},
+}
 
 const (
 	killTick   = 2 * testTick             // how long a tick is for the brokers in this game
@@ -458,7 +472,8 @@ func (g *killGame) watchPages(stop chan struct{}) {
 		sign     sign
 		accident *accident
 	}
-	noted := make(map[oneCase]bool) // what is in the report: that the sign was there, or that it was not
+	after := make(map[oneCase]time.Duration) // how long it took until somebody could see the sign for the first time
+	noted := make(map[oneCase]bool)          // what is in the report: that the sign was there, or that it was not
 	for !isClosed(stop) {
 		time.Sleep(pageEvery)
 		pages := g.look()
@@ -466,6 +481,9 @@ func (g *killGame) watchPages(stop chan struct{}) {
 		there, now := signs(pages), time.Now()
 		for s, why := range g.causes(pages) {
 			c, isThere, soFar := oneCase{s, why.accident}, slices.Contains(there, s), now.Sub(why.since)
+			if _, found := after[c]; isThere && !found {
+				after[c] = soFar
+			}
 			if soFar < pageLimit && s.kind != diskIsNew {
 				continue // it may take a moment
 			}
@@ -474,7 +492,9 @@ func (g *killGame) watchPages(stop chan struct{}) {
 			}
 			noted[c] = isThere
 			problem := ""
-			if !isThere {
+			if isThere {
+				g.report.showed(why.accident, s.kind, after[c])
+			} else {
 				problem = fmt.Sprintf("%s for %.1f seconds now, and there is no sign of it: %v. The pages say:%s",
 					why.accident.name, soFar.Seconds(), s, inShortPages(pages))
 			}

@@ -158,16 +158,19 @@ type report struct {
 	began time.Time
 
 	mu       sync.Mutex
-	checks   []span                   // when which promise was checked
-	alone    map[pair]int             // how often a promise was checked while only this was wrong
-	troubles []span                   // when something was wrong
-	counts   map[string]int           // how often anything has come up
-	problems []string                 // what went wrong
-	longest  map[string]time.Duration // for some promises, the longest time that a client had to wait
+	checks   []span                     // when which promise was checked
+	alone    map[pair]int               // how often a promise was checked while only this was wrong
+	troubles []span                     // when something was wrong
+	signs    map[*accident][]string     // what looked wrong on the pages because of an accident
+	soon     map[string][]time.Duration // for every such sign, how long it took until somebody could see it
+	counts   map[string]int             // how often anything has come up
+	problems []string                   // what went wrong
+	longest  map[string]time.Duration   // for some promises, the longest time that a client had to wait
 }
 
 func newReport(t *testing.T) *report {
-	return &report{t: t, began: time.Now(), alone: make(map[pair]int), counts: make(map[string]int), longest: make(map[string]time.Duration)}
+	return &report{t: t, began: time.Now(), alone: make(map[pair]int), signs: make(map[*accident][]string), soon: make(map[string][]time.Duration),
+		counts: make(map[string]int), longest: make(map[string]time.Duration)}
 }
 
 func (r *report) slot(at time.Time) int { return int(at.Sub(r.began) / slotTime) }
@@ -231,6 +234,16 @@ func (r *report) waited(promise string, took time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.longest[promise] = max(r.longest[promise], took)
+}
+
+// showed notes that there was a sign of an accident on the pages, and after how long.
+func (r *report) showed(what *accident, sign string, after time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !slices.Contains(r.signs[what], sign) {
+		r.signs[what] = append(r.signs[what], sign)
+	}
+	r.soon[sign] = append(r.soon[sign], after)
 }
 
 // write is called in the end. It writes the report. In five minutes everything should come
@@ -358,6 +371,37 @@ func (r *report) table(rows, columns []string, cells map[pair]int, inWords func(
 	return text, missing
 }
 
+// whatThePagesSaid writes a table of the accidents, and what looked wrong on the pages because
+// of them.
+func (r *report) whatThePagesSaid() (text string, missing []string) {
+	head := []string{"What went on for longer than a second", "How often"}
+	for _, k := range signKinds {
+		head = append(head, k.name)
+	}
+	text = tableHead(head...)
+	for _, name := range slices.Concat(harms, badWeather) {
+		times, with := 0, make(map[string]int)
+		for what, signs := range r.signs {
+			if what.name != name {
+				continue
+			}
+			times++
+			for _, sign := range signs {
+				with[sign]++
+			}
+		}
+		line := []string{name, howOften(times)}
+		for _, k := range signKinds {
+			line = append(line, unless(with[k.name] == 0, grouped(with[k.name])))
+		}
+		text += tableRow(line...)
+		if times == 0 {
+			missing = append(missing, fmt.Sprintf("This never went on for longer than a second: %s.", name))
+		}
+	}
+	return text, missing
+}
+
 // text returns the whole report.
 func (r *report) text(howLong time.Duration) string {
 	r.mu.Lock()
@@ -443,6 +487,31 @@ nothing is wrong, or only one thing. For the rest of the time they have a "-".
 	})
 	say("%s\n", cells)
 
+	// What the pages said.
+	say(`## What the pages said
+
+Every broker shows on a page how it is doing. Somebody looked at the three pages about 20
+times a second, and saw nothing else of the brokers. This is how often an accident went on for
+longer than a second, and in how many of these cases something looked wrong because of it. A
+broker shows no page as long as its program does not run, for example.
+
+`)
+	cells, more := r.whatThePagesSaid()
+	say("%s\n", cells)
+	missing = append(missing, more...)
+	say("This is how somebody could tell, and after how long:\n\n%s", tableHead("What looked wrong", "What the pages said", "Half of the times after", "At most after"))
+	for _, k := range signKinds {
+		if soon := slices.Sorted(slices.Values(r.soon[k.name])); len(soon) > 0 {
+			say("%s", tableRow(k.name, k.numbers, fmt.Sprintf("%.1f seconds", soon[len(soon)/2].Seconds()), fmt.Sprintf("%.1f seconds", soon[len(soon)-1].Seconds())))
+		}
+	}
+	say(`
+Remember that the brokers count the time five times as fast here. Nothing may look wrong without
+a reason, either. When only one thing was wrong, **it shows** has checked that. And when nothing
+was, **all is well** has.
+
+`)
+
 	// What came together.
 	say(`## What came together
 
@@ -450,7 +519,7 @@ Two bad things at once are worse than one after the other. This is how often som
 done to a broker (on the left) in what weather (at the top).
 
 `)
-	cells, more := r.table(harms, badWeather, r.harmsWhile(), func(row, column string) string {
+	cells, more = r.table(harms, badWeather, r.harmsWhile(), func(row, column string) string {
 		return fmt.Sprintf("These two never came together: %s, and %s.", row, column)
 	})
 	say("%s\n", cells)
@@ -510,6 +579,15 @@ func TestWhatTheReportCounts(t *testing.T) {
 	r.check("stored", at(151), at(200), "")
 	r.checkAlone("without one", "the leader is killed", "")
 
+	// It is killed two times, for longer than a second. The first time, two brokers cannot
+	// reach it. That is only one accident.
+	first, second := &accident{"the leader is killed"}, &accident{"the leader is killed"}
+	r.showed(first, noPage, 100*time.Millisecond)
+	r.showed(first, doesNotReach, 200*time.Millisecond)
+	r.showed(first, doesNotReach, 400*time.Millisecond)
+	r.showed(second, noPage, 300*time.Millisecond)
+	r.showed(second, noPage, 200*time.Millisecond)
+
 	checks, harms := r.checksWhile(), r.harmsWhile()
 	for _, want := range []struct {
 		cells       map[pair]int
@@ -528,17 +606,22 @@ func TestWhatTheReportCounts(t *testing.T) {
 		}
 	}
 
-	// What is missing has to be in the text, and nothing else.
+	// What is missing has to be in the text, and what the pages said.
 	text := r.text(time.Minute)
 	for line, want := range map[string]bool{
-		"**stored** was never checked while this was wrong: the leader is killed.":        false,
-		"**stored** was never checked while this was wrong: all disks are slow.":          true,
-		"**without one** was never checked while this was wrong: the leader is killed.":   false,
-		"**without one** was never checked while this was wrong: the leader is cut off.":  true,
-		"**without one** was never checked while this was wrong: all disks are slow.":     false, // it cannot be
-		"These two never came together: the leader is killed, and all disks are slow.":    false,
-		"These two never came together: the leader is killed, and the leader is cut off.": true,
-		"None of the promises was broken.":                                                true,
+		"**stored** was never checked while this was wrong: the leader is killed.":           false,
+		"**stored** was never checked while this was wrong: all disks are slow.":             true,
+		"**without one** was never checked while this was wrong: the leader is killed.":      false,
+		"**without one** was never checked while this was wrong: the leader is cut off.":     true,
+		"**without one** was never checked while this was wrong: all disks are slow.":        false, // it cannot be
+		"These two never came together: the leader is killed, and all disks are slow.":       false,
+		"These two never came together: the leader is killed, and the leader is cut off.":    true,
+		"None of the promises was broken.":                                                   true,
+		"| the leader is killed | 2 | 2 |  |  |  |  | 1 |  |  |  |":                          true,
+		"| the leader is cut off | **never** |  |  |  |  |  |  |  |  |  |":                   true,
+		"This never went on for longer than a second: the leader is killed.":                 false,
+		"This never went on for longer than a second: the leader is cut off.":                true,
+		"| a broker shows no page | nothing, it does not come | 0.2 seconds | 0.3 seconds |": true,
 	} {
 		if strings.Contains(text, line) != want {
 			t.Errorf("%q is in the report: %v, want %v", line, !want, want)
