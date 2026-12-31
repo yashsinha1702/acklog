@@ -15,8 +15,12 @@ func (l *load) printBeginning(out io.Writer) {
 	if whole := int64(l.rate); l.rate == float64(whole) {
 		rate = withCommas(whole)
 	}
+	who := several(l.partitions, "consumer")
+	if l.workers > 0 {
+		who = "a share group with " + several(l.workers, "worker")
+	}
 	fmt.Fprintf(out, "%s messages a second for %v, with %s each\n", rate, l.lasts, several(l.size, "byte"))
-	fmt.Fprintf(out, "from %s to %s of the topic %s, and from there to %s\n\n", several(l.clients, "client"), several(l.partitions, "partition"), l.topic, several(l.partitions, "consumer"))
+	fmt.Fprintf(out, "from %s to %s of the topic %s, and from there to %s\n\n", several(l.clients, "client"), several(l.partitions, "partition"), l.topic, who)
 	fmt.Fprintf(out, "%7s  %-40s   %s\n", "", "until messages were stored", "until a consumer had them")
 	const four = "%10s%10s%10s%10s"
 	fmt.Fprintf(out, "%7s"+four+"  "+four+"\n", "time", "messages", "half", "99%", "longest", "messages", "half", "99%", "longest")

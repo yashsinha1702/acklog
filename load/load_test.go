@@ -254,29 +254,35 @@ func TestFindingTheLeader(t *testing.T) {
 // them have to wait for the whole second, the last ones for no time at all. All others are
 // not concerned. So 500 of all 3,000 wait for longer than half a second. That is one in six.
 func TestABrokerThatStandsStill(t *testing.T) {
-	g := newGate(t, 0)
-	wasClosed := make(chan time.Duration, 1)
-	go func() {
-		time.Sleep(headStart + time.Second)
-		wasClosed <- g.closeFor(time.Second)
-	}()
-	l := mustRun(t, usual(g.address))
-	still := <-wasClosed
-	if !l.allIsWell() {
-		t.Errorf("not all is well: %d not stored, %d lost, %d again", l.notStored, l.lost, l.again)
-	}
+	for _, workers := range []int{0, 5} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			g := newGate(t, 0)
+			wasClosed := make(chan time.Duration, 1)
+			go func() {
+				time.Sleep(headStart + time.Second)
+				wasClosed <- g.closeFor(time.Second)
+			}()
+			s := usual(g.address)
+			s.workers = workers
+			l := mustRun(t, s)
+			still := <-wasClosed
+			if !l.allIsWell() {
+				t.Errorf("not all is well: %d not stored, %d lost, %d again", l.notStored, l.lost, l.again)
+			}
 
-	const bit = 60 * time.Millisecond
-	for what, w := range map[string]*waits{"stored": &l.stored.all, "received": &l.received.all} {
-		between(t, what+": half", w.within(0.5), 0, bit)
-		between(t, what+": five of six", w.within(5.0/6), still/2-bit, still/2+bit)
-		between(t, what+": 99%", w.within(0.99), still*97/100-bit, still*97/100+bit)
-		between(t, what+": longest", w.longest, still-bit/10, still+2*bit)
+			const bit = 60 * time.Millisecond
+			for what, w := range map[string]*waits{"stored": &l.stored.all, "received": &l.received.all} {
+				between(t, what+": half", w.within(0.5), 0, bit)
+				between(t, what+": five of six", w.within(5.0/6), still/2-bit, still/2+bit)
+				between(t, what+": 99%", w.within(0.99), still*97/100-bit, still*97/100+bit)
+				between(t, what+": longest", w.longest, still-bit/10, still+2*bit)
+			}
+			// Each of the 10 clients had one request under way when the broker stopped. If
+			// one starts the clock only when a message is sent, these are all that one sees.
+			between(t, "the requests alone: 99%", l.requests.within(0.99), 0, bit)
+			between(t, "the requests alone: longest", l.requests.longest, still-bit/10, still+2*bit)
+		})
 	}
-	// Each of the 10 clients had one request under way when the broker stopped. If
-	// one starts the clock only when a message is sent, these are all that one sees.
-	between(t, "the requests alone: 99%", l.requests.within(0.99), 0, bit)
-	between(t, "the requests alone: longest", l.requests.longest, still-bit/10, still+2*bit)
 }
 
 // Every answer takes 20 ms longer than it should. A client that sends now and then notices just
@@ -314,6 +320,19 @@ func TestWakingUpTooLate(t *testing.T) {
 	}
 }
 
+// While an answer takes 20 ms, a thousand messages gather, and go with one batch. A worker
+// takes 500 at a time. But the brokers send it the whole batch, so it has to know which ones
+// are its own.
+func TestWorkersThatShareABatch(t *testing.T) {
+	g := newGate(t, 20*time.Millisecond)
+	s := usual(g.address)
+	s.rate, s.lasts, s.clients, s.workers = 50_000, time.Second, 1, 5
+	l := mustRun(t, s)
+	if !l.allIsWell() || l.again > 0 {
+		t.Errorf("nothing went wrong, and there are %d not stored, %d lost, %d again", l.notStored, l.lost, l.again)
+	}
+}
+
 // If a message comes a second time, that is counted. But it has waited only until it came for
 // the first time.
 func TestAMessageThatComesTwice(t *testing.T) {
@@ -335,17 +354,19 @@ func TestAMessageThatComesTwice(t *testing.T) {
 func TestALeaderThatIsGone(t *testing.T) {
 	for name, test := range map[string]struct {
 		happens     func(leader *broker)
+		workers     int
 		least, most time.Duration // the longest wait
 	}{
 		// The others believe that it is dead when they have not heard from it for 0.6 seconds.
-		"killed": {(*broker).kill, 500 * time.Millisecond, 20 * time.Second},
+		"killed":               {(*broker).kill, 0, 500 * time.Millisecond, 20 * time.Second},
+		"killed, with workers": {(*broker).kill, 5, 500 * time.Millisecond, 20 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			addresses, brokers := startThree(t)
 			leader := whoLeads(t, addresses)
 
 			s := usual(addresses...)
-			s.lasts, s.partitions = 5*time.Second, 2
+			s.lasts, s.partitions, s.workers = 5*time.Second, 2, test.workers
 			go func() {
 				time.Sleep(headStart + time.Second)
 				test.happens(brokers[leader])
@@ -410,16 +431,19 @@ func TestNobodyIsThere(t *testing.T) {
 // What is in the end said about messages that are missing, or came again.
 func TestCountingTheRest(t *testing.T) {
 	for name, test := range map[string]struct {
-		seen []sighting
-		well bool
-		says string
+		seen    []sighting
+		workers int
+		well    bool
+		says    string
 	}{
-		"all is well":       {[]sighting{{true, 1}, {true, 1}}, true, "Every message was stored, and a consumer got it once."},
-		"one is not stored": {[]sighting{{true, 1}, {false, 0}}, false, "Could not be stored: 1 message."},
-		"one is lost":       {[]sighting{{true, 0}, {true, 1}}, false, "LOST, although a broker had said that it is stored: 1 message."},
-		"one came twice":    {[]sighting{{true, 2}, {true, 1}}, false, "Came more than once: 1 message."},
+		"all is well":           {[]sighting{{true, 1}, {true, 1}}, 0, true, "Every message was stored, and a consumer got it once."},
+		"one is not stored":     {[]sighting{{true, 1}, {false, 0}}, 0, false, "Could not be stored: 1 message."},
+		"one is lost":           {[]sighting{{true, 0}, {true, 1}}, 0, false, "LOST, although a broker had said that it is stored: 1 message."},
+		"one came twice":        {[]sighting{{true, 2}, {true, 1}}, 0, false, "Came more than once: 1 message."},
+		"a worker got it again": {[]sighting{{true, 2}, {true, 1}}, 3, true, "Came more than once: 1 message."},
 	} {
 		l := &load{settings: usual(), seen: test.seen, start: time.Now().Add(-time.Minute)}
+		l.workers = test.workers
 		l.messages = int64(len(test.seen))
 		l.countTheRest()
 		var out bytes.Buffer

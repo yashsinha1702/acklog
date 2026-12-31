@@ -18,6 +18,7 @@ type settings struct {
 	size       int           // bytes in every message
 	clients    int           // how many send
 	partitions int           // of the topic
+	workers    int           // how many consumers the share group has; if it is 0, there is no such group
 	timeout    time.Duration // how long a client waits for an answer
 	every      time.Duration // how often there is a line about how it goes
 }
@@ -128,9 +129,10 @@ func (l *load) countTheRest() {
 	}
 }
 
-// allIsWell says whether every message was stored, and came once.
+// allIsWell says whether every message was stored, and came once. The workers of a share group
+// may get one again, if a broker has let them down before they could say that it is done.
 func (l *load) allIsWell() bool {
-	return l.notStored == 0 && l.lost == 0 && l.again == 0
+	return l.notStored == 0 && l.lost == 0 && (l.again == 0 || l.workers > 0)
 }
 
 // due is the plan. It says when each message has to be sent, and nothing that happens in the
@@ -178,11 +180,18 @@ func (l *load) getReady() (all []func(), err error) {
 	return all, nil
 }
 
-// consumers returns what each consumer has to do. There is one for every partition.
+// consumers returns what each consumer has to do. There is one for every partition, or there
+// are the workers of a share group.
 func (l *load) consumers() (all []func()) {
-	for partition := range l.partitions {
-		c := l.newClient(partition)
-		all = append(all, func() { l.read(c) })
+	if l.workers == 0 {
+		for partition := range l.partitions {
+			c := l.newClient(partition)
+			all = append(all, func() { l.read(c) })
+		}
+	}
+	for i := range l.workers {
+		w := &worker{client: l.newClient(0), group: l.topic, name: fmt.Sprintf("worker-%d", i+1), partitions: l.partitions}
+		all = append(all, func() { l.work(w) })
 	}
 	return all
 }

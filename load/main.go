@@ -4,6 +4,7 @@
 //
 //	go run ./load                                1,000 messages a second for 30 seconds, to 127.0.0.1:9092
 //	go run ./load -rate 50000 -clients 100       more messages, from more clients
+//	go run ./load -workers 10                    a share group takes the messages
 //	go run ./load -brokers localhost:9092,localhost:9093,localhost:9094
 //
 // # Why at a fixed speed
@@ -47,11 +48,12 @@ func main() {
 	flag.IntVar(&s.size, "size", 100, "how many bytes a message has")
 	flag.IntVar(&s.clients, "clients", 10, "how many clients send, in turns")
 	flag.IntVar(&s.partitions, "partitions", 1, "how many partitions the topic has; every run creates a topic of its own")
+	flag.IntVar(&s.workers, "workers", 0, "how many workers of a share group take the messages; without it, there is an ordinary consumer for every partition")
 	flag.DurationVar(&s.timeout, "timeout", 30*time.Second, "how long a client waits for an answer until it asks somebody else; the default is that of Kafka's own client")
 	flag.DurationVar(&s.every, "every", time.Second, "how often there is a line that says how it goes")
 	flag.Parse()
 	s.brokers = strings.Split(*brokers, ",")
-	if s.rate <= 0 || s.lasts <= 0 || s.clients < 1 || s.partitions < 1 || s.timeout <= 0 || s.every <= 0 {
+	if s.rate <= 0 || s.lasts <= 0 || s.clients < 1 || s.partitions < 1 || s.workers < 0 || s.timeout <= 0 || s.every <= 0 {
 		log.Fatal("one of the numbers is too small")
 	}
 	if s.size < leastSize {
