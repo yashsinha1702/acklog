@@ -117,7 +117,9 @@ func endOfJournal(t testing.TB, st *storage) (file string, size, number int64) {
 func checkpointNow(t testing.TB, st *storage) {
 	t.Helper()
 	pauseCheckpoints(st.journal) // wait for one that may be going on
+	st.journal.atWork.Lock()     // if a round came to its end now, there would be one right away
 	st.journal.setSize(1)
+	st.journal.atWork.Unlock()
 	settle(t, st) // the change that this makes is followed by a checkpoint
 
 	files := func() string { return journalFileNames(t, st.dir) }
