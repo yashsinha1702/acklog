@@ -2,7 +2,7 @@ package main
 
 // This is the list for TestBrokenBrokers: what can be wrong with a broker, what comes of
 // it, and which promises to the clients it breaks (they are in report_test.go). I worked out
-// the promises by thinking about it, and not from what the test says. For four mistakes the
+// the promises by thinking about it, and not from what the test says. For five mistakes the
 // report then named a promise that was not in the list, and it was right: I had overlooked
 // something. A comment says so there.
 //
@@ -240,9 +240,10 @@ var mistakes = []mistake{
 		lines:  []wrongLine{{"share_requests.go", `if p.change == nil {`, `if true || p.change == nil {`}},
 	},
 	{
+		// At first I had not thought of the page, which has said by then that the time was up.
 		what:   "a consumer whose time is up still has a say",
 		harm:   "The message is not its own any more, and it can finish it all the same.",
-		breaks: []string{"too late"},
+		breaks: []string{"too late", "true numbers"},
 		lines: []wrongLine{{"share_sessions.go",
 			"p.unlockExpired(st.now())\n\terrorCode := p.acknowledge(member, acks)",
 			"errorCode := p.acknowledge(member, acks)"}},
