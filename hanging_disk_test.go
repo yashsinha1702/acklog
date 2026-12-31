@@ -307,7 +307,8 @@ func TestTheDiskOfAFollowerHangs(t *testing.T) {
 	c.expectCopies(next)
 }
 
-// A disk that is slow does its work. So the leader stays the leader.
+// A disk that is slow does its work. So the leader stays the leader. But its page says that
+// the disk is slow.
 func TestASlowDiskIsNoReasonToGiveUp(t *testing.T) {
 	lines := captureLog(t)
 	c, disks := newClusterWithBadDisks(t, 3)
@@ -316,9 +317,17 @@ func TestASlowDiskIsNoReasonToGiveUp(t *testing.T) {
 	leader := c.waitForLeader()
 	mustCreate(t, c.storage(leader).topics, "orders", 1)
 	term, over := c.storage(leader).journal.leads()
-	disks.makeSlow(electionTicks * c.tickTime / 4)
+	before, takes := metricsOf(t, c.server(leader)), electionTicks*c.tickTime/4
+	disks.makeSlow(takes)
 	for range 12 {
 		store(t, c.storage(leader).topics, "orders", 0, "a")
+	}
+	now := metricsOf(t, c.server(leader))
+	since := func(what string) float64 {
+		return now["acklog_disk_sync_seconds_"+what] - before["acklog_disk_sync_seconds_"+what]
+	}
+	if got := since("sum") / since("count"); got < takes.Seconds()/2 {
+		t.Errorf("the page says that the disk took %v seconds for a sync, and it was more like %v", got, takes.Seconds())
 	}
 	select {
 	case <-over:
