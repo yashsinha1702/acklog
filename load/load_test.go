@@ -209,7 +209,7 @@ func usual(brokers ...string) settings {
 func mustRun(t *testing.T, s settings) *load {
 	t.Helper()
 	var out bytes.Buffer
-	l, err := run(s, &out)
+	l, err := run(s, &out, make(chan os.Signal))
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("this is what the program said:\n%s", out.Bytes())
@@ -337,7 +337,7 @@ func TestWorkersThatShareABatch(t *testing.T) {
 // the first time.
 func TestAMessageThatComesTwice(t *testing.T) {
 	l := &load{settings: usual(), seen: make([]sighting, 1), start: time.Now().Add(-time.Second)}
-	l.messages = 1
+	l.messages.Store(1)
 	l.isStored(&batch{messages: []message{{number: 0}}}, 0)
 	l.arrived([]message{{number: 0}})
 	time.Sleep(200 * time.Millisecond)
@@ -404,10 +404,32 @@ func TestABrokerThatStaysDead(t *testing.T) {
 	between(t, "received: 99%", l.received.all.within(0.99), 1800*time.Millisecond, 2500*time.Millisecond)
 }
 
+// Somebody has seen enough, and stops the program. Then it says how it was until now.
+func TestStoppingEarly(t *testing.T) {
+	b := startBroker(t, freeAddress(t), t.TempDir())
+	s := usual(b.address)
+	s.lasts = time.Hour
+	stop := make(chan os.Signal, 1)
+	go func() {
+		time.Sleep(headStart + time.Second)
+		stop <- os.Interrupt
+	}()
+	var out bytes.Buffer
+	began := time.Now()
+	l, err := run(s, &out, stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	between(t, "the whole run", time.Since(began), time.Second, 5*time.Second)
+	if count := l.messages.Load(); !l.allIsWell() || count < 900 || count > 1500 || l.stored.all.number != count {
+		t.Errorf("there were %d messages, and %d are stored; want about 1,000 and all of them\n%s", count, l.stored.all.number, out.Bytes())
+	}
+}
+
 func TestNobodyIsThere(t *testing.T) {
 	gettingReady = 100 * time.Millisecond
 	defer func() { gettingReady = 5 * time.Second }()
-	if _, err := run(usual(freeAddress(t)), io.Discard); err == nil || !strings.Contains(err.Error(), "refused") {
+	if _, err := run(usual(freeAddress(t)), io.Discard, nil); err == nil || !strings.Contains(err.Error(), "refused") {
 		t.Errorf("there is no broker, and the program says %v", err)
 	}
 
@@ -423,7 +445,7 @@ func TestNobodyIsThere(t *testing.T) {
 			defer conn.Close()
 		}
 	}()
-	if _, err := run(usual(listener.Addr().String()), io.Discard); err == nil || !strings.Contains(err.Error(), "Kafka") {
+	if _, err := run(usual(listener.Addr().String()), io.Discard, nil); err == nil || !strings.Contains(err.Error(), "Kafka") {
 		t.Errorf("there is a web server, and the program says %v", err)
 	}
 }
@@ -444,7 +466,7 @@ func TestCountingTheRest(t *testing.T) {
 	} {
 		l := &load{settings: usual(), seen: test.seen, start: time.Now().Add(-time.Minute)}
 		l.workers = test.workers
-		l.messages = int64(len(test.seen))
+		l.messages.Store(int64(len(test.seen)))
 		l.countTheRest()
 		var out bytes.Buffer
 		l.printResult(&out)

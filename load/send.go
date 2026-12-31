@@ -18,7 +18,11 @@ func (s *sender) run() {
 	l := s.l
 	sent := int32(0)          // how many messages
 	awake := time.Duration(0) // when it has woken up for the last time
-	for next := s.first; next < l.messages; {
+	for next := s.first; ; {
+		last := l.messages.Load() // that gets less if somebody stops the program
+		if next >= last {
+			return
+		}
 		if due := l.due(next); due > l.clock() {
 			time.Sleep(due - l.clock())
 			awake = l.clock()
@@ -27,7 +31,7 @@ func (s *sender) run() {
 		}
 
 		b, now := &batch{}, l.clock()
-		for ; next < l.messages && l.due(next) <= now && !b.isFull(); next += int64(l.clients) {
+		for ; next < last && l.due(next) <= now && !b.isFull(); next += int64(l.clients) {
 			// The clock of a message begins to run when it is due. There is one exception.
 			// A program that sleeps wakes up too late, by up to a millisecond. That is more
 			// than a broker needs for a message, and it is not the broker's fault. So what

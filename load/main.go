@@ -35,6 +35,7 @@ import (
 	"flag"
 	"log"
 	"os"
+	"os/signal"
 	"strings"
 	"time"
 )
@@ -60,7 +61,9 @@ func main() {
 		log.Fatalf("a message needs at least %d bytes, to say which one it is and since when it waits", leastSize)
 	}
 
-	l, err := run(s, os.Stdout)
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt)
+	l, err := run(s, os.Stdout, stop)
 	if err != nil {
 		log.Fatal(err)
 	}

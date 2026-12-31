@@ -6,7 +6,10 @@ import (
 	"io"
 	"math"
 	"math/rand/v2"
+	"os"
+	"os/signal"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,7 +30,7 @@ type settings struct {
 type load struct {
 	settings
 	topic    string        // every run has a topic of its own
-	messages int64         // how many there are to send
+	messages atomic.Int64  // how many there are to send
 	start    time.Time     // all other times in here are counted from this one
 	giveUp   time.Duration // after that nobody goes on, even if there are messages left
 	over     chan struct{} // closed when the consumers can stop
@@ -70,8 +73,9 @@ var ( // shorter in tests
 	stragglers   = 30 * time.Second // how long the last messages may take
 )
 
-// run sends all messages, and writes to out how it goes.
-func run(s settings, out io.Writer) (*load, error) {
+// run sends all messages, and writes to out how it goes. When somebody stops it, it ends early,
+// but the messages that were due by then are sent, and counted.
+func run(s settings, out io.Writer, stop chan os.Signal) (*load, error) {
 	l := &load{
 		settings: s,
 		topic:    "load-" + time.Now().Format("20060102-150405.000"),
@@ -79,8 +83,8 @@ func run(s settings, out io.Writer) (*load, error) {
 		over:     make(chan struct{}),
 		rest:     bytes.Repeat([]byte("x"), s.size-leastSize),
 	}
-	l.messages = int64(math.Ceil(s.rate * s.lasts.Seconds()))
-	l.seen = make([]sighting, l.messages)
+	l.messages.Store(int64(math.Ceil(s.rate * s.lasts.Seconds())))
+	l.seen = make([]sighting, l.messages.Load())
 	senders, err := l.getReady()
 	if err != nil {
 		return nil, err
@@ -94,6 +98,11 @@ func run(s settings, out io.Writer) (*load, error) {
 		if l.clock() >= line+afterLine {
 			l.printLine(out, line)
 			line += l.every
+		}
+		if len(stop) > 0 {
+			<-stop
+			signal.Stop(stop) // the next time, this program is just stopped
+			l.messages.Store(min(l.messages.Load(), int64(l.clock().Seconds()*l.rate)+1))
 		}
 	}
 	close(l.over)
@@ -111,7 +120,7 @@ func run(s settings, out io.Writer) (*load, error) {
 func (l *load) countTheRest() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for number, about := range l.seen[:l.messages] {
+	for number, about := range l.seen[:l.messages.Load()] {
 		wait := l.clock() - l.due(int64(number))
 		if !about.stored {
 			l.notStored++

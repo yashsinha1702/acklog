@@ -44,7 +44,7 @@ func (w *waits) inLine() string {
 // printResult says how it was for all messages together.
 func (l *load) printResult(out io.Writer) {
 	const row = "%-32s%10s%10s%10s%10s%10s\n"
-	fmt.Fprintf(out, "\n"+row, "all "+withCommas(l.messages)+" messages", "half", "90%", "99%", "99.9%", "longest")
+	fmt.Fprintf(out, "\n"+row, "all "+withCommas(l.messages.Load())+" messages", "half", "90%", "99%", "99.9%", "longest")
 	print := func(name string, w *waits) {
 		fmt.Fprintf(out, row, name, w.inWords(0.5), w.inWords(0.9), w.inWords(0.99), w.inWords(0.999), w.inWords(1))
 	}
