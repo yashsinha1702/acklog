@@ -728,7 +728,11 @@ func (g *killGame) doHarm() {
 		g.kill(victim)
 		g.loseDisk(victim)
 		pause()
-		g.start(victim)
+		if rand.IntN(3) == 0 {
+			g.hangInACopy(victim)
+		} else {
+			g.start(victim)
+		}
 
 	case dice < 12:
 		// The third broker has stood still for a moment, so it does not have everything. If the
@@ -794,6 +798,26 @@ func (g *killGame) loseDisk(i int) {
 	}
 	g.faults.ends(&g.faults.newDisk[i]) // the last time, if nobody has noted that yet
 	g.faults.begins(&g.faults.newDisk[i], g.harm)
+}
+
+// hangInACopy starts a broker that has lost its disk, and lets the new one hang while the
+// broker gets a copy. The copy has a way of its own to the disk. So the broker still answers
+// the others, and it is not easy to see what is wrong. That hardly ever comes up by itself.
+func (g *killGame) hangInACopy(i int) {
+	g.weatherIsBad.Lock()
+	defer g.weatherIsBad.Unlock()
+	g.start(i)
+	for deadline := time.Now().Add(time.Second); g.getsCopy() != i; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			return
+		}
+	}
+	what, all := "another broker has a disk that hangs", g.fineWeather()
+	defer g.report.trouble(what)()
+	all[i].DiskHangs = true
+	g.setWeather(what, all)
+	time.Sleep(pageLimit + rand.N(time.Second)) // for so long that it has to be on the pages
+	g.setWeather(nothing, g.fineWeather())
 }
 
 // damage does to the files of a broker what a power cut can do: whatever the
