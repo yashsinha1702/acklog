@@ -69,9 +69,13 @@ number its batches, so that a batch it has to send twice is stored once.
   something wrong with them: [BROKEN.md](BROKEN.md). It has to notice, and the report has to
   say which promise is broken.
 
-**Stage 5, running it like a real service, has begun.** Every broker can show how it is
-doing, on a page for a browser or for Prometheus: who leads, how far behind the others are,
-how long the requests and the disk take, and what every group still has to do.
+**Stage 5, running it like a real service, has begun.**
+
+- Every broker can show how it is doing, on a page for a browser or for Prometheus: who
+  leads, how far behind the others are, how long the requests and the disk take, and what
+  every group still has to do.
+- The test that breaks something all the time looks at these pages, too. Whatever it does to
+  the brokers has to show up there. And when all is well, nothing may look wrong.
 
 "How several brokers agree" explains how it works, what happens when something
 breaks, and how all that is tested. "How fast it is" has the numbers, "How a broker
@@ -1156,15 +1160,16 @@ The rest does have a network, a disk and a clock (`journal.go`,
    long ago, and goes on asking for more. And a consumer group shares the partitions of
    another topic (`kill_groups_test.go`). Its members leave and join, are gone without a
    word, or are busy for so long that the group takes them for dead, and then go on as if
-   nothing had happened. All of them check what they are told. In the end all three brokers
-   need to have the same messages, and every message that a client was told is stored has to
-   be there, once, where the client was told. Every run of the tests does that for six
-   seconds. In a run of an hour, the leader changed 2,388 times, the weather was bad 4,250
-   times, and 384 disks were lost. Brokers got 889 copies, after 497 tries that were
-   interrupted. 335,438 messages were stored. None got lost, and none was there twice. The
-   share groups were handed messages 424,944 times, and finished or gave up on every single
-   one. In the consumer group, 3,627 times a member got partitions, and 1,497 times one kept
-   them when there was a new leader.
+   nothing had happened. All of them check what they are told. And somebody reads the pages
+   on which the brokers show how they are doing (`kill_pages_test.go`), and checks whether
+   they are right. In the end all three brokers need to have the same messages, and every
+   message that a client was told is stored has to be there, once, where the client was
+   told. Every run of the tests does that for six seconds. In a run of an hour, the leader
+   changed 2,388 times, the weather was bad 4,250 times, and 384 disks were lost. Brokers
+   got 889 copies, after 497 tries that were interrupted. 335,438 messages were stored. None
+   got lost, and none was there twice. The share groups were handed messages 424,944 times,
+   and finished or gave up on every single one. In the consumer group, 3,627 times a member
+   got partitions, and 1,497 times one kept them when there was a new leader.
 8. **Real clients** (`compat/failover_*`), see "How clients find the leader". Once I let
    them work for 40 minutes, while something bad happened to one of the brokers every ten
    seconds. None of 587,246 messages got lost, or was there twice. And in the end the brokers
@@ -1609,9 +1614,61 @@ And this is what one has to know about the numbers:
 The names of all topics and groups are on the page, and there is no password. So its address
 should not be open to everybody. Without `-metrics` there is no page.
 
+### Does everything that goes wrong show up there?
+
+If something is wrong and the page does not say so, nobody comes. And if it says every day
+that something is wrong, and nothing is, nobody comes either. So the test that breaks
+something all the time (see "What was tested, and what was not") has somebody in it who looks
+at the pages of the three brokers, about 20 times a second, and sees nothing else of them. The
+test knows what it has broken, and compares:
+
+- If something is wrong for longer than a second, one can see that on the pages. (The clock
+  of the brokers runs five times as fast in this test, so that more can happen in an hour.)
+- If only one thing is wrong, nothing else looks wrong. If nothing is wrong, nothing does.
+- The numbers are true. What only counts never goes down. No two pages name different leaders
+  for the same term. Every message that was handed out has a result, or somebody has it right
+  now. And in the end the numbers are what the clients know, and what is in the files.
+
+This is what one sees:
+
+| What is wrong | What the pages say |
+|---|---|
+| A broker was killed, or it stands still | Its page does not come. After a second the others do not reach it (`reaches`), and the leader says that it is down (`follower_up`). |
+| That was the leader | For a second or two no page has a 1 at `leads`. Then another one has it. |
+| Two of three are gone | No page has a 1 at `leads`, for as long as that takes. |
+| A broker is cut off from the others | Nobody reaches it, and it reaches nobody. The leader says that it is down. And the broker itself does not know who leads (`leader` is -1). |
+| Two brokers that follow cannot reach each other | Both say so (`reaches`). Nobody else notices anything. |
+| A disk hangs | `disk_waiting_seconds` grows, and the leader says that this broker is down. Or that it does not keep up (`follower_in_sync`), if it is getting a copy at that moment. |
+| A disk is slow | `disk_sync_seconds` says that every wait takes long. |
+| A broker has a new disk, and does not have everything yet | It says that it may not vote (`votes`). |
+
+Then I did most of this to three real brokers with the usual clock, three times each. The
+first of these signs was there after about a second at the latest. And when it was over, it
+took up to two seconds until all looked well again.
+
+All that has found five mistakes:
+
+- **Two brokers could not reach each other, and no page said so.** Neither of them led, so they
+  had nothing to say to each other, and did not notice themselves. Everything goes on as usual
+  then. But if the leader dies, nobody can take its place. Now every broker asks the others
+  three times a second whether they are there.
+- **A disk hung, and the page said that it did not.** A broker that gets a copy of everything
+  stores it next to its usual work. If the disk hung just then, the broker still answered the
+  others, so nobody took it for dead. But it did not catch up, and nobody could see why.
+- **A broker with a new disk said that it may vote.** It said so until its journal had done
+  something for the first time, so mostly for a moment. But if the disk hung then, it went on
+  for as long as that took.
+- **A broker whose disk hung believed an old leader.** That one had stood still for a while,
+  and did not know that there was a new one. For a moment the page said that it leads, and
+  clients that asked this broker were sent there, too.
+- **The log said too early that a broker may vote again.** The page was right, but the log said
+  so a moment before the disk knew it. If the broker was killed just then, it had to begin
+  anew. Somebody who went by the log may have replaced the next disk by then. Then two of
+  three may not vote, and nobody can ever lead again.
+
 `compat/metrics_librdkafka.py` compares the pages of three brokers with what real clients
-know, and reads them with the library of the Prometheus project. It has found a mistake: if a
-share group had not taken anything from a partition yet, the next leader did not have that
+know, and reads them with the library of the Prometheus project. It has found a mistake, too: if
+a share group had not taken anything from a partition yet, the next leader did not have that
 partition on its page. There were 940 messages left, and it said 440.
 
 ## Run it
@@ -1912,7 +1969,7 @@ random while clients work with them, and the test writes down what it has checke
 Stage 5, running it like a real service:
 
 - [x] a page on which every broker shows how it is doing
-- [ ] the storm reads these pages: every accident has to show up in a number, and when all
+- [x] the storm reads these pages: every accident has to show up in a number, and when all
       is well, no number may look wrong
 - [ ] a program that sends messages at a fixed speed, and measures from outside
 - [ ] a page with charts, and an alarm for what needs somebody
