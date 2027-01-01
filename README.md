@@ -323,10 +323,13 @@ share groups have done, and how long the file of each partition is. The changes
 up to there are not needed any more. The journal goes on in a new file, and once
 the disk has the checkpoint and all the messages it speaks for, the old file is
 deleted. If there are other brokers, the last old file stays, for one that is a
-little behind. All that is done on the side. But the disk has to take the messages
-of 64 MB of journal at once, and until it has them, clients wait longer than usual
-("How long clients really wait" has the numbers). A checkpoint is also what a broker
-is sent that is far behind ("How a broker catches up").
+little behind. A checkpoint is also what a broker is sent that is far behind ("How a
+broker catches up").
+
+All that is done on the side, and nobody should notice it. So the disk never gets much at
+once. Whenever a megabyte of messages has come together in the file of a partition, the
+broker lets the disk take them (`portions.go`). When it is time for a checkpoint, there is
+not much left to do. The old file of the journal is deleted a megabyte at a time, too.
 
 ### Starting again
 
@@ -963,7 +966,8 @@ to the end of the shorter one. So the broker only needs the rest of each file. A
 a week it gets the messages of a week, and not everything there is.
 
 - **Nobody waits for it.** The leader goes on with its work, and so does the broker
-  that gets the copy. It puts the copy together on the side.
+  that gets the copy. It puts the copy together on the side, and its disk gets that a
+  megabyte at a time.
 - **It can be interrupted.** If the connection breaks, or the leader dies, the next
   try goes on where this one has stopped, whoever leads then. (If the broker itself is
   stopped, it has to begin anew, unless it began with an empty folder.)
@@ -1147,7 +1151,9 @@ The rest does have a network, a disk and a clock (`journal.go`,
    does, and at the moment when the leader dies (`leader_test.go`). In the middle of a copy it
    breaks the connection, damages a byte, or stops one of the two brokers. And when
    a copy takes the place of the old data, it stops the broker at every single
-   moment of that, with and without a power cut (`copy_test.go`).
+   moment of that, with and without a power cut (`copy_test.go`). And while a single broker
+   works, it cuts the power whenever the disk begins or ends something, about 2,000 times
+   (`portions_test.go`).
 7. **Brokers that are killed** (`kill_test.go`). Three brokers run as programs of their own.
    While clients work with them, they are killed, and frozen for a while, so that an old
    leader wakes up when there is a new one. There is bad weather, too: disks hang or get
@@ -2064,6 +2070,7 @@ it.
 | `offsets.go` | the committed offsets of consumer groups |
 | `journal.go` | the list that every change goes through. It works in rounds: send the changes to the other brokers, write them down, share the wait for the disk, and carry out in order what counts |
 | `journal_files.go` | the journal on the disk: writing changes, reading them back at startup, and going on in a new file |
+| `portions.go` | how the disk gets the messages that are in the files of the partitions, and how an old file of the journal is deleted: a megabyte at a time, so that nobody has to wait for that |
 | `vote.go` | the small file with a broker's vote. It also says whose folder this is, and whether the broker has lost its disk |
 | `hanging_disk.go` | what a broker does when its disk does not answer: it stops leading, and hangs up on everyone |
 | `copy.go` | how a broker catches up that is too far behind: the leader gives it a copy, and the copy takes the place of what the broker had |
