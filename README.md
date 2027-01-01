@@ -78,6 +78,10 @@ number its batches, so that a batch it has to send twice is stored once.
   the brokers has to show up there. And when all is well, nothing may look wrong.
 - A program sends messages at a fixed speed, and measures from outside how long clients really
   wait, also when a broker breaks down.
+- That program has found the slowest part, and now it is faster. When there is a lot to do, the
+  brokers tidy up their journals every few seconds, and everybody had to wait for the disk then.
+  With 100,000 messages a second to three brokers, 99 of 100 were stored within 84 ms, and now
+  it is 9 ms.
 
 "How several brokers agree" explains how it works, what happens when something
 breaks, and how all that is tested. "How fast it is" and "How long clients really wait"
@@ -330,6 +334,7 @@ All that is done on the side, and nobody should notice it. So the disk never get
 once. Whenever a megabyte of messages has come together in the file of a partition, the
 broker lets the disk take them (`portions.go`). When it is time for a checkpoint, there is
 not much left to do. The old file of the journal is deleted a megabyte at a time, too.
+"How long clients really wait" has the numbers, also those from before.
 
 ### Starting again
 
@@ -1637,14 +1642,18 @@ the disk are all on it.
 
 | | half | 99% | 99.9% | the longest |
 |---|---|---|---|---|
-| one broker, 1,000 messages a second | 0.55 ms | 2.17 ms | 4.06 ms | 5.81 ms |
-| one broker, 10,000 messages a second | 0.67 ms | 3.98 ms | 6.81 ms | 11.1 ms |
-| one broker, 50,000 messages a second | 1.37 ms | 6.95 ms | 55.6 ms | 77.7 ms |
-| one broker, 100,000 messages a second | 1.62 ms | 27.4 ms | 61.4 ms | 77.9 ms |
-| three brokers, 1,000 messages a second | 0.89 ms | 3.75 ms | 8.65 ms | 20.3 ms |
-| three brokers, 10,000 messages a second | 2.40 ms | 7.16 ms | 14.1 ms | 21.3 ms |
-| three brokers, 50,000 messages a second | 3.16 ms | 25.3 ms | 140 ms | 162 ms |
-| three brokers, 100,000 messages a second | 3.90 ms | 117 ms | 189 ms | 217 ms |
+| one broker, 1,000 messages a second | 0.33 ms | 0.96 ms | 7.83 ms | 25.3 ms |
+| one broker, 10,000 messages a second | 0.33 ms | 1.55 ms | 3.90 ms | 6.56 ms |
+| one broker, 50,000 messages a second | 0.79 ms | 4.06 ms | 7.60 ms | 16.2 ms |
+| one broker, 100,000 messages a second | 0.87 ms | 4.18 ms | 10.0 ms | 22.8 ms |
+| three brokers, 1,000 messages a second | 0.59 ms | 1.98 ms | 19.9 ms | 25.8 ms |
+| three brokers, 10,000 messages a second | 1.31 ms | 4.02 ms | 7.67 ms | 12.3 ms |
+| three brokers, 50,000 messages a second | 1.83 ms | 7.30 ms | 31.5 ms | 40.4 ms |
+| three brokers, 100,000 messages a second | 2.08 ms | 8.65 ms | 18.8 ms | 27.5 ms |
+
+Now and then the disk takes a nap of 20 to 40 ms. It does that even when no broker is running, but
+only a small program that writes something and waits for the disk, again and again. With 1,000
+messages a second such a nap is the longest wait, if there is one in these 20 seconds.
 
 A consumer that is waiting for messages has them at the same time as the sender has its answer.
 A worker of a share group has to wait longer. The brokers first write down who has a message, and
@@ -1653,15 +1662,16 @@ them had it:
 
 | | half | 99% | 99.9% | the longest |
 |---|---|---|---|---|
-| one broker, 1,000 messages a second | 0.93 ms | 3.67 ms | 6.29 ms | 9.94 ms |
-| one broker, 10,000 messages a second | 1.40 ms | 5.92 ms | 16.7 ms | 35.8 ms |
-| one broker, 50,000 messages a second | 2.35 ms | 11.4 ms | 59.6 ms | 72.2 ms |
-| three brokers, 1,000 messages a second | 1.92 ms | 6.04 ms | 10.1 ms | 17.5 ms |
-| three brokers, 10,000 messages a second | 4.35 ms | 10.9 ms | 17.9 ms | 24.8 ms |
-| three brokers, 50,000 messages a second | 5.58 ms | 38.8 ms | 185 ms | 206 ms |
+| one broker, 1,000 messages a second | 0.62 ms | 1.87 ms | 14.8 ms | 22.4 ms |
+| one broker, 10,000 messages a second | 0.66 ms | 2.35 ms | 6.16 ms | 17.0 ms |
+| one broker, 50,000 messages a second | 1.32 ms | 4.85 ms | 11.8 ms | 19.9 ms |
+| three brokers, 1,000 messages a second | 1.15 ms | 3.16 ms | 7.52 ms | 11.5 ms |
+| three brokers, 10,000 messages a second | 2.73 ms | 7.01 ms | 14.1 ms | 26.5 ms |
+| three brokers, 50,000 messages a second | 3.39 ms | 8.82 ms | 13.8 ms | 21.4 ms |
 
 **When something breaks.** Three brokers get 1,000 messages a second for 20 seconds. After 5
-seconds something happens to them, and 8 seconds later it is over. Each of these ten times:
+seconds something happens to them, and 8 seconds later it is over. Each of these ten times (on
+the day before the change that comes next; it makes no difference for these):
 
 | What happens | the longest wait | 99% | 99% of the requests alone |
 |---|---|---|---|
@@ -1689,16 +1699,43 @@ waits for 30 seconds (`request.timeout.ms`), and librdkafka for a whole minute
 (`socket.timeout.ms`), unless somebody tells them otherwise. This program waits for 30
 seconds, too, and with `-timeout 2s` it was over after 2 seconds.
 
-**What it has found.** Three brokers that get 50,000 messages a second store half of them
-within 3.16 ms. But one in a thousand has to wait for 140 ms or longer, and the longest wait
-of all five runs was 648 ms. No benchmark and no page has ever shown that. It happens when
-the journal has become so long that the brokers make a checkpoint. Then the disk has to take
-the messages of 64 MB of journal at once, and until it has them, everybody waits. I have
-tried it with a journal that is only a quarter as long (`-journal-size 16`). Then the
-longest wait is 70 to 90 ms instead of 170 to 210, but there is one every three seconds. And
-without a checkpoint there is none that is longer than 40 ms. Three brokers on one disk are
-the worst case, because all of them make their checkpoint at the same moment. This is what I
-want to make faster (see the plan).
+**What it has found.** When I ran this program for the first time, half of the messages were
+stored within a few milliseconds, as I had expected. But when three brokers got 50,000 messages a
+second, one in a thousand had to wait for more than 0.1 seconds. No benchmark and no page had ever
+shown that. It happened whenever the journal had become so long that the brokers made a checkpoint,
+and there were two reasons:
+
+- **The disk got the messages of 64 MB of journal at once.** Every message is written twice: to
+  the journal, and then to the file of its partition. Nobody waits until the disk has it in the
+  second place. So nobody had asked the disk to take it there, until a checkpoint needed all of
+  them. And as long as the disk was busy with that, it did not get to the end of the journal, where
+  the new messages were.
+- **Then 64 MB were deleted at once:** the old file of the journal. That took another 60 ms, and I
+  only saw it when the first reason was gone.
+
+Now the disk gets both in portions of a megabyte (`portions.go`). This is what it was before, and
+what it is now. I have measured both in turns, five times each for 20 seconds, and these are the
+middle values. (With 10,000 messages a second or less there is no difference. The journal does not
+get long enough in 20 seconds.)
+
+| | 99% before | 99% now | 99.9% before | 99.9% now | the longest before | the longest now |
+|---|---|---|---|---|---|---|
+| one broker, 50,000 messages a second | 5.31 ms | 4.06 ms | 36.6 ms | 7.60 ms | 52.5 ms | 16.2 ms |
+| one broker, 100,000 messages a second | 8.23 ms | 4.18 ms | 45.5 ms | 10.0 ms | 56.0 ms | 22.8 ms |
+| three brokers, 50,000 messages a second | 10.0 ms | 7.30 ms | 120 ms | 31.5 ms | 140 ms | 40.4 ms |
+| three brokers, 100,000 messages a second | 83.6 ms | 8.65 ms | 139 ms | 18.8 ms | 162 ms | 27.5 ms |
+| one broker, 50,000 messages a second, with a share group | 5.86 ms | 4.85 ms | 35.5 ms | 11.8 ms | 50.2 ms | 19.9 ms |
+| three brokers, 50,000 messages a second, with a share group | 14.8 ms | 8.82 ms | 120 ms | 13.8 ms | 139 ms | 21.4 ms |
+
+A copy for a broker that is far behind did the same. On this machine all three brokers share a
+disk, and when one of them got a copy of a gigabyte, clients had to wait for 0.29 to 0.32
+seconds at the end of it. Now it is 0.04 to 0.07 seconds. The price is that the copy takes 3.4
+seconds, and not 2.5.
+
+I have tried portions between a quarter of a megabyte and eight megabytes. With eight, 99 of 100
+messages take twice as long as with one, and with less than one it does not get any better. Databases
+do this, too. PostgreSQL has a [setting](https://www.postgresql.org/docs/current/wal-configuration.html)
+for how much comes together before the disk gets it (`checkpoint_flush_after`).
 
 **Is it right?** A program that measures can be wrong, too. So I have tried to catch it lying:
 
@@ -1707,9 +1744,9 @@ want to make faster (see the plan).
   The first one waits for the whole second, the last one for no time at all, and half of them
   for longer than half a second. The program says the same, to within 0.02 seconds.
 - I have sent the same messages at the same times with librdkafka, and measured that from
-  Python. With 1,000 messages a second to one broker, half of them were stored within 0.66 ms,
-  and 99 of 100 within 2.5 ms. The program says 0.55 and 2.2 ms. (librdkafka hands every
-  message from one thread to another and back, and that takes a moment.)
+  Python. With 1,000 messages a second to one broker, half of them were stored within 0.50 ms,
+  and 99 of 100 within 1.36 ms. In turns with that, this program said 0.41 and 1.34 ms.
+  (librdkafka hands every message from one thread to another and back, and that takes a moment.)
 - I have planted 20 mistakes in the program, one at a time: a clock that begins too late,
   messages that are left out, a client that forgets something. Its tests noticed every one.
 
@@ -2179,9 +2216,9 @@ Stage 5, running it like a real service:
       is well, no number may look wrong
 - [x] a program that sends messages at a fixed speed, and measures from outside how long
       clients really wait
+- [x] making the slowest part faster, with numbers from before and after. That was the
+      checkpoint: until the disk had the messages for it, everybody had to wait
 - [ ] a page with charts, and an alarm for what needs somebody
-- [ ] making the slowest part faster, with numbers from before and after. That is the
-      checkpoint: until the disk has the messages for it, everybody waits
 
 After that:
 
