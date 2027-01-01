@@ -258,22 +258,13 @@ func (s *topicStore) cutOff() error {
 // wait for these files, because the journal has the messages too.
 func (s *topicStore) makeSafe() error {
 	for _, t := range s.all() {
-		somethingNew := false
 		for _, partition := range t.partitions {
-			synced, err := partition.makeSafe()
-			if err != nil {
-				return err
-			}
-			somethingNew = somethingNew || synced
-		}
-		if somethingNew {
-			// One of the files may be new, and then the folder has to know it.
-			if err := syncDir(filepath.Join(s.dir, t.folder())); err != nil {
+			if err := partition.makeSafe(); err != nil {
 				return err
 			}
 		}
 	}
-	return syncDir(s.dir) // and one of the folders may be new
+	return syncDir(s.dir) // the folder of a topic may be new
 }
 
 // ---- finding topics ----

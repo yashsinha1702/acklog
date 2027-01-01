@@ -29,6 +29,21 @@ func reopen(t *testing.T, l *partitionLog) *partitionLog {
 	return openLog(t, l.path, l.size)
 }
 
+// asksDisk makes a log safe, and returns whether the disk had to do something for that.
+func asksDisk(t *testing.T, l *partitionLog) (asked bool) {
+	t.Helper()
+	sync := l.waitForDisk
+	l.waitForDisk = func(file *os.File) error {
+		asked = true
+		return sync(file)
+	}
+	defer func() { l.waitForDisk = sync }()
+	if err := l.makeSafe(); err != nil {
+		t.Errorf("making a log safe: %v", err)
+	}
+	return asked
+}
+
 // openLog opens the file of a partition, of which size bytes are in the
 // checkpoint.
 func openLog(t *testing.T, path string, size int64) *partitionLog {
@@ -110,8 +125,8 @@ func TestTheFileIsMadeForTheFirstBatch(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(l.path)); err == nil {
 		t.Errorf("the folder is there before there is a message")
 	}
-	if synced, err := l.makeSafe(); synced || err != nil {
-		t.Errorf("making an empty log safe: %v and error %v, want nothing to do", synced, err)
+	if asksDisk(t, l) {
+		t.Errorf("the disk was asked to have an empty log")
 	}
 	appendMessages(t, l, "a")
 	if size := fileSize(t, l.path); size != l.size || size == 0 {
@@ -489,19 +504,33 @@ func TestADamagedLogIsNotOpened(t *testing.T) {
 // ---- making a log safe ----
 
 // The checkpoint waits until the disk has the file. It has to do that only if
-// something was added since the last time.
+// something was added since the last time. The folder only matters when the file is new.
 func TestMakeSafeOnlyWhenThereIsSomethingNew(t *testing.T) {
+	realDir, folders := syncDir, 0
+	syncDir = func(dir string) error {
+		folders++
+		return realDir(dir)
+	}
+	defer func() { syncDir = realDir }()
+
 	l := newLog(t)
 	expect := func(when string, want bool) {
 		t.Helper()
-		if synced, err := l.makeSafe(); synced != want || err != nil {
-			t.Errorf("%s: waited for the disk: %v (error %v), want %v", when, synced, err, want)
+		// Whatever is not safe yet is not safe for a clone either.
+		if asked := asksDisk(t, l.clone()); asked != want {
+			t.Errorf("%s: a clone waited for the disk: %v, want %v", when, asked, want)
+		}
+		if asked := asksDisk(t, l); asked != want {
+			t.Errorf("%s: waited for the disk: %v, want %v", when, asked, want)
 		}
 	}
 	expect("nothing was ever added", false)
 	appendMessages(t, l, "a")
 	expect("after a batch", true)
 	expect("once more", false)
+	if folders != 2 {
+		t.Errorf("the log and its clone have made a new file safe, and they have waited for its folder %d times, want 2", folders)
+	}
 
 	batch := numbered(makeBatch("b"), 7, 0, 0)
 	appendBatch(l, bytes.Clone(batch))
@@ -522,11 +551,16 @@ func TestMakeSafeOnlyWhenThereIsSomethingNew(t *testing.T) {
 	l.waitForDisk = (*os.File).Sync
 	expect("after the one that came in the middle", true)
 	expect("once more", false)
+	if folders != 2 {
+		t.Errorf("the file is not new any more, and the log has waited for its folder %d more times", folders-2)
+	}
 
 	appendMessages(t, l, "e")
 	l.file.Close()
-	if _, err := l.makeSafe(); err == nil {
-		t.Errorf("a file that cannot be synced was called safe")
+	for range 2 {
+		if err := l.makeSafe(); err == nil {
+			t.Errorf("a file that cannot be synced was called safe")
+		}
 	}
 }
 
@@ -723,16 +757,16 @@ func TestALogAndItsClone(t *testing.T) {
 				t.Errorf("after batch %d the log has %d bytes and the clone %d, want %d and %d", i, l.length(), clone.length(), ends[i], ends[3])
 			}
 		}
-		if synced, err := clone.makeSafe(); !synced || err != nil {
-			t.Errorf("the disk was asked to have the copy: %t (error %v)", synced, err)
+		if !asksDisk(t, clone) {
+			t.Errorf("the disk was not asked to have the copy")
 		}
 
 		l.become(clone)
 		if got, end, err := l.read(0, 1000000, true); !bytes.Equal(got, contents) || end != 5 || err != nil {
 			t.Errorf("then the log has %d bytes up to offset %d (error %v), want %d bytes up to offset 5", len(got), end, err, len(contents))
 		}
-		if synced, err := l.makeSafe(); synced || err != nil {
-			t.Errorf("the disk was asked once more to have the copy: %t (error %v)", synced, err)
+		if asksDisk(t, l) {
+			t.Errorf("the disk was asked once more to have the copy")
 		}
 		// It knows the producers, and goes on as usual.
 		appendAgain(t, l, batches[0], 0)
@@ -816,8 +850,8 @@ func TestWhatIsLeftOfACopy(t *testing.T) {
 		if l.size != int64(len(good)) || l.end() != 2 {
 			t.Errorf("%s after two batches: %d bytes up to offset %d are left, want %d up to offset 2", what, l.size, l.end(), len(good))
 		}
-		if synced, err := l.makeSafe(); !synced || err != nil {
-			t.Errorf("%s after two batches: the disk was asked to have them: %t (error %v)", what, synced, err)
+		if !asksDisk(t, l) {
+			t.Errorf("%s after two batches: the disk was not asked to have them", what)
 		}
 
 		// The rest comes from the leader.

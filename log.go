@@ -35,16 +35,16 @@ type partitionLog struct {
 	waitForDisk func(*os.File) error // syncs the file; tests put their own in its place
 
 	// While consumers read, new batches arrive. They all come from one goroutine,
-	// and it is the only one that changes the fields below. It holds the mutex
-	// then, and so does everyone else who looks at them.
+	// and it is the only one that changes the fields below, except for safe. It holds
+	// the mutex then, and so does everyone else who looks at them.
 	//
 	// Nobody holds it while the disk works. A disk can take its time, and a
 	// consumer that wants something else should not have to wait for that.
 	mu         sync.Mutex
 	file       *os.File // nil until there is something to write
 	size       int64    // how many bytes the file holds
+	safe       int64    // how many of these the disk has for sure, see makeSafe
 	nextOffset int64    // the offset the next message will get
-	unsafe     bool     // something was written that no sync has covered yet, see makeSafe
 
 	// Where each batch starts in the file, in order. A consumer asks for
 	// messages by offset, and this list turns an offset into a place in the
@@ -93,6 +93,7 @@ func openPartitionLog(path string, size int64) (*partitionLog, error) {
 		file.Close()
 		return nil, fmt.Errorf("%s: stored messages are damaged: %w", path, err)
 	}
+	l.safe = size
 	return l, nil
 }
 
@@ -127,7 +128,7 @@ func (l *partitionLog) takeIn(batches io.Reader, size int64, write bool) error {
 			return fmt.Errorf("the batch at offset %d, position %d of the file: %w", l.nextOffset, l.size, err)
 		}
 		if !write {
-			l.note(info, int64(len(batch)), false)
+			l.note(info, int64(len(batch)))
 		} else if err := l.write(batch, info); err != nil {
 			return err
 		}
@@ -149,9 +150,8 @@ func (l *partitionLog) cutOff() error {
 	return nil
 }
 
-// note takes a batch that is now at the end of the file into the lists. isNew says
-// that it was just written, so the disk may not have it yet.
-func (l *partitionLog) note(info batchInfo, length int64, isNew bool) {
+// note takes a batch that is now at the end of the file into the lists.
+func (l *partitionLog) note(info batchInfo, length int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -159,7 +159,6 @@ func (l *partitionLog) note(info batchInfo, length int64, isNew bool) {
 	l.producers.remember(info, l.nextOffset)
 	l.size += length
 	l.nextOffset += info.messages
-	l.unsafe = l.unsafe || isNew
 }
 
 // readBatch reads the next batch. left is how many bytes there are from here on.
@@ -221,7 +220,7 @@ func (l *partitionLog) write(batch []byte, info batchInfo) error {
 	if _, err := writeAt(l.file, batch, l.size); err != nil {
 		return err
 	}
-	l.note(info, int64(len(batch)), true)
+	l.note(info, int64(len(batch)))
 	return nil
 }
 
@@ -244,22 +243,31 @@ func (l *partitionLog) makeFile() error {
 	return nil
 }
 
-// makeSafe waits until the disk has everything in the file. It returns whether
-// there was anything to wait for.
-//
-// Only a checkpoint needs this. It runs next to everything else, so batches
-// can be added while it waits. It may miss those, and the next checkpoint
-// takes care of them.
-func (l *partitionLog) makeSafe() (synced bool, err error) {
+// makeSafe waits until the disk has everything that is in the file now. More can be added
+// in the meantime, and the disk may or may not have that.
+func (l *partitionLog) makeSafe() error {
 	l.mu.Lock()
-	file, somethingNew := l.file, l.unsafe
-	l.unsafe = false
+	file, size, safe := l.file, l.size, l.safe
 	l.mu.Unlock()
-
-	if !somethingNew {
-		return false, nil
+	if safe == size {
+		return nil
 	}
-	return true, l.waitForDisk(file)
+
+	if err := l.waitForDisk(file); err != nil {
+		return err
+	}
+	if safe == 0 {
+		// The file may be new, and then the folder has to know it.
+		if err := syncDir(filepath.Dir(l.path)); err != nil {
+			return err
+		}
+	}
+
+	// Only now others can rely on it.
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.safe = max(l.safe, size)
+	return nil
 }
 
 // read returns the batches from the one that holds the given offset onward:
@@ -392,7 +400,7 @@ func (l *partitionLog) clone() *partitionLog {
 
 	c := newPartitionLog(l.path)
 	c.waitForDisk = l.waitForDisk
-	c.file, c.size, c.nextOffset, c.unsafe = l.file, l.size, l.nextOffset, l.unsafe
+	c.file, c.size, c.safe, c.nextOffset = l.file, l.size, l.safe, l.nextOffset
 	c.batches = slices.Clip(l.batches) // so the next one goes into a list of its own
 	for id, p := range l.producers {
 		c.producers[id] = &producerState{epoch: p.epoch, batches: slices.Clone(p.batches)}
@@ -416,7 +424,7 @@ func (l *partitionLog) salvage(closing <-chan struct{}) error {
 	if err != nil {
 		return err
 	}
-	l.file, l.unsafe = file, true // nobody knows whether the disk has it
+	l.file = file // l.safe stays 0, because nobody knows whether the disk has any of it
 	l.takeIn(bufio.NewReaderSize(untilClosed{file, closing}, 256*1024), stat.Size(), false)
 	return nil
 }
@@ -445,7 +453,7 @@ func (l *partitionLog) become(c *partitionLog) {
 	} else if l.file != c.file {
 		c.file.Close() // there was no file at first, and then each of them has opened it
 	}
-	l.size, l.nextOffset, l.unsafe = c.size, c.nextOffset, c.unsafe
+	l.size, l.safe, l.nextOffset = c.size, c.safe, c.nextOffset
 	l.batches, l.producers = c.batches, c.producers
 }
 

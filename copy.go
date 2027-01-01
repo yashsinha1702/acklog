@@ -58,7 +58,6 @@ import (
 	"log"
 	"math"
 	"net"
-	"path/filepath"
 	"time"
 )
 
@@ -323,18 +322,8 @@ func (c *incomingCopy) makeSafe() error {
 	for _, t := range c.topics {
 		logs = append(logs, t.partitions...)
 	}
-	folders := make(map[string]bool)
 	for _, l := range logs {
-		somethingNew, err := l.makeSafe()
-		if err != nil {
-			return err
-		}
-		if somethingNew {
-			folders[filepath.Dir(l.path)] = true
-		}
-	}
-	for folder := range folders {
-		if err := syncDir(folder); err != nil {
+		if err := l.makeSafe(); err != nil {
 			return err
 		}
 	}

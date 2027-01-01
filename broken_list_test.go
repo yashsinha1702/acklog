@@ -124,7 +124,7 @@ var mistakes = []mistake{
 		what:   "a checkpoint does not wait until the disk has the messages",
 		harm:   "It says how long the files with the messages are. After a power cut they are shorter, and the broker cannot start.",
 		breaks: []string{"stays up"},
-		lines:  []wrongLine{{"log.go", `file, somethingNew := l.file, l.unsafe`, `file, somethingNew := l.file, false`}},
+		lines:  []wrongLine{{"log.go", `if safe == size {`, `if true {`}},
 	},
 	{
 		what:   "a broker that follows leaves out one change in a thousand",
