@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -706,15 +708,23 @@ func newLastStep(t *testing.T) *lastStep {
 // powerCut.
 type weakDisk struct {
 	t       *testing.T
+	mu      sync.Mutex                        // several goroutines can use the disk at the same time
 	files   map[uint64][]byte                 // what is in every file, by the number that the file has for good, whatever its name is
 	folders map[string]map[string]fs.FileInfo // the names in every folder
+	open    map[uint64]*os.File               // these files, so that none of their numbers is used again when they are deleted
 	moment  func()                            // called before and after every sync
+	takes   time.Duration                     // how long the sync of a file takes at most
 }
 
 // newWeakDisk returns a disk that has everything that is in a folder now.
 func newWeakDisk(t *testing.T, dir string) *weakDisk {
 	t.Helper()
-	d := &weakDisk{t: t, files: make(map[uint64][]byte), folders: make(map[string]map[string]fs.FileInfo), moment: func() {}}
+	d := &weakDisk{t: t, files: make(map[uint64][]byte), folders: make(map[string]map[string]fs.FileInfo), open: make(map[uint64]*os.File), moment: func() {}}
+	t.Cleanup(func() {
+		for _, file := range d.open {
+			file.Close()
+		}
+	})
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -739,29 +749,59 @@ func numberOf(file fs.FileInfo) uint64 {
 	return file.Sys().(*syscall.Stat_t).Ino
 }
 
+// syncFile takes what is in the file now. It is only safe in the end.
 func (d *weakDisk) syncFile(file *os.File) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.moment()
-	defer d.moment()
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
-	d.files[numberOf(info)], err = io.ReadAll(io.NewSectionReader(file, 0, info.Size()))
-	return err
+	contents, err := io.ReadAll(io.NewSectionReader(file, 0, info.Size()))
+	if err != nil {
+		return err
+	}
+
+	d.mu.Unlock()
+	time.Sleep(rand.N(d.takes + 1))
+	d.mu.Lock()
+	d.files[numberOf(info)] = contents
+	d.moment()
+	return nil
 }
 
 func (d *weakDisk) syncDir(dir string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.moment()
 	defer d.moment()
-	names := make(map[string]fs.FileInfo)
 	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	names := make(map[string]fs.FileInfo)
 	for _, entry := range entries {
-		if names[entry.Name()], err = entry.Info(); err != nil {
-			break
+		file, err := os.Open(filepath.Join(dir, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // it was deleted just now
+		}
+		if err != nil {
+			return err
+		}
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		names[entry.Name()] = info
+		if d.open[numberOf(info)] == nil {
+			d.open[numberOf(info)] = file
+		} else {
+			file.Close()
 		}
 	}
 	d.folders[dir] = names
-	return err
+	return nil
 }
 
 // powerCut puts what is left of a folder into another one, if the power goes out

@@ -2,9 +2,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -192,4 +196,87 @@ func TestClosingWaitsForThePortion(t *testing.T) {
 	}
 	finish <- nil
 	<-closed
+}
+
+// ---- power cuts ----
+
+// The power can go out at any moment. What was answered before that is there when the broker
+// starts again. And what it has then is never a mixture: it is what it had after one of the
+// changes. Without waiting for the disk, the second promise is still true.
+//
+// The disk here has only what it was told to keep. So this test notices if the broker relies on a
+// file, or on its name, before the disk has it.
+func TestThePowerGoesOutAtAnyMoment(t *testing.T) {
+	captureLog(t)
+	usePortions(t, 200) // two or three batches
+	for _, syncWrites := range []bool{true, false} {
+		powerCuts(t, syncWrites)
+	}
+}
+
+func powerCuts(t *testing.T, syncWrites bool) {
+	dir := t.TempDir()
+	disk := newWeakDisk(t, dir)
+	disk.takes = 5 * time.Millisecond
+	realFile, realDir := syncFile, syncDir
+	syncFile, syncDir = disk.syncFile, disk.syncDir
+	defer func() { syncFile, syncDir = realFile, realDir }()
+
+	type powerCut struct {
+		left     string // what is left of the folder
+		answered int    // the last change that was answered before
+	}
+	var cuts []powerCut
+	var answered atomic.Int64
+	disk.moment = func() {
+		for _, fast := range []bool{false, true} {
+			cut := powerCut{left: t.TempDir(), answered: int(answered.Load())}
+			disk.powerCut(dir, cut.left, fast)
+			cuts = append(cuts, cut)
+		}
+	}
+
+	st := openTestStorage(t, dir, syncWrites)
+	st.journal.setSize(1000)
+	had := []string{contentsOf(t, st)} // what there was after each change
+	note := func() {
+		had = append(had, contentsOf(t, st))
+		if syncWrites {
+			answered.Add(1)
+		}
+	}
+	for i := range 120 {
+		topic := fmt.Sprint("topic ", i/20)
+		if i%20 == 0 {
+			mustCreate(t, st.topics, topic, 3)
+			note()
+		}
+		store(t, st.topics, topic, int32(i*i%3), fmt.Sprint("message ", i))
+		note()
+		if !syncWrites {
+			time.Sleep(disk.takes) // or it would all be over before the first checkpoint
+		}
+	}
+	st.close()
+
+	syncFile, syncDir = func(*os.File) error { return nil }, func(string) error { return nil } // this is only to save time
+	withCheckpoint := 0
+	for i, cut := range cuts {
+		if exists(filepath.Join(cut.left, checkpointFileName)) {
+			withCheckpoint++
+		}
+		st := openTestStorage(t, cut.left, syncWrites)
+		if got := contentsOf(t, st); !slices.Contains(had[cut.answered:], got) {
+			t.Errorf("waiting for the disk: %t; power cut %d of %d came after change %d was answered, and then there is\n%s\nafter that change there was\n%s",
+				syncWrites, i, len(cuts), cut.answered, got, had[cut.answered])
+		}
+		st.close()
+		if t.Failed() {
+			break
+		}
+	}
+	if withCheckpoint < len(cuts)/2 {
+		t.Errorf("waiting for the disk: %t; there was a checkpoint at only %d of %d power cuts, too few for this test to mean much", syncWrites, withCheckpoint, len(cuts))
+	}
+	t.Logf("waiting for the disk: %t; %d power cuts, %d of them with a checkpoint", syncWrites, len(cuts), withCheckpoint)
 }
