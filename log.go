@@ -43,7 +43,7 @@ type partitionLog struct {
 	mu         sync.Mutex
 	file       *os.File // nil until there is something to write
 	size       int64    // how many bytes the file holds
-	safe       int64    // how many of these the disk has for sure, see makeSafe
+	safe       int64    // how many of these the disk has for sure, see portions.go
 	nextOffset int64    // the offset the next message will get
 
 	// Where each batch starts in the file, in order. A consumer asks for
@@ -241,6 +241,14 @@ func (l *partitionLog) makeFile() error {
 	defer l.mu.Unlock()
 	l.file = file
 	return nil
+}
+
+// hasPortion says whether the disk does not have so much of the file yet that it is time
+// for a portion (portions.go).
+func (l *partitionLog) hasPortion() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.size-l.safe >= portionSize
 }
 
 // makeSafe waits until the disk has everything that is in the file now. More can be added

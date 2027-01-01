@@ -53,7 +53,8 @@ func (st *storage) takeCheckpoint(number, term int64) (store func() error) {
 	checkpoint := st.noteEverything(number, term)
 	return func() error {
 		// The checkpoint will say that the messages up to here are in the
-		// files of their partitions. So the disk has to have them first.
+		// files of their partitions. So the disk has to have them first. It
+		// has most of them already (portions.go).
 		if err := st.topics.makeAllSafe(); err != nil {
 			return err
 		}

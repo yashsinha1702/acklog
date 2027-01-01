@@ -965,6 +965,7 @@ func TestMessagesStayHiddenUntilTheDiskHasThem(t *testing.T) {
 // first of them once more, in an empty storage, and compares the two.
 func TestEverythingFitsTogetherAfterACrash(t *testing.T) {
 	captureLog(t)
+	usePortions(t, 1) // and later more, see open
 	totals := make(map[string]int)
 	for seed := int64(1); seed <= 15; seed++ {
 		g := &crashGame{t: t, random: rand.New(rand.NewSource(seed)), totals: totals}
@@ -1001,6 +1002,7 @@ type crashGame struct {
 
 // open starts the broker in a folder.
 func (g *crashGame) open(dir string) {
+	portionSize = int64(1 + g.random.Intn(3000))
 	st := openTestStorage(g.t, dir, true)
 	st.journal.files.waitForDisk = func(*os.File) error { return nil } // the disk is pretended here
 	st.journal.setSize(int64(1000 + g.random.Intn(5000)))

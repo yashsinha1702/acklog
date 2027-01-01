@@ -36,6 +36,7 @@ type brokerSettings struct {
 	Addresses   []string
 	Dir         string
 	JournalSize int64
+	PortionSize int64
 	OnDisk      string // the file in which it notes how much its disk has of every file
 	LockTime    time.Duration
 	Page        string // the address on which it shows how it is doing
@@ -105,6 +106,7 @@ func beABroker(settings string) {
 		waitForDisk()
 		return file.WriteAt(p, at)
 	}
+	portionSize = s.PortionSize
 
 	all, err := newCluster(s.ID, s.Addresses, killTick)
 	if err != nil {
@@ -408,7 +410,9 @@ func (g *killGame) start(i int) {
 		return
 	}
 	journalSize := []int64{3_000, 20_000, 200_000}[rand.IntN(3)]
-	settings, err := json.Marshal(brokerSettings{ID: i + 1, Addresses: g.addresses, Dir: g.dataDir(i), JournalSize: journalSize, OnDisk: g.onDisk(i), LockTime: killLockTime, Page: g.pages.addresses[i]})
+	portionSize := []int64{10_000, 50_000, 1_000_000}[rand.IntN(3)]
+	settings, err := json.Marshal(brokerSettings{ID: i + 1, Addresses: g.addresses, Dir: g.dataDir(i), JournalSize: journalSize, PortionSize: portionSize,
+		OnDisk: g.onDisk(i), LockTime: killLockTime, Page: g.pages.addresses[i]})
 	if err != nil {
 		g.t.Fatal(err)
 	}
