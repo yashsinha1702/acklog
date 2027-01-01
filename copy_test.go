@@ -149,9 +149,7 @@ func TestABrokerThatWasAwayForTooLong(t *testing.T) {
 		fmt.Sprintf("this broker is too far behind, and gets a copy from broker %d", leader),
 		"the copy was complete",
 	} {
-		if !strings.Contains(lines.String(), want) {
-			t.Errorf("nobody has logged %q", want)
-		}
+		eventually(t, fmt.Sprintf("somebody logs %q", want), func() bool { return strings.Contains(lines.String(), want) })
 	}
 	// Only what it did not have was sent. (On a busy computer the broker may have to
 	// try more than once.)
