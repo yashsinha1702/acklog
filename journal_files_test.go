@@ -624,6 +624,7 @@ func (f *journalFiles) after(entries []entry, number int64) []entry {
 // also in the middle of a write.
 func TestJournalFilesInAGame(t *testing.T) {
 	captureLog(t)
+	usePortions(t, 30)
 	totals := make(map[string]int)
 	for seed := range int64(60) {
 		g := &filesGame{t: t, dice: rand.New(rand.NewSource(seed)), totals: totals}
@@ -632,7 +633,7 @@ func TestJournalFilesInAGame(t *testing.T) {
 			t.Fatalf("this was game %d", seed)
 		}
 	}
-	for _, what := range []string{"added", "replaced", "next file", "next file with changes that do not count yet", "checkpoint stored", "restart", "killed while writing", "old changes were still there", "written again"} {
+	for _, what := range []string{"added", "replaced", "next file", "next file with changes that do not count yet", "checkpoint stored", "restart", "killed while writing", "killed while deleting", "old changes were still there", "written again"} {
 		if totals[what] < 60 {
 			t.Errorf("%q came up %d times, too few for this test to mean much", what, totals[what])
 		}
@@ -742,7 +743,7 @@ func (g *filesGame) add(first int64) {
 }
 
 // goOn begins a checkpoint, and the next file with it. Now and then the broker
-// is killed before the checkpoint is stored.
+// is killed before the checkpoint is stored, or while it deletes the old file.
 func (g *filesGame) goOn() {
 	if g.counts < g.files.first {
 		return // the file has nothing in it that could go into a checkpoint
@@ -759,7 +760,20 @@ func (g *filesGame) goOn() {
 	if g.dice.Intn(4) > 0 {
 		g.totals["checkpoint stored"]++
 		g.checkpoint = g.next
+		portions := g.dice.Intn(5)
+		syncFile = func(*os.File) error {
+			if portions--; portions < 0 {
+				return errors.New("the broker was killed")
+			}
+			return nil
+		}
 		g.files.deleteOld(g.checkpoint)
+		syncFile = (*os.File).Sync
+		if portions < 0 {
+			g.totals["killed while deleting"]++
+			g.files.close()
+			g.open(g.dir)
+		}
 	}
 }
 

@@ -1,5 +1,7 @@
 package main
 
+import "os"
+
 // When a batch counts, it is written to the file of its partition. Nobody waits until the
 // disk has it there, because the disk has it in the journal already (journal.go). Only a
 // checkpoint needs these files to be safe: after it, the journal forgets the messages.
@@ -15,6 +17,9 @@ package main
 // broker has it synced on the side, and nobody waits for that. This is done for one file
 // at a time, so there is never much on its way to the disk. When it is time for a checkpoint,
 // there is not much left to do.
+//
+// Deleting is work for the disk, too. After a checkpoint an old file of the journal is not
+// needed any more, and that one goes in portions as well, from its end to its beginning.
 
 // portionSize is how big a portion is, in bytes. If it is much bigger, clients notice it. If it
 // is much smaller, the disk is busier than it needs to be. Tests have their own.
@@ -66,6 +71,38 @@ func (s *topicStore) sync(l *partitionLog) error {
 	}
 	if err := l.makeSafe(); err != nil {
 		return s.journal.fail(err)
+	}
+	return nil
+}
+
+// deleteInPortions deletes an old file of the journal. If the broker is stopped in the middle
+// of that, a piece of the file is left. It does no harm, and it is deleted at the next start.
+func deleteInPortions(path string) error {
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	err = shrink(file)
+	file.Close()
+	if err != nil {
+		return err
+	}
+	return os.Remove(path)
+}
+
+// shrink cuts one portion after the other off the end of a file, until there is only one left.
+func shrink(file *os.File) error {
+	stat, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	for size := stat.Size() - portionSize; size > 0; size -= portionSize {
+		if err := file.Truncate(size); err != nil {
+			return err
+		}
+		if err := syncFile(file); err != nil {
+			return err
+		}
 	}
 	return nil
 }

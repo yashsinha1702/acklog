@@ -335,3 +335,49 @@ func TestACopyComesInPortions(t *testing.T) {
 		t.Errorf("the copy came in %d portions, want more than 20", portions)
 	}
 }
+
+// ---- deleting ----
+
+func TestDeletingInPortions(t *testing.T) {
+	usePortions(t, 1000)
+	var sizes []int64
+	var diskFails error
+	syncFile = func(file *os.File) error {
+		sizes = append(sizes, fileSize(t, file.Name()))
+		return diskFails
+	}
+	t.Cleanup(func() { syncFile = (*os.File).Sync })
+
+	path := filepath.Join(t.TempDir(), "old")
+	for _, c := range []struct {
+		size int
+		want []int64
+	}{
+		{0, nil},
+		{1000, nil},
+		{1001, []int64{1}},
+		{3500, []int64{2500, 1500, 500}},
+	} {
+		if err := os.WriteFile(path, make([]byte, c.size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sizes = nil
+		if err := deleteInPortions(path); err != nil || !slices.Equal(sizes, c.want) {
+			t.Errorf("a file with %d bytes was deleted by making it shorter: %v (error %v), want %v", c.size, sizes, err, c.want)
+		}
+		if exists(path) {
+			t.Errorf("a file with %d bytes is still there", c.size)
+		}
+	}
+
+	if err := deleteInPortions(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("deleting a file that is not there gives the error %v", err)
+	}
+	if err := os.WriteFile(path, make([]byte, 3500), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diskFails = errors.New("the disk is on fire")
+	if err := deleteInPortions(path); err != diskFails {
+		t.Errorf("the disk has failed, and deleting a file gives the error %v", err)
+	}
+}

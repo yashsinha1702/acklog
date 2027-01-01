@@ -38,8 +38,8 @@ package main
 // they are copied into it. So once the disk has the checkpoint, the broker does
 // not need the old file any more.
 //
-// It deletes the old file then, if there are no other brokers. If there are, it
-// keeps one old file. Another broker may be a little slower, and still need
+// It deletes the old file then (portions.go), if there are no other brokers. If there
+// are, it keeps one old file. Another broker may be a little slower, and still need
 // something from there.
 //
 // # After a copy
@@ -206,7 +206,7 @@ func (f *journalFiles) deleteOld(checkpoint int64) (oldest int64) {
 	files, err := f.list()
 	needed := slices.Index(files, checkpoint+1)
 	for len(files) > 0 && needed > f.keepOld && err == nil {
-		if err = os.Remove(f.pathOf(files[0])); err == nil {
+		if err = deleteInPortions(f.pathOf(files[0])); err == nil {
 			files, needed = files[1:], needed-1
 		}
 	}
