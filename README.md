@@ -1180,11 +1180,11 @@ The rest does have a network, a disk and a clock (`journal.go`,
    they are right. In the end all three brokers need to have the same messages, and every
    message that a client was told is stored has to be there, once, where the client was
    told. Every run of the tests does that for six seconds. In a run of an hour, the leader
-   changed 1,848 times, the weather was bad 3,441 times, and 296 disks were lost. Brokers
-   got 751 copies, after 399 tries that were interrupted. 361,465 messages were stored. None
-   got lost, and none was there twice. The share groups were handed messages 450,892 times,
-   and finished or gave up on every single one. In the consumer group, 3,799 times a member
-   got partitions, and 1,181 times one kept them when there was a new leader.
+   changed 1,784 times, the weather was bad 3,367 times, and 275 disks were lost. Brokers
+   got 765 copies, after 426 tries that were interrupted. 491,874 messages were stored. None
+   got lost, and none was there twice. The share groups were handed messages 594,268 times,
+   and finished or gave up on every single one. In the consumer group, 4,193 times a member
+   got partitions, and 1,065 times one kept them when there was a new leader.
 8. **Real clients** (`compat/failover_*`), see "How clients find the leader". Once I let
    them work for 40 minutes, while something bad happened to one of the brokers every ten
    seconds. None of 587,246 messages got lost, or was there twice. And in the end the brokers
@@ -1257,7 +1257,7 @@ was wrong with the brokers at that moment. From that it writes a report.
   for clients, and the first one is: a message that a client was told is stored is there in
   the end. The other four are for somebody who looks after the brokers, see "How a broker
   shows how it is doing". The report says how often each of them was checked.
-- **What was wrong meanwhile.** That 361,465 messages were stored says nothing about a
+- **What was wrong meanwhile.** That 491,874 messages were stored says nothing about a
   leader that loses its disk, unless one has lost it at just that moment. So there is a
   table with a row for everything that can go wrong, and a column for every promise. If
   something has not come up, the cell says **never**.
@@ -1266,7 +1266,7 @@ was wrong with the brokers at that moment. From that it writes a report.
 - **What the pages said.** It says how often something was wrong for longer than a second,
   what looked wrong on the pages then, and after how long.
 - **What was not tested.** First it lists the empty cells once more, in words. In this run
-  there is one. Then comes what the test cannot say anything about, for example because all
+  there is none. Then comes what the test cannot say anything about, for example because all
   brokers run on one computer.
 
 If the test finds nothing, is that a good sign, or is it a bad test? To find out, it also
