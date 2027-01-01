@@ -54,7 +54,7 @@ func (st *storage) takeCheckpoint(number, term int64) (store func() error) {
 	return func() error {
 		// The checkpoint will say that the messages up to here are in the
 		// files of their partitions. So the disk has to have them first.
-		if err := st.topics.makeSafe(); err != nil {
+		if err := st.topics.makeAllSafe(); err != nil {
 			return err
 		}
 		return st.storeCheckpoint(checkpoint)

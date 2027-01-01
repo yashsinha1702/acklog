@@ -501,7 +501,7 @@ func fillBench(b *testing.B, server *Server, batch []byte, times int) {
 			b.Fatalf("filling the partition: %v", err)
 		}
 	}
-	if err := server.topics.makeSafe(); err != nil {
+	if err := server.topics.makeAllSafe(); err != nil {
 		b.Fatalf("filling the partition: %v", err)
 	}
 }

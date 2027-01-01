@@ -244,7 +244,8 @@ func (l *partitionLog) makeFile() error {
 }
 
 // makeSafe waits until the disk has everything that is in the file now. More can be added
-// in the meantime, and the disk may or may not have that.
+// in the meantime, and the disk may or may not have that. The store of the topics calls
+// this, for one file at a time.
 func (l *partitionLog) makeSafe() error {
 	l.mu.Lock()
 	file, size, safe := l.file, l.size, l.safe

@@ -68,6 +68,9 @@ type topicStore struct {
 	// The batch that carryOutBatch is working on. It is kept so that the next
 	// one can use the memory again. Only the journal's goroutine uses it.
 	batch []byte
+
+	// Held while the disk takes what is in the file of a partition.
+	syncing sync.Mutex
 }
 
 func newTopicStore(dir string, j *journal) *topicStore {
@@ -253,18 +256,41 @@ func (s *topicStore) cutOff() error {
 	return nil
 }
 
-// makeSafe waits until the disk has all messages that are in the files of the
-// partitions. This is for checkpoints. The rest of the time nobody has to
-// wait for these files, because the journal has the messages too.
-func (s *topicStore) makeSafe() error {
+// makeSafe waits until the disk has everything that is in the file of a partition.
+func (s *topicStore) makeSafe(l *partitionLog) error {
+	s.syncing.Lock()
+	defer s.syncing.Unlock()
+	return s.sync(l)
+}
+
+// makeAllSafe waits until the disk has all messages that are in the files of the partitions.
+// This is for checkpoints.
+func (s *topicStore) makeAllSafe() error {
 	for _, t := range s.all() {
 		for _, partition := range t.partitions {
-			if err := partition.makeSafe(); err != nil {
+			if err := s.makeSafe(partition); err != nil {
 				return err
 			}
 		}
 	}
-	return syncDir(s.dir) // the folder of a topic may be new
+	// The folder of a topic may be new. So is the next file of the journal, and with
+	// -fsync=false nobody has waited for that one yet.
+	return syncDir(s.dir)
+}
+
+// sync does the work for the others. The caller holds the lock.
+//
+// If the disk fails once, that is the end, because nobody knows what it has then. It would be
+// wrong to ask again: the operating system reports such a failure only once, and the next time
+// it says that all is well.
+func (s *topicStore) sync(l *partitionLog) error {
+	if err := s.journal.failure(); err != nil {
+		return err
+	}
+	if err := l.makeSafe(); err != nil {
+		return s.journal.fail(err)
+	}
+	return nil
 }
 
 // ---- finding topics ----

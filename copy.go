@@ -313,29 +313,25 @@ func (c *incomingCopy) newTopic(note topicNote, topics *topicStore, closing <-ch
 	return t, nil
 }
 
-// makeSafe waits until the disk has all messages that have come with the copy.
-func (c *incomingCopy) makeSafe() error {
-	var logs []*partitionLog
+// logs returns all logs that the messages of the copy are in.
+func (c *incomingCopy) logs() (all []*partitionLog) {
 	for _, clone := range c.clones {
-		logs = append(logs, clone)
+		all = append(all, clone)
 	}
 	for _, t := range c.topics {
-		logs = append(logs, t.partitions...)
+		all = append(all, t.partitions...)
 	}
-	for _, l := range logs {
-		if err := l.makeSafe(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return all
 }
 
 // switchTo puts a copy in the place of what this broker has, now that it is
 // complete. It returns whether it did that.
 func (st *storage) switchTo(checkpoint entry, c *incomingCopy) (used bool, err error) {
 	j := st.journal
-	if err := c.makeSafe(); err != nil { // this can take a while
-		return false, j.fail(err)
+	for _, l := range c.logs() { // this can take a while
+		if err := st.topics.makeSafe(l); err != nil {
+			return false, err
+		}
 	}
 
 	j.atWork.Lock()

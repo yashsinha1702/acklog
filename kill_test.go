@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -93,14 +92,13 @@ func beABroker(settings string) {
 		log.Fatal(err)
 	}
 	syncFile = func(file *os.File) error {
-		began := time.Now()
 		stat, err := file.Stat()
 		if err != nil {
 			return err
 		}
 		time.Sleep(now.Load().SlowSyncs + rand.N(3*time.Millisecond))
 		waitForDisk()
-		_, err = fmt.Fprintln(notes, strings.TrimSuffix(file.Name(), "~new"), stat.Size(), began.UnixNano())
+		_, err = fmt.Fprintln(notes, strings.TrimSuffix(file.Name(), "~new"), stat.Size())
 		return err
 	}
 	writeAt = func(file *os.File, p []byte, at int64) (int, error) {
@@ -838,29 +836,17 @@ func (g *killGame) damage(i int) {
 }
 
 // confirmed reads the notes of a broker, and returns how many bytes of each file its disk
-// has confirmed.
-//
-// A broker can wait for the same file twice at the same time: once for a checkpoint, and
-// once for a copy. The wait that has begun first may be over last. So every note says when
-// its wait has begun, and what counts is the one that has begun last.
+// has confirmed. A broker never waits twice for the same file at the same time, so the last
+// note about a file counts.
 func confirmed(notes string) map[string]int64 {
-	sizes, latest := make(map[string]int64), make(map[string]int64)
+	sizes := make(map[string]int64)
 	for note := range strings.Lines(notes) {
 		var path string
-		var size, began int64
-		fmt.Sscan(note, &path, &size, &began)
-		if began > latest[path] {
-			sizes[path], latest[path] = size, began
-		}
+		var size int64
+		fmt.Sscan(note, &path, &size)
+		sizes[path] = size
 	}
 	return sizes
-}
-
-func TestTheLastWaitForTheDiskCounts(t *testing.T) {
-	got := confirmed("a 10 1\nb 30 3\nb 20 2\na 5 4\n")
-	if want := map[string]int64{"a": 5, "b": 30}; !maps.Equal(got, want) {
-		t.Errorf("the disk has confirmed %v, want %v", got, want)
-	}
 }
 
 // noteCheckpoint is called when a broker is about to start. It only goes by those
@@ -875,7 +861,7 @@ func (g *killGame) noteCheckpoint(i int) {
 	}
 	var notes []byte
 	for _, path := range paths {
-		notes = fmt.Appendln(notes, path, sizes[path], time.Now().UnixNano())
+		notes = fmt.Appendln(notes, path, sizes[path])
 	}
 	file, err := os.OpenFile(g.onDisk(i), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err == nil {
