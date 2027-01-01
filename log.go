@@ -108,31 +108,38 @@ func (l *partitionLog) load(size int64) error {
 		return fmt.Errorf("the file has %d bytes, and it should have %d", stat.Size(), size)
 	}
 	contents := bufio.NewReaderSize(io.NewSectionReader(l.file, 0, size), int(min(size, 256*1024)))
-	return l.takeIn(contents, size, false)
+	return l.takeIn(contents, size)
 }
 
-// takeIn reads batches until the log is this long. They come out of its own file
-// when the broker starts, or from another broker (copy.go). In the second case
-// they have to be written as well.
-func (l *partitionLog) takeIn(batches io.Reader, size int64, write bool) error {
+// takeIn reads the batches that are in the file already, until the log is this long.
+func (l *partitionLog) takeIn(batches io.Reader, size int64) error {
 	for l.size < size {
-		batch, err := readBatch(batches, size-l.size)
-		if err != nil {
-			return err
-		}
-		info, err := checkBatch(batch)
-		if err == nil && info.baseOffset != l.nextOffset {
-			err = fmt.Errorf("it says that it starts at offset %d", info.baseOffset)
-		}
-		if err != nil {
-			return fmt.Errorf("the batch at offset %d, position %d of the file: %w", l.nextOffset, l.size, err)
-		}
-		if !write {
-			l.note(info, int64(len(batch)))
-		} else if err := l.write(batch, info); err != nil {
+		if err := l.takeNext(batches, size, false); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// takeNext reads the next batch for a log that is going to be this long. It comes out
+// of the log's own file, or from another broker (copy.go). In the second case it has
+// to be written as well.
+func (l *partitionLog) takeNext(batches io.Reader, size int64, write bool) error {
+	batch, err := readBatch(batches, size-l.size)
+	if err != nil {
+		return err
+	}
+	info, err := checkBatch(batch)
+	if err == nil && info.baseOffset != l.nextOffset {
+		err = fmt.Errorf("it says that it starts at offset %d", info.baseOffset)
+	}
+	if err != nil {
+		return fmt.Errorf("the batch at offset %d, position %d of the file: %w", l.nextOffset, l.size, err)
+	}
+	if write {
+		return l.write(batch, info)
+	}
+	l.note(info, int64(len(batch)))
 	return nil
 }
 
@@ -434,7 +441,7 @@ func (l *partitionLog) salvage(closing <-chan struct{}) error {
 		return err
 	}
 	l.file = file // l.safe stays 0, because nobody knows whether the disk has any of it
-	l.takeIn(bufio.NewReaderSize(untilClosed{file, closing}, 256*1024), stat.Size(), false)
+	l.takeIn(bufio.NewReaderSize(untilClosed{file, closing}, 256*1024), stat.Size())
 	return nil
 }
 

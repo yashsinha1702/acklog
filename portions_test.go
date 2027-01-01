@@ -280,3 +280,58 @@ func powerCuts(t *testing.T, syncWrites bool) {
 	}
 	t.Logf("waiting for the disk: %t; %d power cuts, %d of them with a checkpoint", syncWrites, len(cuts), withCheckpoint)
 }
+
+// ---- copies ----
+
+// The messages of a copy come in portions as well. And when the disk has failed, the
+// broker does not go on with the copy.
+func TestACopyComesInPortions(t *testing.T) {
+	captureLog(t)
+	usePortions(t, 1000)
+	notes := make(chan string, 1000)
+	syncFile = func(file *os.File) error {
+		if strings.HasSuffix(file.Name(), "0.log") {
+			stat, err := file.Stat()
+			if err != nil {
+				return err
+			}
+			notes <- fmt.Sprintln(file.Name(), stat.Size())
+		}
+		return nil
+	}
+	t.Cleanup(func() { syncFile = (*os.File).Sync })
+
+	c := newTestCluster(t, 3)
+	c.journalSize = 1000
+	c.startAll()
+	leader := c.waitForLeader()
+	mustCreate(t, c.storage(leader).topics, "orders", 1)
+	away := leader%3 + 1
+	c.stop(away)
+	storeMany(t, c.storage(leader), "orders", 0, 300)
+	c.letItForget(leader, lastChange(t, c.dirs[away-1]))
+	for len(notes) > 0 {
+		<-notes
+	}
+	c.start(away)
+	c.expectCopies(leader)
+	c.stop(away)
+
+	before, portions, batch := int64(0), 0, int64(len(makeBatch("message 100 of many")))
+	for len(notes) > 0 {
+		var path string
+		var size int64
+		fmt.Sscan(<-notes, &path, &size)
+		if !strings.HasPrefix(path, c.dirs[away-1]) {
+			continue
+		}
+		if size > before+portionSize+batch {
+			t.Errorf("the disk had %d bytes of the copy, and then it had to take everything up to byte %d at once", before, size)
+		}
+		before = size
+		portions++
+	}
+	if portions < 20 {
+		t.Errorf("the copy came in %d portions, want more than 20", portions)
+	}
+}

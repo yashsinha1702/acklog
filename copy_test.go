@@ -693,7 +693,7 @@ func newLastStep(t *testing.T) *lastStep {
 		var contents []byte
 		contents, err = os.ReadFile(strings.Replace(file.path, c.dirs[away-1], c.dirs[leader-1], 1))
 		if err == nil || file.upTo == 0 {
-			err = file.takeIn(bytes.NewReader(contents[file.length():]), file.upTo, true)
+			err = takeFromLeader(file.partitionLog, contents[file.length():], file.upTo)
 		}
 	}
 	if err != nil {
@@ -1039,7 +1039,7 @@ func TestWhatIsKeptForTheNextTry(t *testing.T) {
 	comes := func(file growingLog, batches ...[]byte) {
 		t.Helper()
 		contents := bytes.Join(batches, nil)
-		if err := file.takeIn(bytes.NewReader(contents), file.length()+int64(len(contents)), true); err != nil {
+		if err := takeFromLeader(file.partitionLog, contents, file.length()+int64(len(contents))); err != nil {
 			t.Fatal(err)
 		}
 	}

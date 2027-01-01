@@ -44,6 +44,17 @@ func asksDisk(t *testing.T, l *partitionLog) (asked bool) {
 	return asked
 }
 
+// takeFromLeader lets a log take in what another broker sends, until it is this long.
+func takeFromLeader(l *partitionLog, sent []byte, size int64) error {
+	batches := bytes.NewReader(sent)
+	for l.length() < size {
+		if err := l.takeNext(batches, size, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // openLog opens the file of a partition, of which size bytes are in the
 // checkpoint.
 func openLog(t *testing.T, path string, size int64) *partitionLog {
@@ -735,7 +746,7 @@ func TestALogAndItsClone(t *testing.T) {
 		if clone.length() != at || clone.end() != l.end() {
 			t.Fatalf("the clone has %d bytes and ends at offset %d, want the same as the log: %d bytes, offset %d", clone.length(), clone.end(), at, l.end())
 		}
-		if err := clone.takeIn(bytes.NewReader(contents[at:]), ends[3], true); err != nil {
+		if err := takeFromLeader(clone, contents[at:], ends[3]); err != nil {
 			t.Fatal(err)
 		}
 		if l.length() != at || len(l.batches) != len(clone.batches)-map[bool]int{true: 3, false: 4}[begun] {
@@ -808,7 +819,7 @@ func TestOnlyGoodBatchesAreTakenIn(t *testing.T) {
 		{"only one batch", a, size, "EOF"},
 	} {
 		l := newLog(t)
-		err := l.takeIn(bytes.NewReader(c.sent), c.size, true)
+		err := takeFromLeader(l, c.sent, c.size)
 		want := good
 		if c.wants != "" {
 			want = a
@@ -855,7 +866,7 @@ func TestWhatIsLeftOfACopy(t *testing.T) {
 		}
 
 		// The rest comes from the leader.
-		if err := l.takeIn(bytes.NewReader(c), int64(len(good)+len(c)), true); err != nil {
+		if err := takeFromLeader(l, c, int64(len(good)+len(c))); err != nil {
 			t.Errorf("%s after two batches: %v", what, err)
 		}
 		if err := l.cutOff(); err != nil {

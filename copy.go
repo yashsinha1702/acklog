@@ -246,7 +246,7 @@ func (s *Server) getCopy(from *link, c *incomingCopy) error {
 
 	started := time.Now()
 	for _, file := range files {
-		if err := file.takeIn(answer, file.upTo, true); err != nil {
+		if err := s.takeRest(file, answer); err != nil {
 			return fmt.Errorf("%s: %w", file.path, err)
 		}
 	}
@@ -255,6 +255,26 @@ func (s *Server) getCopy(from *link, c *incomingCopy) error {
 		log.Printf("the copy was complete after %v, and the journal goes on after change %d", time.Since(started).Round(time.Millisecond), checkpoint.number)
 	}
 	return err
+}
+
+// takeRest reads the batches that are missing in a file, and writes them there.
+//
+// The disk gets them in portions, like those from clients (portions.go). But here it is
+// better to wait for each portion. Messages from another broker can come faster than the
+// disk takes them.
+func (s *Server) takeRest(file growingLog, batches io.Reader) error {
+	for file.length() < file.upTo {
+		if err := file.takeNext(batches, file.upTo, true); err != nil {
+			return err
+		}
+		if !file.hasPortion() {
+			continue
+		}
+		if err := s.topics.makeSafe(file.partitionLog); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // filesFor returns the logs that the batches of a copy go into: one for every
@@ -328,7 +348,7 @@ func (c *incomingCopy) logs() (all []*partitionLog) {
 // complete. It returns whether it did that.
 func (st *storage) switchTo(checkpoint entry, c *incomingCopy) (used bool, err error) {
 	j := st.journal
-	for _, l := range c.logs() { // this can take a while
+	for _, l := range c.logs() { // the disk has most of it already, but not the end
 		if err := st.topics.makeSafe(l); err != nil {
 			return false, err
 		}
