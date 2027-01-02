@@ -1,6 +1,7 @@
 """Breaks three brokers in one way after another, and looks which alarms ring. It has to be
-the right ones, and no others. The alarms are those in ../monitoring/alarms.yml. So this needs
-the program of Prometheus (https://prometheus.io/download/):
+the right ones, and no others. In the end it looks whether all charts have something to show.
+The alarms and the charts are those in ../monitoring. So this needs the program of Prometheus
+(https://prometheus.io/download/):
 
     go build -o acklog .                                      in the folder above
     python monitoring.py ../acklog ~/prometheus/prometheus    takes about 15 minutes
@@ -108,6 +109,14 @@ def ringing():
         elif int(about) in MadeUp.brokers:
             MadeUp.rang.setdefault(f"{labels['alertname']} {about}", time.time() - MadeUp.began)
     return names
+
+
+def charts_without_numbers():
+    """The titles of the charts that have nothing to show."""
+    with open(os.path.join(SETTINGS, "grafana", "acklog.json")) as file:
+        panels = json.load(file)["panels"]
+    return [panel["title"] for panel in panels for chart in panel.get("targets", [])
+            if not ask(chart["expr"].replace("$__rate_interval", "20s"))]
 
 
 class MadeUp(http.server.BaseHTTPRequestHandler):
@@ -297,6 +306,8 @@ def accidents():
 
     check(set(MadeUp.rang) == {"DiskFillsUp 4", "DiskAlmostFull 5"},
           f"meanwhile one disk fills up, one is almost full, and one gets a lot for ten minutes: {described(MadeUp.rang)}")
+    empty = charts_without_numbers()
+    check(not empty, f"all charts have something to show{', but not these: ' if empty else ''}{', '.join(empty)}")
 
 
 if len(sys.argv) < 3:

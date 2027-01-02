@@ -1,0 +1,10 @@
+# Where Grafana gets the numbers from.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus # acklog.json asks for it by this name
+    type: prometheus
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 5s # there are no new numbers more often than that, see ../prometheus.yml

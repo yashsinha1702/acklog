@@ -1,0 +1,7 @@
+# Where Grafana finds the page with the charts.
+apiVersion: 1
+providers:
+  - name: acklog
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

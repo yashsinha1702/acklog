@@ -1,0 +1,359 @@
+{
+  "uid": "acklog",
+  "title": "acklog",
+  "description": "How three brokers are doing. The i next to a title says what one sees there, and what a bad sign is.",
+  "schemaVersion": 42,
+  "timezone": "browser",
+  "time": {"from": "now-30m", "to": "now"},
+  "refresh": "5s",
+  "graphTooltip": 1,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Leader",
+      "description": "All messages go through this broker. If it dies, another one leads after a second or two. If it says \"nobody\" for longer, clients cannot work.",
+      "type": "stat",
+      "gridPos": {"x": 0, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "instant": true, "expr": "max(acklog_leader and on (instance) acklog_leads == 1)"}],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "nobody",
+          "mappings": [{"type": "value", "options": {"1": {"text": "broker 1"}, "2": {"text": "broker 2"}, "3": {"text": "broker 3"}}}],
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"value": null, "color": "red"}, {"value": 0, "color": "text"}]}
+        },
+        "overrides": []
+      },
+      "options": {"colorMode": "value", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+    {
+      "id": 2,
+      "title": "Brokers that may fail",
+      "description": "If so many more brokers fail, clients can go on working. With three brokers this is 1. If it is 0, one is missing or does not have everything yet.",
+      "type": "stat",
+      "gridPos": {"x": 4, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "instant": true, "expr": "(sum(acklog_follower_in_sync) or 0 * max(acklog_leads == 1)) - floor(count(up{job='acklog'}) / 2)"}],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "nobody leads",
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"value": null, "color": "red"}, {"value": 0, "color": "orange"}, {"value": 1, "color": "green"}]}
+        },
+        "overrides": []
+      },
+      "options": {"colorMode": "value", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+    {
+      "id": 3,
+      "title": "Messages per second",
+      "description": "How many messages are stored right now, in all topics together.",
+      "type": "stat",
+      "gridPos": {"x": 8, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "instant": true, "expr": "sum(rate(acklog_topic_messages_total[1m]) and on (instance) acklog_leads == 1) or vector(0)"}],
+      "fieldConfig": {
+        "defaults": {"unit": "short", "color": {"mode": "fixed", "fixedColor": "text"}},
+        "overrides": []
+      },
+      "options": {"colorMode": "value", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+    {
+      "id": 4,
+      "title": "99 of 100 stored within",
+      "description": "How long it takes to store a message, as the leader sees it. Only one in a hundred takes longer.",
+      "type": "stat",
+      "gridPos": {"x": 12, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "instant": true, "expr": "histogram_quantile(0.99, sum by (le) (rate(acklog_request_seconds_bucket{request='Produce'}[1m]) and on (instance) acklog_leads == 1)) >= 0"}],
+      "fieldConfig": {
+        "defaults": {"unit": "s", "noValue": "no messages", "color": {"mode": "fixed", "fixedColor": "text"}},
+        "overrides": []
+      },
+      "options": {"colorMode": "value", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+    {
+      "id": 5,
+      "title": "Furthest behind",
+      "description": "The group that has the most messages left to do, and how many.",
+      "type": "stat",
+      "gridPos": {"x": 16, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "instant": true, "legendFormat": "{{group}}", "expr": "topk(1, sum by (group) ({__name__=~'acklog_group_lag|acklog_share_lag'}))"}],
+      "fieldConfig": {
+        "defaults": {"unit": "short", "noValue": "-", "color": {"mode": "fixed", "fixedColor": "text"}},
+        "overrides": []
+      },
+      "options": {"colorMode": "value", "graphMode": "none", "textMode": "value_and_name", "reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+    {
+      "id": 6,
+      "title": "Alarms",
+      "description": "How many alarms ring right now. Below one can see which ones.",
+      "type": "stat",
+      "gridPos": {"x": 20, "y": 0, "w": 4, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "instant": true, "expr": "count(ALERTS{alertstate='firing'}) or vector(0)"}],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [{"type": "value", "options": {"0": {"text": "none"}}}],
+          "color": {"mode": "thresholds"},
+          "thresholds": {"mode": "absolute", "steps": [{"value": null, "color": "green"}, {"value": 1, "color": "red"}]}
+        },
+        "overrides": []
+      },
+      "options": {"colorMode": "value", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+
+    {
+      "id": 7,
+      "title": "What the brokers were doing",
+      "description": "Most of the time one of them leads, and the others have everything. A broker that does not have everything yet cannot take the place of the leader.",
+      "type": "state-timeline",
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "broker {{broker}}", "expr": "max by (broker) (up{job='acklog'} == 0 or on (broker) (acklog_leads == 1) * 4 or on (broker) acklog_follower_in_sync + 2 or on (broker) up{job='acklog'})"}],
+      "fieldConfig": {
+        "defaults": {
+          "color": {"mode": "fixed"},
+          "mappings": [{"type": "value", "options": {
+            "4": {"index": 0, "color": "blue", "text": "leads"},
+            "3": {"index": 1, "color": "green", "text": "has everything"},
+            "2": {"index": 2, "color": "yellow", "text": "does not have everything"},
+            "1": {"index": 3, "color": "orange", "text": "runs, but nobody leads"},
+            "0": {"index": 4, "color": "red", "text": "down"}
+          }}],
+          "custom": {"fillOpacity": 80, "lineWidth": 0}
+        },
+        "overrides": []
+      },
+      "options": {"showValue": "auto", "mergeValues": true, "rowHeight": 0.8, "alignValue": "left", "legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "single", "sort": "none"}}
+    },
+    {
+      "id": 8,
+      "title": "When alarms rang",
+      "description": "Critical means that clients cannot work, or soon they cannot. A warning can wait until the morning. What to do is in alarms.yml, and on the page of Prometheus.",
+      "type": "state-timeline",
+      "gridPos": {"x": 12, "y": 4, "w": 12, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [
+        {"refId": "A", "legendFormat": "all alarms", "expr": "max(ALERTS{alertstate='firing', severity='critical'} * 2 or ALERTS{alertstate='firing'}) or vector(0)"},
+        {"refId": "B", "legendFormat": "{{alertname}} {{broker}}{{group}}", "expr": "max by (alertname, broker, group) (ALERTS{alertstate='firing', severity='critical'} * 2 or ALERTS{alertstate='firing'})"}
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {"mode": "fixed"},
+          "mappings": [{"type": "value", "options": {
+            "0": {"index": 0, "color": "green", "text": "quiet"},
+            "1": {"index": 1, "color": "orange", "text": "warning"},
+            "2": {"index": 2, "color": "red", "text": "critical"}
+          }}],
+          "custom": {"fillOpacity": 80, "lineWidth": 0}
+        },
+        "overrides": []
+      },
+      "options": {"showValue": "auto", "mergeValues": true, "rowHeight": 0.8, "alignValue": "left", "legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "single", "sort": "none"}}
+    },
+
+    {"id": 9, "title": "Messages", "type": "row", "collapsed": false, "panels": [], "gridPos": {"x": 0, "y": 11, "w": 24, "h": 1}},
+    {
+      "id": 10,
+      "title": "Messages stored per second",
+      "description": "For each topic. If a line suddenly is at 0, nobody sends anything, or nobody can.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "{{topic}}", "expr": "sum by (topic) (rate(acklog_topic_messages_total[$__rate_interval]) and on (instance) acklog_leads == 1)"}],
+      "fieldConfig": {
+        "defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 2, "showPoints": "never"}},
+        "overrides": []
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+    {
+      "id": 11,
+      "title": "How long it takes to store a message",
+      "description": "From the moment when the leader has read a request until it has the answer. Clients can wait longer than that, for example while nobody leads.",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [
+        {"refId": "A", "legendFormat": "99 of 100 are faster than this", "expr": "histogram_quantile(0.99, sum by (le) (rate(acklog_request_seconds_bucket{request='Produce'}[$__rate_interval]) and on (instance) acklog_leads == 1))"},
+        {"refId": "B", "legendFormat": "half of them are faster than this", "expr": "histogram_quantile(0.5, sum by (le) (rate(acklog_request_seconds_bucket{request='Produce'}[$__rate_interval]) and on (instance) acklog_leads == 1))"}
+      ],
+      "fieldConfig": {
+        "defaults": {"unit": "s", "min": 0, "custom": {"lineWidth": 2, "showPoints": "never"}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "99 of 100 are faster than this"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]},
+          {"matcher": {"id": "byName", "options": "half of them are faster than this"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]}
+        ]
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+
+    {"id": 12, "title": "Groups", "type": "row", "collapsed": false, "panels": [], "gridPos": {"x": 0, "y": 20, "w": 24, "h": 1}},
+    {
+      "id": 13,
+      "title": "Messages that a group still has to do",
+      "description": "If a line goes up and up, the consumers of this group are too slow, or there are none.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 21, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "{{group}}", "expr": "sum by (group) ({__name__=~'acklog_group_lag|acklog_share_lag'})"}],
+      "fieldConfig": {
+        "defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 2, "showPoints": "never"}},
+        "overrides": []
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+    {
+      "id": 14,
+      "title": "Consumers of a group",
+      "description": "How many there are. A message waits if its group has none.",
+      "type": "timeseries",
+      "gridPos": {"x": 8, "y": 21, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "{{group}}", "expr": "max by (group) ({__name__=~'acklog_group_members|acklog_share_members'})"}],
+      "fieldConfig": {
+        "defaults": {"unit": "short", "min": 0, "decimals": 0, "custom": {"lineWidth": 2, "showPoints": "never", "lineInterpolation": "stepAfter"}},
+        "overrides": []
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+    {
+      "id": 15,
+      "title": "What went wrong in share groups",
+      "description": "Messages per second that a consumer has not done. It gave them back (released), or said that they are no good (rejected). Or it took too long (time_up), or is gone (consumer_gone).",
+      "type": "timeseries",
+      "gridPos": {"x": 16, "y": 21, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "{{result}}", "expr": "sum by (result) (rate(acklog_share_results_total{result!~'accepted|gap'}[$__rate_interval]))"}],
+      "fieldConfig": {
+        "defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 2, "showPoints": "never"}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "released"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]},
+          {"matcher": {"id": "byName", "options": "rejected"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]},
+          {"matcher": {"id": "byName", "options": "time_up"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]},
+          {"matcher": {"id": "byName", "options": "consumer_gone"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#c27e00"}}]}
+        ]
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+
+    {"id": 16, "title": "Disks", "type": "row", "collapsed": false, "panels": [], "gridPos": {"x": 0, "y": 29, "w": 24, "h": 1}},
+    {
+      "id": 17,
+      "title": "How long a disk takes to store something",
+      "description": "99 of 100 times it is faster than this. Every message waits for the disks. So this should be a few milliseconds.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 30, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "broker {{broker}}", "expr": "histogram_quantile(0.99, sum by (broker, le) (rate(acklog_disk_sync_seconds_bucket[$__rate_interval])))"}],
+      "fieldConfig": {
+        "defaults": {"unit": "s", "min": 0, "custom": {"lineWidth": 2, "showPoints": "never"}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "broker 1"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]},
+          {"matcher": {"id": "byName", "options": "broker 2"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]},
+          {"matcher": {"id": "byName", "options": "broker 3"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]}
+        ]
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+    {
+      "id": 18,
+      "title": "Waiting for the disk right now",
+      "description": "If a line goes up and up, this disk does not answer any more.",
+      "type": "timeseries",
+      "gridPos": {"x": 8, "y": 30, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "broker {{broker}}", "expr": "acklog_disk_waiting_seconds"}],
+      "fieldConfig": {
+        "defaults": {"unit": "s", "min": 0, "custom": {"lineWidth": 2, "showPoints": "never"}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "broker 1"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]},
+          {"matcher": {"id": "byName", "options": "broker 2"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]},
+          {"matcher": {"id": "byName", "options": "broker 3"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]}
+        ]
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+    {
+      "id": 19,
+      "title": "Free space on the disks",
+      "description": "All brokers store the same, so their disks fill up together. A broker with a full disk stops.",
+      "type": "timeseries",
+      "gridPos": {"x": 16, "y": 30, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "broker {{broker}}", "expr": "acklog_disk_free_bytes"}],
+      "fieldConfig": {
+        "defaults": {"unit": "decbytes", "min": 0, "custom": {"lineWidth": 2, "showPoints": "never"}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "broker 1"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]},
+          {"matcher": {"id": "byName", "options": "broker 2"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]},
+          {"matcher": {"id": "byName", "options": "broker 3"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]}
+        ]
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+
+    {"id": 20, "title": "Brokers", "type": "row", "collapsed": false, "panels": [], "gridPos": {"x": 0, "y": 38, "w": 24, "h": 1}},
+    {
+      "id": 21,
+      "title": "Changes that a broker does not have yet",
+      "description": "As the leader sees it. A broker that was away has many of them, and then quickly fewer. If a line goes up and up, this broker is too slow.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 39, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "broker {{broker}}", "expr": "max by (broker) (acklog_follower_behind_changes)"}],
+      "fieldConfig": {
+        "defaults": {"unit": "short", "min": 0, "custom": {"lineWidth": 2, "showPoints": "never"}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "broker 1"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]},
+          {"matcher": {"id": "byName", "options": "broker 2"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]},
+          {"matcher": {"id": "byName", "options": "broker 3"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]}
+        ]
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    },
+    {
+      "id": 22,
+      "title": "Who reaches whom",
+      "description": "Every broker asks the others three times a second whether they are there. If two of them cannot reach each other, and both are up, something is wrong with the network.",
+      "type": "state-timeline",
+      "gridPos": {"x": 8, "y": 39, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "{{instance}} to {{broker}}", "expr": "acklog_reaches"}],
+      "fieldConfig": {
+        "defaults": {
+          "color": {"mode": "fixed"},
+          "mappings": [{"type": "value", "options": {
+            "1": {"index": 0, "color": "green", "text": "yes"},
+            "0": {"index": 1, "color": "red", "text": "no"}
+          }}],
+          "custom": {"fillOpacity": 80, "lineWidth": 0}
+        },
+        "overrides": []
+      },
+      "options": {"showValue": "auto", "mergeValues": true, "rowHeight": 0.8, "alignValue": "left", "legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "single", "sort": "none"}}
+    },
+    {
+      "id": 23,
+      "title": "Memory",
+      "description": "It goes up and down all the time, because Go only clears up now and then. It should not go up for hours.",
+      "type": "timeseries",
+      "gridPos": {"x": 16, "y": 39, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"refId": "A", "legendFormat": "broker {{broker}}", "expr": "go_memstats_alloc_bytes{job='acklog'}"}],
+      "fieldConfig": {
+        "defaults": {"unit": "decbytes", "min": 0, "custom": {"lineWidth": 2, "showPoints": "never"}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "broker 1"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]},
+          {"matcher": {"id": "byName", "options": "broker 2"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]},
+          {"matcher": {"id": "byName", "options": "broker 3"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#00a888"}}]}
+        ]
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi", "sort": "desc"}}
+    }
+  ]
+}
