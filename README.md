@@ -2134,7 +2134,9 @@ it.
 | `journal_round_test.go`, `cluster_test.go`, `leader_test.go`, `copy_test.go`, `hanging_disk_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, how clients find the leader, brokers that get a copy, disks that hang, and brokers that are killed |
 | `kill_clients_test.go`, `kill_shares_test.go`, `kill_groups_test.go`, `kill_pages_test.go`, `report_test.go` | the clients that work with the brokers that are killed, the share groups and the consumer group among them, somebody who looks at the pages of these brokers, and the report about what was tested |
 | `broken_test.go`, `broken_list_test.go` | the same test on brokers that have a mistake in them, and the list of these mistakes |
+| `monitoring_test.go` | whether the alarms only ask for numbers that are on the page |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
+| `monitoring/` | the alarms for Prometheus |
 | `load/` | a program of its own that sends messages at a fixed speed, and measures how long clients wait. `load.go` is one run, `send.go`, `read.go` and `work.go` are the clients that send, that read, and that work in a share group, and `waits.go` counts |
 | `compat/` | scripts that run real clients against the broker |
 

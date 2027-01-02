@@ -1,0 +1,147 @@
+# These alarms ring when somebody has to do something. The brokers can help themselves most
+# of the time. If the leader dies, another one leads after a second or two, and nobody has to
+# get up for that. So every alarm waits until it is clear that this does not go away by itself.
+#
+# Two of them are critical: clients cannot work, or soon they cannot. These should wake
+# somebody up. The others are warnings. Clients do not notice anything yet, and there is time
+# until the morning.
+#
+# "broker" is the one that a number is about, and "instance" is the one whose page it is on
+# (see prometheus.yml).
+
+groups:
+  - name: acklog
+    rules:
+      # There is no broker that leads and can store something. A single broker always leads.
+      # So its disk matters here, too.
+      - alert: NothingCanBeStored
+        expr: |
+          absent(
+            acklog_leads == 1
+              unless on (instance) acklog_broken == 1
+              unless on (instance) acklog_disk_waiting_seconds > 10
+          )
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: Clients cannot store any messages.
+          description: >-
+            More than half of the brokers have to run and reach each other, or nobody can lead.
+            See which ones are down, and start them. If a broker stops again at once, its log
+            says why. Maybe its disk is full.
+
+      # All brokers store the same. So the disks of the others are about as full.
+      - alert: DiskAlmostFull
+        expr: acklog_disk_free_bytes < 1e9
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: There is less than 1 GB left on the disk of broker {{ $labels.broker }}.
+          description: >-
+            Make room, or give it a bigger disk. A broker with a full disk stops, and cannot
+            start again until there is room.
+
+      # Prometheus cannot read the page of a broker.
+      - alert: BrokerDown
+        expr: up{job="acklog"} == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Broker {{ $labels.broker }} is down.
+          description: >-
+            Start it again. It gets what it has missed from the others. If it stops again at
+            once, its log says why. Until it is back, no other broker may fail.
+
+      # The page is there. But the leader says that this broker does not have everything.
+      - alert: BrokerBehind
+        expr: acklog_follower_in_sync == 0 unless on (broker) up{job="acklog"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Broker {{ $labels.broker }} does not keep up with the leader.
+          description: >-
+            See whether its disk is slow, and whether the others reach it. If it has a new
+            disk, it gets a copy of everything first, and that can take a while. Until then, no
+            other broker may fail.
+
+      # Two brokers are up, and one does not reach the other. If none of them leads, clients do
+      # not notice. But if the leader dies then, nobody can take its place.
+      - alert: BrokersCannotTalk
+        expr: |
+          acklog_reaches == 0
+            unless on (broker) up{job="acklog"} == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} does not reach broker {{ $labels.broker }}."
+          description: Both of them are up, so it is the network between them.
+
+      # Every message waits until the disk has it. That takes a few milliseconds, or less.
+      - alert: DiskSlow
+        expr: |
+          rate(acklog_disk_sync_seconds_sum[5m]) / rate(acklog_disk_sync_seconds_count[5m]) > 0.05
+            or acklog_disk_waiting_seconds > 10
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: The disk of broker {{ $labels.broker }} is slow, or does not answer.
+          description: >-
+            See what else uses this disk, and whether it is broken. If the others are up, the
+            broker can be stopped for that.
+
+      # If it goes on like in the last six hours, the disk is full in three days. And it does go
+      # on, because the last half hour looks like that, too. That has to be true for an hour.
+      # Otherwise this would ring whenever there are a lot of messages for a few minutes.
+      - alert: DiskFillsUp
+        expr: |
+          predict_linear(acklog_disk_free_bytes[6h], 3 * 24 * 3600) < 0
+            and predict_linear(acklog_disk_free_bytes[30m], 3 * 24 * 3600) < 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: The disk of broker {{ $labels.broker }} will be full in less than three days.
+          description: >-
+            Make room, or give it a bigger disk. All brokers store the same, so the others will
+            need more room, too.
+
+      # An election takes a second or two, and all clients wait for it. Now and then that is
+      # all right. But not all the time.
+      - alert: LeaderKeepsChanging
+        expr: max(acklog_term) - max(acklog_term offset 10m) >= 5
+        labels: {severity: warning}
+        annotations:
+          summary: There were {{ $value }} elections in the last 10 minutes.
+          description: >-
+            The leader is gone again and again. See whether it is always the same broker, whether
+            its disk hangs now and then, or whether the network is bad.
+
+      # There is a message that a group has not read, and it was there 10 minutes ago already:
+      # the group has more messages left than have come in since then. This goes for consumer
+      # groups and for share groups.
+      - alert: GroupFallsBehind
+        expr: |
+          max by (group, topic) (
+            max by (group, topic, partition) ({__name__=~"acklog_group_lag|acklog_share_lag"})
+              > on (topic, partition) group_left ()
+            (
+              max by (topic, partition) (acklog_topic_messages_total)
+                - max by (topic, partition) (acklog_topic_messages_total offset 10m)
+            )
+          )
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Group {{ $labels.group }} is more than 10 minutes behind in topic {{ $labels.topic }}.
+          description: >-
+            See whether its consumers run, and whether they have errors. If they only are too
+            slow, start more of them.
+
+      # A share group hands out every message up to five times.
+      - alert: MessagesGivenUp
+        expr: sum by (group, topic) (increase(acklog_share_given_up_total[1h])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Group {{ $labels.group }} could not finish some messages of topic {{ $labels.topic }}.
+          description: >-
+            They were handed out five times, and nobody gets them any more. The log of the
+            leader says which ones. See why the consumers fail with them.
