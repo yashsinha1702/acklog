@@ -1,6 +1,6 @@
 package main
 
-import "log"
+import "fmt"
 
 // OffsetCommit is a group saying how far it has read: for each partition, the
 // offset of the next message it wants. See offsets.go for how the broker keeps
@@ -74,7 +74,7 @@ func (s *Server) handleOffsetCommit(header requestHeader, r *reader) ([]byte, er
 	if change != nil {
 		if _, err := change.wait(); err != nil {
 			if err != errNotLeader {
-				log.Printf("storing offsets for group %q: %v", group, err)
+				logRefused(fmt.Sprintf("storing offsets for group %q", group), err)
 			}
 			errorForAll = notStored(err, errorNotCoordinator)
 		}

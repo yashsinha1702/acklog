@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"log"
 	"time"
 )
 
@@ -159,7 +158,7 @@ func (s *groupStore) shareOut(g *group, shares []memberAssignment) error {
 
 	if err != nil {
 		if err != errNotLeader {
-			log.Printf("group %q: the shares of the members could not be stored: %v", g.name, err)
+			logRefused(fmt.Sprintf("group %q: the shares of the members could not be stored", g.name), err)
 		}
 		g.sharedOut = false
 		return err

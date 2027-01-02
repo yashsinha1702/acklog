@@ -2,7 +2,7 @@ package main
 
 import (
 	"errors"
-	"log"
+	"fmt"
 )
 
 // Produce is how messages get into the broker. A request carries record
@@ -162,7 +162,7 @@ func waitUntilStored(change *pendingChange, topicName string, partition int32) (
 	case err == errNotLeader:
 		return -1, errorNotLeader
 	case err != nil:
-		log.Printf("storing a batch for %s partition %d: %v", topicName, partition, err)
+		logRefused(fmt.Sprintf("storing a batch for %s partition %d", topicName, partition), err)
 		return -1, errorKafkaStorage
 	}
 	return baseOffset, errorNone

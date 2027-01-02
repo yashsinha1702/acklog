@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"log"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -117,7 +116,7 @@ func (s *topicStore) create(name string, partitions int, checkOnly bool) (int16,
 	case err == errNotLeader:
 		return errorNotController, "this broker does not lead, and only the one that does can create topics"
 	case err != nil:
-		log.Printf("creating topic %q: %v", name, err)
+		logRefused(fmt.Sprintf("creating topic %q", name), err)
 		return errorKafkaStorage, "the broker could not store the topic on its disk"
 	}
 	return errorNone, ""

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -354,6 +355,27 @@ func TestProduceWhenTheDiskFails(t *testing.T) {
 	}
 	if orders, _ := server.topics.get("orders"); orders.partitions[0].end() != 1 {
 		t.Errorf("the partition ends at offset %d, want 1: only the first message is stored", orders.partitions[0].end())
+	}
+}
+
+// After that, every request is refused, and there can be thousands of them in a second. The
+// log says once what has happened, and not for each of them. Maybe it is on the same disk.
+func TestTheLogSaysOnceThatTheDiskHasFailed(t *testing.T) {
+	lines := captureLog(t)
+	server := newTestServer(t)
+	server.topics.create("orders", 1, false)
+	server.storage.journal.files.file.Close() // from now on every write fails
+	lines.clear()
+
+	for range 10 {
+		produceOne(t, server, 7, produceRequest(7, 1, "orders", 0, makeBatch("a")))
+		commitOne(t, server, offsetCommitRequest(4, "billing", -1, "", "orders", 0, 0, ""))
+		askForProducerID(t, server, initProducerIDRequest(1, false, ""))
+		server.topics.create("mails", 1, false)
+	}
+	got := lines.String()
+	if strings.Count(got, "\n") != 1 || !strings.Contains(got, errBroken.Error()) || !strings.Contains(got, "file already closed") {
+		t.Errorf("the log should have one line that says what has happened, and it has this:\n%s", got)
 	}
 }
 

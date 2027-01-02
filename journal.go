@@ -82,6 +82,9 @@ var (
 	// nobody knows yet what becomes of the change: the next leader may have it
 	// or not.
 	errNotLeader = errors.New("this broker does not lead")
+
+	// errBroken is for a change that comes after the disk has failed, see fail.
+	errBroken = errors.New("the broker cannot store anything until it is started again")
 )
 
 // journal is the list of changes, together with the goroutine that writes
@@ -733,7 +736,7 @@ func (j *journal) fail(err error) error {
 	defer j.mu.Unlock()
 
 	if j.broken == nil {
-		j.broken = fmt.Errorf("the broker cannot store anything until it is started again: %w", err)
+		j.broken = fmt.Errorf("%w: %w", errBroken, err)
 		log.Print(j.broken)
 		close(j.failed)
 	}
@@ -745,6 +748,16 @@ func (j *journal) failure() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.broken
+}
+
+// logRefused logs that something could not be stored. But if the journal has failed, the log
+// says so already. From then on every request is refused, and that can be thousands in a
+// second. A line for each of them would only fill up the log, and maybe that is on the disk
+// that is full.
+func logRefused(what string, err error) {
+	if !errors.Is(err, errBroken) {
+		log.Printf("%s: %v", what, err)
+	}
 }
 
 // setSize sets how many bytes a file of the journal gets before the broker makes

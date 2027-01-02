@@ -1,7 +1,5 @@
 package main
 
-import "log"
-
 // InitProducerId is the first thing a producer sends if it wants the broker
 // to store each of its batches once, however often it has to send them. The
 // broker answers with a producer ID, and the producer puts that ID and a
@@ -32,7 +30,7 @@ func (s *Server) handleInitProducerId(header requestHeader, r *reader) ([]byte, 
 		// after a while.
 		errorCode = errorCoordinatorLoadInProgress
 	} else if err != nil {
-		log.Printf("handing out a producer ID: %v", err)
+		logRefused("handing out a producer ID", err)
 		errorCode = errorKafkaStorage
 	} else {
 		// A new producer starts in epoch 0.

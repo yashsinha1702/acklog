@@ -1069,6 +1069,7 @@ that lock waits for the disk as well.
 | Two of three are gone | Nobody leads, so nothing can be stored or read until one of them is back. Clients keep trying, and go on by themselves then. |
 | The power goes out, for one broker or for all | Every broker goes on with what its disk has. That is everything that it has promised to the others, so nothing is missing that counts. |
 | The disk of a broker fails | It stops. To the others it is a broker that has died. |
+| The disk of a broker is full | The same. It cannot start again until there is more room, and then it gets what it has missed. But all brokers store the same, so the disks of the others are about as full. |
 | The disk of the leader does not answer | After a second it stops leading, and hangs up on everyone. Within another second there is a new leader. When the disk works again, the old one follows. |
 | The disk of another broker does not answer, or is slow | Clients notice nothing. |
 | The disk of the leader is slow | Clients have to wait as long as this disk takes. Only if it needs a second for one sync, another broker takes over. |
@@ -1796,7 +1797,7 @@ numbers. So one can see how they change, draw them, and be told when one looks w
 |---|---|---|
 | who leads | `leads`, `leader`, `term` | nobody leads for more than a few seconds, or the term goes up again and again |
 | the other brokers | `reaches`, `follower_up`, `follower_in_sync`, `follower_behind_changes`, `votes` | one of them is down or cannot be reached, or it falls further and further behind. `votes` is 0: it has a new disk, and does not have everything yet |
-| the disk | `disk_sync_seconds`, `disk_waiting_seconds`, `disk_free_bytes` (only on Linux), `broken`, `journal_bytes` | `disk_waiting_seconds` grows: the disk hangs. `broken` is 1: it has failed |
+| the disk | `disk_sync_seconds`, `disk_waiting_seconds`, `disk_free_bytes` (only on Linux), `broken`, `journal_bytes` | `disk_waiting_seconds` grows: the disk hangs. `broken` is 1: it has failed, or it is full |
 | the requests | `request_seconds` for each kind, `requests_without_leader_total`, `connections` | they take longer than usual |
 | what is stored | `topic_messages_total`, `topic_bytes`, `changes_total` | one broker has less than the others, and it stays that way |
 | consumer groups | `group_lag`, `group_members`, `group_generation` | the lag grows. Or the generation goes up all the time: the group shares out its partitions again and again, and does not get to work |
