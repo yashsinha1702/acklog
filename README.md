@@ -2015,6 +2015,7 @@ python power_cut.py ../acklog        # cuts the power of a broker at many moment
 python failover_librdkafka.py ../acklog       # starts three brokers, and lets all kinds of things happen to them (see below)
 python failover_kafka_python.py ../acklog
 python metrics_librdkafka.py ../acklog        # starts three brokers, and compares their pages with what the clients know
+python monitoring.py ../acklog <prometheus>   # starts three brokers and the program of Prometheus, breaks things, and looks which alarms ring
 python watch.py <topic>              # print a topic's messages as they arrive
 python read_log.py ../data/<topic>-<ID>/0.log     # print the messages in a log file
 python bench_librdkafka.py           # measure sending and reading with a real client
