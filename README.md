@@ -69,7 +69,7 @@ number its batches, so that a batch it has to send twice is stored once.
   something wrong with them: [BROKEN.md](BROKEN.md). It has to notice, and the report has to
   say which promise is broken.
 
-**Stage 5, running it like a real service, has begun.**
+**Stage 5, running it like a real service, is done.**
 
 - Every broker can show how it is doing, on a page for a browser or for Prometheus: who
   leads, how far behind the others are, how long the requests and the disk take, and what
@@ -82,11 +82,15 @@ number its batches, so that a batch it has to send twice is stored once.
   brokers tidy up their journals every few seconds, and everybody had to wait for the disk then.
   With 100,000 messages a second to three brokers, 99 of 100 were stored within 84 ms, and now
   it is 9 ms.
+- There is a page with charts, and there are ten alarms for what needs somebody. I have broken
+  three brokers and their clients in eleven ways, and looked whether the right alarms ring, and
+  no others.
 
 "How several brokers agree" explains how it works, what happens when something
 breaks, and how all that is tested. "How fast it is" and "How long clients really wait"
-have the numbers, "How a broker shows how it is doing" is about the page, "Run it" shows
-how to start three brokers, and the plan at the end has the next steps.
+have the numbers, "How a broker shows how it is doing" is about the page, the alarms and the
+charts, "Run it" shows how to start all of it with one command, and the plan at the end has
+the next steps.
 
 It answers seventeen requests:
 
@@ -1905,6 +1909,95 @@ know, and reads them with the library of the Prometheus project. It has found a 
 a share group had not taken anything from a partition yet, the next leader did not have that
 partition on its page. There were 940 messages left, and it said 440.
 
+### Alarms and charts
+
+Nobody looks at these pages all day. So the folder [monitoring](monitoring) has alarms for
+Prometheus, and a page with charts for [Grafana](https://grafana.com/oss/grafana/). "Run it"
+shows how to start all of it, with three brokers, on your own computer.
+
+An alarm is for when somebody has to do something. If the leader dies, another one leads after
+a second or two, and nobody has to get up for that. But the broker that has died is missing,
+and it does not come back by itself. So that alarm rings after a minute. These are all of them:
+
+| Alarm | When it rings |
+|---|---|
+| `NothingCanBeStored` (critical) | For half a minute there has been no leader that can store anything. |
+| `DiskAlmostFull` (critical) | There is less than 1 GB left. All brokers store the same, so the disks of the others are about as full. |
+| `BrokerDown` | A broker does not show its page, for a minute. |
+| `BrokerBehind` | A broker does not have everything that the leader has, for five minutes. |
+| `BrokersCannotTalk` | Two brokers are up, and one does not reach the other, for a minute. |
+| `DiskSlow` | A disk takes more than 50 ms to store something, or does not answer at all. |
+| `DiskFillsUp` | If it goes on like this, the disk is full in three days. |
+| `LeaderKeepsChanging` | There were five elections in ten minutes. |
+| `GroupFallsBehind` | A group has not read a message that was there ten minutes ago. |
+| `MessagesGivenUp` | A share group was given a message five times, and never finished it. |
+
+The two critical ones should wake somebody up: clients cannot work, or soon they cannot. The
+others are warnings, and can wait until the morning. What to do is in
+[alarms.yml](monitoring/alarms.yml), and it comes with the alarm.
+
+The page with the charts is for what comes next: what is going on, and since when? This is a
+part of it. I killed the leader, and started it again after a minute and a half:
+
+```
+Leader     Brokers that may fail   Messages per second   99 of 100 stored within   Alarms
+broker 3   1                       200                   2.45 ms                   none
+
+What the brokers were doing
+broker 1       [ leads          ][ down                           ][ has everything ]
+broker 2       [ has everything                                                     ]
+broker 3       [ has everything ][ leads                                            ]
+
+When alarms rang
+all alarms     [ quiet                                  ][ warning  ][ quiet        ]
+BrokerDown 1                                             [ warning  ]
+```
+
+Below that there are charts about the messages, the groups, the disks, and the brokers among
+themselves. Each broker has the same colour everywhere. The `i` next to a title says what one
+sees there, and what a bad sign is.
+
+**Do the right alarms ring?** `compat/monitoring.py` starts three brokers, real clients, and
+Prometheus with these files. Then it breaks something, and waits. The right alarms have to
+ring, and no others. So that this does not take hours, Prometheus does everything six times
+as fast.
+
+| What I did | Which alarms rang |
+|---|---|
+| nothing | none |
+| killed the leader, or let it stand still | `BrokerDown` |
+| killed two of three | `BrokerDown` for both, and `NothingCanBeStored` |
+| cut a broker off from the others | `BrokersCannotTalk` in every direction, and `BrokerBehind` |
+| cut only the connection between two that follow | `BrokersCannotTalk` in both directions |
+| let a disk hang, of the leader or of another broker | `DiskSlow` and `BrokerBehind` |
+| gave a broker a new disk | none |
+| killed the leader five times, and started it again at once | `LeaderKeepsChanging` |
+| stopped the consumers of a group | `GroupFallsBehind` |
+| had a share group give back every message | `MessagesGivenUp` |
+| made up a disk that fills up, and one that is almost full | `DiskFillsUp` for one, `DiskAlmostFull` for the other |
+| made up a disk that gets a lot of messages, but only for ten minutes | none |
+
+Trying it out has shown me two mistakes in my first alarms:
+
+- **One of them cried wolf.** Two minutes after the brokers were started, and with only 200
+  messages a second, Prometheus believed that all disks would be full in three days. A few
+  minutes say nothing about three days. Now it looks at the last six hours and also at the
+  last half hour, and it has to look bad for an hour.
+- **One of them was too quiet.** A disk with less than 1 GB left was a warning, which can wait
+  until the morning. By then it can be too late, and for all three brokers at once.
+
+And these are the limits:
+
+- **I have not seen the page in Grafana itself yet**, because I could not download it on the
+  computer where I tried all this. But its settings fit the types that Grafana publishes for version
+  13.4.1. Grafana's own code has turned the numbers of real brokers, while they broke down, into
+  the texts and colours that I wanted. And Prometheus has an answer for every chart.
+- The Prometheus in these checks was an old one, 2.34. The one in `compose.yaml` is newer.
+- Prometheus only shows the alarms. To get them by mail or in a chat, it needs an
+  [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/). `prometheus.yml`
+  says where its address goes.
+- If Prometheus is gone, no alarm rings. So somebody has to look after that one, too.
+
 ## Run it
 
 You need [Go](https://go.dev/dl/) 1.24 or newer.
@@ -2242,7 +2335,7 @@ Stage 5, running it like a real service:
       clients really wait
 - [x] making the slowest part faster, with numbers from before and after. That was the
       checkpoint: until the disk had the messages for it, everybody had to wait
-- [ ] a page with charts, and an alarm for what needs somebody
+- [x] a page with charts, and an alarm for what needs somebody
 
 After that:
 
