@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -311,6 +314,37 @@ func TestMetricsOfABroker(t *testing.T) {
 }
 
 // Whoever waits for messages that do not come waits for as long as it wanted to.
+// The page says the same as df, the program that everybody uses to find out how much room
+// there is. Something else may write to the disk in the meantime.
+func TestFreeSpaceOnThePage(t *testing.T) {
+	dir := t.TempDir()
+	if _, known := freeSpace(dir); !known {
+		t.Skip("this system does not say how much room there is")
+	}
+	p := &page{}
+	p.addFreeSpace(dir)
+	got := readMetrics(t, string(p.text))["acklog_disk_free_bytes"]
+
+	out, err := exec.Command("df", "-P", "-k", dir).Output()
+	if err != nil {
+		t.Skipf("there is no df: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	kilobytes, err := strconv.ParseFloat(strings.Fields(lines[len(lines)-1])[3], 64)
+	if err != nil {
+		t.Fatalf("df said %q: %v", out, err)
+	}
+	if want := kilobytes * 1024; math.Abs(got-want) > 0.05*want {
+		t.Errorf("the page says that there are %v bytes left on the disk, and df says %v", got, want)
+	}
+
+	p = &page{}
+	p.addFreeSpace(filepath.Join(dir, "nowhere"))
+	if len(p.text) > 0 {
+		t.Errorf("the page knows how much room there is in a folder that does not exist: %s", p.text)
+	}
+}
+
 func TestARequestThatWaitsIsTimedToo(t *testing.T) {
 	server := startServerIn(t, t.TempDir())
 	mustCreate(t, server.topics, "orders", 1)

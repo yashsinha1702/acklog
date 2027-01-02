@@ -1796,7 +1796,7 @@ numbers. So one can see how they change, draw them, and be told when one looks w
 |---|---|---|
 | who leads | `leads`, `leader`, `term` | nobody leads for more than a few seconds, or the term goes up again and again |
 | the other brokers | `reaches`, `follower_up`, `follower_in_sync`, `follower_behind_changes`, `votes` | one of them is down or cannot be reached, or it falls further and further behind. `votes` is 0: it has a new disk, and does not have everything yet |
-| the disk | `disk_sync_seconds`, `disk_waiting_seconds`, `broken`, `journal_bytes` | `disk_waiting_seconds` grows: the disk hangs. `broken` is 1: it has failed |
+| the disk | `disk_sync_seconds`, `disk_waiting_seconds`, `disk_free_bytes` (only on Linux), `broken`, `journal_bytes` | `disk_waiting_seconds` grows: the disk hangs. `broken` is 1: it has failed |
 | the requests | `request_seconds` for each kind, `requests_without_leader_total`, `connections` | they take longer than usual |
 | what is stored | `topic_messages_total`, `topic_bytes`, `changes_total` | one broker has less than the others, and it stays that way |
 | consumer groups | `group_lag`, `group_members`, `group_generation` | the lag grows. Or the generation goes up all the time: the group shares out its partitions again and again, and does not get to work |
@@ -2127,6 +2127,7 @@ it.
 | `producer_ids.go` | the count of producer IDs, so that no ID is handed out twice |
 | `errors.go` | the error codes sent to clients |
 | `metrics.go` | the page on which a broker shows how it is doing |
+| `free_space_linux.go`, `free_space_other.go` | how much more fits on the disk |
 | `*_test.go` | the tests, next to the code they test |
 | `raft_test.go`, `raft_game_test.go`, `raft_every_test.go` | the tests for `raft.go`: a small story for every rule, random games, and every situation that three brokers can get into |
 | `journal_round_test.go`, `cluster_test.go`, `leader_test.go`, `copy_test.go`, `hanging_disk_test.go`, `kill_test.go` | the tests with several brokers: one round after another by hand, several brokers in one program, how clients find the leader, brokers that get a copy, disks that hang, and brokers that are killed |

@@ -85,6 +85,7 @@ func (s *Server) metrics() []byte {
 	p := &page{}
 	state := s.storage.journal.state()
 	p.addJournal(state)
+	p.addFreeSpace(s.storage.dir)
 	s.addLinks(p)
 	s.addRequests(p)
 	s.addTopics(p)
@@ -227,6 +228,15 @@ func (p *page) addJournal(state journalState) {
 	p.add(float64(state.fileLength))
 	p.about("acklog_broken", "gauge", "Whether the broker cannot store anything any more until it is started again. The log says why.")
 	p.add(oneOrZero(state.isBroken))
+}
+
+// addFreeSpace says how much more fits on the disk. If the broker cannot find out, it says
+// nothing about that.
+func (p *page) addFreeSpace(dir string) {
+	if bytes, known := freeSpace(dir); known {
+		p.about("acklog_disk_free_bytes", "gauge", "How much more fits on the disk. When it is full, the broker cannot store anything any more.")
+		p.add(bytes)
+	}
 }
 
 // addLinks says which of the other brokers can be reached. Unlike the leader's numbers about them
