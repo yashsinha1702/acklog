@@ -1928,7 +1928,25 @@ go test -run TestRealBrokersInABrokenNetwork -v . -kill-time 1m                #
 
 ### Three brokers
 
-Each one needs a terminal, and all of them get the same list. `-id` says which
+The quickest way is [Docker](https://docs.docker.com/get-started/get-docker/). This builds the
+broker, and starts three of them, with Prometheus and Grafana next to them:
+
+```
+docker compose up --build
+```
+
+Then the page with the charts is at http://localhost:3000, and the alarms are at
+http://localhost:9090/alerts. Send some messages from a second terminal, kill a broker, and look
+what happens. After a minute the alarm rings:
+
+```
+go run ./load -time 10m -brokers localhost:9092,localhost:9093,localhost:9094
+docker compose kill broker1          # in a third terminal
+docker compose up -d broker1         # starts it again
+docker compose down -v               # stops everything, and deletes all messages
+```
+
+Without Docker, each broker needs a terminal, and all of them get the same list. `-id` says which
 one in the list a broker is. The very first time, all three have to be there. After
 that, two of them are enough:
 
@@ -2138,6 +2156,7 @@ it.
 | `monitoring_test.go` | whether the alarms and the charts only ask for numbers that are on the page |
 | `bench_test.go` | the benchmarks: how fast sending, reading and share groups are |
 | `monitoring/` | the alarms for Prometheus, and the page with the charts for Grafana |
+| `compose.yaml`, `Dockerfile` | three brokers, Prometheus and Grafana on one computer, each in a container |
 | `load/` | a program of its own that sends messages at a fixed speed, and measures how long clients wait. `load.go` is one run, `send.go`, `read.go` and `work.go` are the clients that send, that read, and that work in a share group, and `waits.go` counts |
 | `compat/` | scripts that run real clients against the broker |
 

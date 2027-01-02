@@ -1,0 +1,4 @@
+# The broker is built from the Go files in this folder, and from nothing else.
+*
+!go.mod
+!*.go

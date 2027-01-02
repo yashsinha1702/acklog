@@ -1,0 +1,61 @@
+# Three brokers on this computer, and somebody who looks after them:
+#
+#     docker compose up --build
+#
+#     localhost:9092,localhost:9093,localhost:9094      the brokers, for clients
+#     http://localhost:3000                             the page with the charts (Grafana)
+#     http://localhost:9090/alerts                      the alarms (Prometheus)
+#
+# Only this computer can reach them, because none of them asks for a password. This is for
+# trying things out. Real brokers belong on three computers, so that one of them can fail.
+
+services:
+  broker1:
+    build: .
+    command: -id 1 -brokers broker1:9092,broker2:9092,broker3:9092 -addr :9092 -data /data -metrics :9101 -advertise localhost:9092,localhost:9093,localhost:9094
+    ports: ["127.0.0.1:9092:9092"]
+    volumes: [data1:/data]
+    restart: unless-stopped
+
+  broker2:
+    build: .
+    command: -id 2 -brokers broker1:9092,broker2:9092,broker3:9092 -addr :9092 -data /data -metrics :9101 -advertise localhost:9092,localhost:9093,localhost:9094
+    ports: ["127.0.0.1:9093:9092"]
+    volumes: [data2:/data]
+    restart: unless-stopped
+
+  broker3:
+    build: .
+    command: -id 3 -brokers broker1:9092,broker2:9092,broker3:9092 -addr :9092 -data /data -metrics :9101 -advertise localhost:9092,localhost:9093,localhost:9094
+    ports: ["127.0.0.1:9094:9092"]
+    volumes: [data3:/data]
+    restart: unless-stopped
+
+  # It reads the pages of the brokers, keeps the numbers, and looks whether an alarm has to ring.
+  prometheus:
+    image: prom/prometheus:v3.13.7
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alarms.yml:/etc/prometheus/alarms.yml:ro
+      - numbers:/prometheus
+    restart: unless-stopped
+
+  # It draws the charts. Everybody who gets to this page may look at it, but not change it.
+  grafana:
+    image: grafana/grafana:13.4.1
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/acklog.json
+    volumes:
+      - ./monitoring/grafana/datasource.yml:/etc/grafana/provisioning/datasources/acklog.yml:ro
+      - ./monitoring/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/acklog.yml:ro
+      - ./monitoring/grafana/acklog.json:/var/lib/grafana/dashboards/acklog.json:ro
+    restart: unless-stopped
+
+volumes:
+  data1:
+  data2:
+  data3:
+  numbers:
